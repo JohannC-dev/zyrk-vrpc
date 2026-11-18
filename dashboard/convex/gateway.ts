@@ -3,61 +3,48 @@
 // compteurs cumulatifs (~1/h). Jamais par requête client.
 import { v } from "convex/values";
 import { internalMutation, internalQuery, query, QueryCtx } from "./_generated/server";
-import type { Id } from "./_generated/dataModel";
 import { isValidUsageDay, oldestAcceptedDay } from "./usageProtocol";
-import { DEFAULT_LIMITS } from "./lib";
+import { RATE_LIMIT_PER_SECOND, accountLimits } from "./lib";
 import { GATEWAY_JWT_ISSUER, GATEWAY_JWT_SUBJECT } from "./gatewayAuth";
 
 const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
 
 export const snapshot = internalQuery({
   args: { sessionId: v.string() },
-  handler: (ctx, { sessionId }) => buildSnapshot(ctx, sessionId, new Date().toISOString().slice(0, 10)),
+  handler: (ctx) => buildSnapshot(ctx),
 });
 
 // Abonnement de la gateway. Public au sens Convex (le protocole de synchro
 // n'accepte que des fonctions publiques, même en admin), mais réservé à
 // l'identité JWT signée par la gateway : toute autre identité est refusée.
+// `sessionId` et `day` sont encore envoyés par la gateway (protocole
+// inchangé) mais l'instantané n'en dépend plus : il ne porte plus d'usage
+// (plus de quota journalier), donc les remontées d'usage ne le recalculent
+// plus.
 export const subscription = query({
-  args: { sessionId: v.string(), day: v.string() },
+  args: { sessionId: v.string(), day: v.optional(v.string()) },
   handler: async (ctx, { sessionId, day }) => {
     const identity = await ctx.auth.getUserIdentity();
     if (identity?.tokenIdentifier !== `${GATEWAY_JWT_ISSUER}|${GATEWAY_JWT_SUBJECT}`) throw new Error("unauthorized");
     if (!SESSION_ID.test(sessionId)) throw new Error("invalid session");
-    if (!isValidUsageDay(day)) throw new Error("invalid day");
-    return buildSnapshot(ctx, sessionId, day);
+    if (day !== undefined && !isValidUsageDay(day)) throw new Error("invalid day");
+    return buildSnapshot(ctx);
   },
 });
 
-// The daily quota is the account's: `accountUsageToday` sums the day's
-// requests of all its keys, revoked ones included (revoking or regenerating
-// a key never resets it); `accountUsageSessionToday` is the share this
-// gateway session reported, which the gateway counts locally instead.
-async function accountUsage(ctx: QueryCtx, userId: Id<"users">, sessionId: string, day: string) {
-  const rows = await ctx.db.query("usageDaily").withIndex("user_day", (q) => q.eq("userId", userId).eq("day", day)).collect();
-  const keys = await ctx.db.query("apiKeys").withIndex("userId", (q) => q.eq("userId", userId)).collect();
-  let session = 0;
-  for (const k of keys) {
-    const own = await ctx.db.query("usageSessions").withIndex("session_key_day_kind", (q) => q.eq("sessionId", sessionId).eq("keyId", k.keyId).eq("day", day).eq("kind", "requests")).unique();
-    session += own?.count ?? 0;
-  }
-  return { today: rows.reduce((n, r) => n + r.requests, 0), session };
-}
+// Ce que reçoit une gateway d'avant ce changement (retour arrière) : elle
+// exige `rpm` et `daily` dans `limits` et refuserait sinon toutes les clés.
+// Valeurs sans effet pratique : 1 800/min par clé (30/s) et aucun quota
+// atteignable. La gateway actuelle les ignore. À retirer quand plus aucune
+// ancienne gateway ne peut revenir.
+const LEGACY_GATEWAY_LIMITS = { rpm: RATE_LIMIT_PER_SECOND * 60, daily: 1_000_000_000 };
 
-async function buildSnapshot(ctx: QueryCtx, sessionId: string, day: string) {
+async function buildSnapshot(ctx: QueryCtx) {
   const keys = await ctx.db.query("apiKeys").withIndex("status", (q) => q.eq("status", "active")).collect();
   const out = [];
-  const accounts = new Map<Id<"users">, { today: number; session: number }>();
   for (const k of keys) {
     const u = await ctx.db.get(k.userId);
     if (!u || u.status !== "active") continue;
-    let account = accounts.get(u._id);
-    if (!account) {
-      account = await accountUsage(ctx, u._id, sessionId, day);
-      accounts.set(u._id, account);
-    }
-    const usage = await ctx.db.query("usageDaily").withIndex("key_day", (q) => q.eq("keyId", k.keyId).eq("day", day)).unique();
-    const own = await ctx.db.query("usageSessions").withIndex("session_key_day_kind", (q) => q.eq("sessionId", sessionId).eq("keyId", k.keyId).eq("day", day).eq("kind", "requests")).unique();
     out.push({
       keyId: k.keyId,
       accountId: u._id,
@@ -65,12 +52,7 @@ async function buildSnapshot(ctx: QueryCtx, sessionId: string, day: string) {
       hash: k.hash,
       status: k.status,
       accountStatus: u.status,
-      limits: u.limits ?? DEFAULT_LIMITS,
-      usageDay: day,
-      usageToday: usage?.requests ?? 0,
-      usageSessionToday: own?.count ?? 0,
-      accountUsageToday: account.today,
-      accountUsageSessionToday: account.session,
+      limits: { ...accountLimits(u), ...LEGACY_GATEWAY_LIMITS },
     });
   }
   const version = (await ctx.db.query("authVersion").first())?.version ?? 0;

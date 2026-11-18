@@ -331,6 +331,14 @@ trade précédent du pool) se calcule dans l'ordre des entrées du lot. Avec
 `withOrder`, trier **avant** ce contrôle le fait porter sur l'ordre réel. Sur
 les heures mesurées, l'ordre dans un pool était déjà juste, donc le taux
 d'enchaînement ne change pas (58 %) : la cause de ces ruptures est ailleurs.
+Elle est trouvée (`research/pumpswap-chain`, 2026-11-13) : les frais pris en
+tokens des pools inversés (lignes à plusieurs opérations, ventes des deux
+instructions, buyback gardé) et, côté SOL, les frais que `quoteInPool`
+ignore. `chainBreak` (réserve token seulement) passe de 5,21 % à 0,095 % des
+lignes vérifiées sur 24 heures ; la réserve SOL a son propre contrôle,
+`QUOTE_CHAIN_BREAK` (0,19 % des lignes des pools normaux). L'ordre n'y est
+pour rien : ordre fournisseur et ordre de la chaîne donnent les mêmes
+chiffres à 2 paires près sur 6 heures.
 
 ## Limites et suite
 

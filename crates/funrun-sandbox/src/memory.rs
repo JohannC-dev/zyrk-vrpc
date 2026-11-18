@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use funrun_proto::columns::{
     HistoryReader, HourBatch, MarketColumns, OrderColumns, ReadError, ReadRequest, ReadResult,
-    Scope, SideFilter,
+    Scope, SideFilter, market_flags,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -224,9 +224,40 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_price_usd.push(batch.quote_price_usd[i]);
         out.usd_value.push(batch.usd_value[i]);
     }
-    if let (true, Some(m)) = (request.with_market, &batch.market) {
+    if let (true, Some(m)) = (request.reads_market(), &batch.market) {
         let mut o = MarketColumns::with_capacity(keep.len());
+        // Only when the read names them (`column::MARKET_SIGNED`); a test
+        // batch without them gives its unsigned values.
+        let signed = request
+            .columns
+            .is_some_and(|c| c & funrun_proto::columns::column::MARKET_SIGNED != 0);
+        let given = !m.virtual_token_reserve_signed.is_empty();
         for &i in &keep {
+            if signed {
+                let (t, q) = if given {
+                    (
+                        m.virtual_token_reserve_signed[i],
+                        m.virtual_quote_reserve_signed[i],
+                    )
+                } else {
+                    let f = m.flags[i];
+                    let side = |bit: u16, v: u64| {
+                        if f & bit != 0 { v as i64 } else { 0 }
+                    };
+                    (
+                        side(
+                            market_flags::VIRTUAL_TOKEN_RESERVE,
+                            m.virtual_token_reserve[i],
+                        ),
+                        side(
+                            market_flags::VIRTUAL_QUOTE_RESERVE,
+                            m.virtual_quote_reserve[i],
+                        ),
+                    )
+                };
+                o.virtual_token_reserve_signed.push(t);
+                o.virtual_quote_reserve_signed.push(q);
+            }
             o.token_reserve.push(m.token_reserve[i]);
             o.quote_reserve.push(m.quote_reserve[i]);
             o.virtual_token_reserve.push(m.virtual_token_reserve[i]);
@@ -270,7 +301,10 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
             .map(|all| keep.iter().map(|&i| all[i].clone()).collect());
     }
     out.shrink();
-    out
+    match request.batch_columns() {
+        Some(mask) => out.select(mask),
+        None => out,
+    }
 }
 
 /// A batch of `rows` synthetic trades in `hour`, for tests: trader `trader`,
@@ -323,8 +357,11 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
             creator_fee_recipient: vec![-1; rows],
             signer: vec![1; rows],
             priority_fee_raw: vec![21_004; rows],
-            flags: (0..rows).map(|i| 3 | if i == 0 { 32 } else { 0 }).collect(),
+            flags: (0..rows)
+                .map(|i| 3 | 1024 | 2048 | if i == 0 { 32 } else { 0 })
+                .collect(),
             event: vec![0; rows],
+            ..MarketColumns::default()
         }),
         // One trade per slot; the last one's order is not known.
         order: Some(OrderColumns {
@@ -378,6 +415,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .map(|i| if i + 1 == rows { 16 } else { 1 | 8 })
                 .collect(),
         }),
+        columns: None,
     }
 }
 

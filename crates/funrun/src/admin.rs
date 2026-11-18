@@ -12,6 +12,21 @@
 //! starts, and a few `/proc` and cgroup files. The [`TOP_ACCOUNTS`] busiest
 //! accounts are listed; `otherAccounts` is the daily totals minus them.
 //! The HTTP route also caches it for [`CACHE_MS`] (`server.rs`).
+//!
+//! Added later, all from memory or from rows already read (an older
+//! dashboard ignores them, a newer one shows "not available" without them):
+//! `latency` (p50/p95 of execution and read durations, [`crate::monitor`]),
+//! `programs` (the busiest and most failing programs of the last 1 to 2
+//! hours, in memory),
+//! `heldReads` (held execution reads, [`crate::exec_wait`]), `upstream`
+//! (calls to the data service, [`crate::upstream::Upstream::health`]),
+//! `capacity.oldestReadyAt` (oldest job waiting to run, same query as the
+//! queues), `capacity.sandboxesStarted`, `config.sandboxSwitches` (the read
+//! path, decoder and batching variables the sandboxes run with) and the
+//! held-read caps in `config`. Then: `capacity.runnable` / `heldBack` and
+//! per account `ready`, `oldestReadyAt`, `heldBy` (due jobs that could start
+//! now versus those their account's own limits hold back, [`split_ready`]).
+//! See docs/DEPLOY.md, "page admin".
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -21,7 +36,7 @@ use crate::error::Result;
 use crate::model::now_ms;
 use crate::monitor::EndingCounts;
 use crate::sandbox::{SandboxInfo, rss_bytes};
-use crate::store::{DayUsage, Store, utc_day};
+use crate::store::{DayUsage, ReadyGroup, Store, utc_day};
 
 /// Accounts listed one by one.
 pub const TOP_ACCOUNTS: usize = 25;
@@ -98,15 +113,144 @@ impl Usage {
     }
 }
 
+/// Why the scheduler leaves an account's due jobs queued on purpose (the
+/// account's own limits, not the service's): see `Engine::schedule`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HeldBy {
+    /// The account already runs its `parallel_executions`.
+    AccountParallel,
+    /// A replay job, the account's replay slots are taken.
+    ReplaySlots,
+    /// The program is being deployed.
+    Deploying,
+    /// The gateway refuses the account (disabled, unknown).
+    Refused,
+}
+
+impl HeldBy {
+    const ALL: [HeldBy; 4] = [
+        HeldBy::AccountParallel,
+        HeldBy::ReplaySlots,
+        HeldBy::Deploying,
+        HeldBy::Refused,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            HeldBy::AccountParallel => "accountParallel",
+            HeldBy::ReplaySlots => "replaySlots",
+            HeldBy::Deploying => "deploying",
+            HeldBy::Refused => "refused",
+        }
+    }
+}
+
+/// Due jobs of one account: how many, the oldest, and how many the
+/// account's own limits hold back (by reason).
+#[derive(Default)]
+struct Ready {
+    jobs: u64,
+    oldest: Option<i64>,
+    held: [u64; 4],
+}
+
+impl Ready {
+    /// The reason holding back most of the account's jobs.
+    fn held_by(&self) -> Option<HeldBy> {
+        HeldBy::ALL
+            .iter()
+            .copied()
+            .filter(|h| self.held[*h as usize] > 0)
+            .max_by_key(|h| self.held[*h as usize])
+    }
+}
+
+/// Splits the due jobs into those that could start now (only the service's
+/// own capacity stands in the way: execution slots, sandboxes, a gateway
+/// that does not answer) and those held back by their account's limits.
+/// From memory only: the running attempts, the deployments, the cached
+/// gateway verdicts (never looked up from here).
+fn split_ready(
+    engine: &Engine,
+    live: &crate::engine::LiveCounts,
+    groups: &[ReadyGroup],
+) -> (Value, HashMap<String, Ready>) {
+    let parallel = engine.options.account.parallel_executions as usize;
+    let replay_parallel = engine.options.replay.parallel as usize;
+    let mut per: HashMap<String, Ready> = HashMap::new();
+    let mut runnable = (0u64, None::<i64>, HashSet::<&str>::new());
+    let mut held = [0u64; 4];
+    let mut refused: HashMap<&str, bool> = HashMap::new();
+    for g in groups {
+        let account = g.account.as_str();
+        // A gateway that does not answer (`authorization_unavailable`) is
+        // the service's problem: those jobs count as runnable.
+        let is_refused =
+            *refused
+                .entry(account)
+                .or_insert_with(|| match engine.verdicts.peek(account) {
+                    Some(Ok(allowed)) => !allowed,
+                    Some(Err(f)) => f.kind() != crate::error::Kind::Infrastructure,
+                    None => false,
+                });
+        let reason = if is_refused {
+            Some(HeldBy::Refused)
+        } else if live.running.get(account).copied().unwrap_or(0) >= parallel {
+            Some(HeldBy::AccountParallel)
+        } else if g.replay && live.replaying.get(account).copied().unwrap_or(0) >= replay_parallel {
+            Some(HeldBy::ReplaySlots)
+        } else if live
+            .deploying_programs
+            .contains(&(g.account.clone(), g.program.clone()))
+        {
+            Some(HeldBy::Deploying)
+        } else {
+            None
+        };
+        let r = per.entry(g.account.clone()).or_default();
+        r.jobs += g.jobs;
+        r.oldest = Some(
+            r.oldest
+                .map_or(g.oldest_ready_at, |o| o.min(g.oldest_ready_at)),
+        );
+        match reason {
+            Some(h) => {
+                r.held[h as usize] += g.jobs;
+                held[h as usize] += g.jobs;
+            }
+            None => {
+                runnable.0 += g.jobs;
+                runnable.1 = Some(
+                    runnable
+                        .1
+                        .map_or(g.oldest_ready_at, |o| o.min(g.oldest_ready_at)),
+                );
+                runnable.2.insert(account);
+            }
+        }
+    }
+    let mut held_json = serde_json::Map::new();
+    for h in HeldBy::ALL {
+        held_json.insert(h.name().into(), held[h as usize].into());
+    }
+    let v = json!({
+        "runnable": {"jobs": runnable.0, "accounts": runnable.2.len(), "oldestAt": runnable.1},
+        "heldBack": held_json,
+    });
+    (v, per)
+}
+
 #[derive(Default)]
 struct Account {
     running: u64,
     waiting: u64,
     queued: u64,
     workflows: u64,
+    ready: Option<Ready>,
     sandbox: Option<SandboxInfo>,
     today: Usage,
     month: Usage,
+    /// Outcomes per UTC day over the 30 days (the dashboard's sparklines).
+    daily: Vec<(String, EndingCounts)>,
 }
 
 impl Account {
@@ -133,8 +277,8 @@ pub fn snapshot(engine: &Engine) -> Result<Value> {
     snapshot_at(engine, now_ms())
 }
 
-/// [`snapshot`] plus the history export's daily budgets (they live in the
-/// HTTP layer, not in the engine).
+/// [`snapshot`] plus the history export's per-request limits (they live in
+/// the HTTP layer, not in the engine; there is no daily export budget).
 pub fn snapshot_with(
     engine: &Engine,
     export: Option<&crate::export::ExportLimits>,
@@ -142,8 +286,10 @@ pub fn snapshot_with(
     let mut v = snapshot_at(engine, now_ms())?;
     if let Some(l) = export {
         v["exports"]["limits"] = json!({
-            "dailyBytes": l.daily_bytes,
-            "dailyReadMs": l.daily_read_ms,
+            "maxHours": l.max_hours,
+            "maxBytes": l.max_bytes,
+            "readMs": l.read_ms,
+            "global": l.global,
         });
         v["exports"]["enabled"] = true.into();
     }
@@ -273,7 +419,10 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let pool = engine.pool.config();
     let options = &engine.options;
 
-    let queues = engine.db.read(|s| s.admin_queues())?;
+    let (queues, ready_groups) = engine
+        .db
+        .read(|s| Ok((s.admin_queues(now)?, s.admin_ready(now)?)))?;
+    let (ready_split, ready_per) = split_ready(engine, &live, &ready_groups);
     // Accounts with live work, from memory and the active jobs.
     let mut accounts: HashMap<String, Account> = HashMap::new();
     for q in &queues {
@@ -291,6 +440,9 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     }
     for sandbox in &sandboxes {
         accounts.entry(sandbox.account.clone()).or_default().sandbox = Some(sandbox.clone());
+    }
+    for (account, r) in ready_per {
+        accounts.entry(account).or_default().ready = Some(r);
     }
     let mut live_ranked: Vec<(&String, (u64, bool))> =
         accounts.iter().map(|(id, a)| (id, a.load())).collect();
@@ -341,6 +493,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         let a = accounts.entry(id.clone()).or_default();
         for day in days {
             a.month.add(day);
+            a.daily.push((day.day.clone(), day.outcomes));
             if day.day == today {
                 a.today.add(day);
             }
@@ -372,6 +525,11 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
                 "waiting": a.waiting,
                 "queued": a.queued,
                 "workflows": a.workflows,
+                // Due jobs, the oldest one's time, and the account limit
+                // holding most of them back (null: none held back).
+                "ready": a.ready.as_ref().map_or(0, |r| r.jobs),
+                "oldestReadyAt": a.ready.as_ref().and_then(|r| r.oldest),
+                "heldBy": a.ready.as_ref().and_then(Ready::held_by).map(HeldBy::name),
                 "sandbox": a.sandbox.as_ref().map(|s| json!({
                     "rssBytes": s.rss_bytes,
                     "idleMs": s.idle_ms,
@@ -381,6 +539,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
                 })),
                 "today": a.today.to_json(),
                 "month": a.month.to_json(),
+                "daily": a.daily.iter().map(|(day, o)| json!({ "day": day, "outcomes": o.to_json() })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -419,6 +578,21 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let active_accounts: HashSet<&String> = live.running.keys().collect();
     let queued: u64 = queues.iter().map(|q| q.queued).sum();
     let workflows: u64 = queues.iter().map(|q| q.workflows).sum();
+    let oldest_ready_at = queues.iter().filter_map(|q| q.oldest_ready_at).min();
+    // The sandboxes' environment holds paths and switches only (no secret:
+    // it is cleared and rebuilt by `main.rs`); only the forwarded switches
+    // are shown.
+    let switches: serde_json::Map<String, Value> = pool
+        .env
+        .iter()
+        .filter(|(k, _)| crate::sandbox::FORWARDED_ENV.contains(&k.as_str()))
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                Value::from(v.chars().take(64).collect::<String>()),
+            )
+        })
+        .collect();
     let running: usize = live.running.values().sum();
     let waiting: u32 = live.waiting.values().sum();
 
@@ -436,6 +610,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         "health": {
             "stopping": live.stopping,
             "probe": take("probe", &mut report),
+            "upstream": engine.upstream.health(),
             "liveIndex": take("liveIndex", &mut report),
         },
         "config": {
@@ -449,10 +624,17 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             "execCpuMs": options.exec.cpu_ms,
             "execWallMs": options.exec.wall_ms,
             "execReadMs": options.exec.read_ms,
+            "execReadBytes": options.exec.read_bytes,
+            "readLimitMode": options.read_limit_mode.as_str(),
+            "execReadWaitMs": options.exec.read_wait_ms,
+            "execReadCallWaitMs": options.exec.read_call_wait_ms,
             "execHeapBytes": options.exec.heap_bytes,
             "workflowCpuMs": options.account.workflow_cpu_ms,
             "workflowReadMs": options.account.workflow_read_ms,
             "workflowReadBytes": options.account.workflow_read_bytes,
+            "heldReadsMax": options.wait.max_held,
+            "heldReadsPerAccount": options.wait.max_held_per_account,
+            "sandboxSwitches": switches,
         },
         "capacity": {
             "sandboxes": sandbox_count,
@@ -463,6 +645,12 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             "queued": queued,
             "workflows": workflows,
             "deploying": live.deploying,
+            "oldestReadyAt": oldest_ready_at,
+            // Of the due jobs: those that could start now (the service's
+            // health signal) and those their account's limits hold back.
+            "runnable": ready_split["runnable"],
+            "heldBack": ready_split["heldBack"],
+            "sandboxesStarted": engine.pool.spawned.load(std::sync::atomic::Ordering::Relaxed),
             "dbBytes": engine.db.file_bytes(),
             "processRssBytes": rss_bytes(std::process::id()),
             "cgroup": monitor.cgroup(),
@@ -476,6 +664,9 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             v["day"] = day.clone().into();
             v
         }).collect::<Vec<_>>(),
+        "latency": take("latency", &mut report),
+        "programs": take("programs", &mut report),
+        "heldReads": engine.db.watchers().admin(),
         "totals": take("totals", &mut report),
         "incidentCounts": take("incidentCounts", &mut report),
         "trend": take("trend", &mut report),

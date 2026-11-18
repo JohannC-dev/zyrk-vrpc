@@ -59,6 +59,11 @@ pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
             .and_then(|v| raw_units(v, d))
             .map(|n| n.to_string())
     };
+    let signed = |k: &str, d: u8| {
+        row.get(k)
+            .and_then(|v| signed_raw_units(v, d))
+            .map(|n| n.to_string())
+    };
     let bps = |k: &str| {
         row.get(k)
             .and_then(dec)
@@ -78,6 +83,9 @@ pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
         "quoteReserveRaw": raw("quoteInPool", dec_q),
         "virtualTokenReserveRaw": raw(vt, dec_t),
         "virtualQuoteReserveRaw": raw(vq, dec_q),
+        // With their sign: PumpSwap sends negative ones, absent above.
+        "virtualTokenReserveSignedRaw": signed(vt, dec_t),
+        "virtualQuoteReserveSignedRaw": signed(vq, dec_q),
         "reserveConvention": "after_row",
         "poolFeeBps": bps("poolFeeRate"),
         "routeFeeBps": bps("solRouteFeeRate"),
@@ -106,8 +114,13 @@ fn num_text(v: Option<&Value>) -> Option<String> {
 }
 
 /// Montant décimal exact -> unités brutes entières à `decimals`, refusé si
-/// la conversion n'est pas exacte ou ne tient pas sur i64.
+/// la conversion n'est pas exacte, est négative ou ne tient pas sur i64.
 pub fn raw_units(v: &Value, decimals: u8) -> Option<i64> {
+    signed_raw_units(v, decimals).filter(|r| *r >= 0)
+}
+
+/// [`raw_units`], valeurs négatives comprises (réserves virtuelles PumpSwap).
+pub fn signed_raw_units(v: &Value, decimals: u8) -> Option<i64> {
     let (n, scale) = dec(v)?;
     let d = decimals as u32;
     let r = if scale <= d {
@@ -119,9 +132,6 @@ pub fn raw_units(v: &Value, decimals: u8) -> Option<i64> {
         }
         n / p
     };
-    if r < 0 {
-        return None;
-    }
     i64::try_from(r).ok()
 }
 
@@ -140,11 +150,47 @@ pub fn mul_micro(a: &Value, b: &Value) -> Option<i64> {
     i64::try_from(r).ok()
 }
 
+/// Decimals of the quote of a provider row: its `quoteDecimals`, else SOL's
+/// and USDC's, else [`archived_quote_decimals`].
 pub fn quote_decimals(row: &Value, quote_mint: &str) -> Option<u8> {
     if let Some(d) = row.get("quoteDecimals").and_then(Value::as_u64) {
         return u8::try_from(d).ok();
     }
-    known_quote_decimals(quote_mint)
+    known_quote_decimals(quote_mint).or_else(|| archived_quote_decimals(quote_mint))
+}
+
+/// Start of the provider rows with `quoteDecimals` (2026-10-29 18:15:31.896
+/// UTC, archives and live alike): before it, the provider sent no
+/// `quoteDecimals` for any quote, so rows quoted outside SOL/USDC need
+/// [`archived_quote_decimals`].
+pub const QUOTE_DECIMALS_SINCE_MS: i64 = 1_793_297_731_896;
+
+/// Decimals of a quote mint other than SOL/USDC, for the rows sent before
+/// [`QUOTE_DECIMALS_SINCE_MS`] (they lack `quoteDecimals`); `None` for a
+/// mint not in the table (its trades stay rejected). The table
+/// (`quote_decimals.txt`, 2 156 mints) comes from provider data only, every
+/// source agreeing: `quoteDecimals` of the rows of 2026-11-06 16h to 11-07
+/// 15h, and `decimals` of the quote's own rows (that hour range and the
+/// archives of 2026-10-15 12h, 10-18 15h, 10-21 09h, 10-24 12h, 10-26 20h,
+/// 10-28 06h); `examples/quote_table_audit.rs` measures and extends it. A mint's decimals never
+/// change, so a row carrying `quoteDecimals` always agrees with it. Used only
+/// when a row has no `quoteDecimals`, for trades and pool events; fee rows
+/// keep [`known_quote_decimals`] (`fee_ctx`).
+pub fn archived_quote_decimals(quote_mint: &str) -> Option<u8> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<&'static str, u8>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            include_str!("quote_decimals.txt")
+                .lines()
+                .filter_map(|l| {
+                    let (mint, d) = l.split_once(' ')?;
+                    Some((mint, d.parse().ok()?))
+                })
+                .collect()
+        })
+        .get(quote_mint)
+        .copied()
 }
 
 pub fn known_quote_decimals(quote_mint: &str) -> Option<u8> {
@@ -155,25 +201,37 @@ pub fn known_quote_decimals(quote_mint: &str) -> Option<u8> {
     }
 }
 
-/// Normalizes provider operations, including hours whose signature sidecar expired.
-pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
-    let mut o = RowOutcome::default();
+/// Ce qu'il faut d'une ligne pour lire ses opérations une à une.
+struct RowHead<'a> {
+    ops: &'a [Value],
+    protocol: &'a str,
+    mint: &'a str,
+    ts: i64,
+    slot: i64,
+    quote: &'a str,
+    dec_t: u8,
+    dec_q: u8,
+    /// Rejets de la ligne elle-même (`create` sans breakdown avec achat initial).
+    skipped: u64,
+}
+
+/// La tête d'une ligne, ou ses opérations rejetées quand aucune ne peut être
+/// lue (pool inconnu, champ manquant).
+fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
     let ops = row.get("breakdown").and_then(Value::as_array);
     let n = ops.map_or(0, |v| v.len()) as u64;
+    let mut skipped = 0;
     if row["action"] == "create"
         && n == 0
         && row
             .get("initialBuy")
             .is_some_and(|v| dec(v).is_none_or(|(n, _)| n != 0))
     {
-        o.skipped_ops = 1;
+        skipped = 1;
     }
     let protocol = match row.get("pool").and_then(Value::as_str) {
-        Some(p @ ("pump" | "pump-amm")) => p.to_owned(),
-        _ => {
-            o.skipped_ops += n;
-            return o;
-        }
+        Some(p @ ("pump" | "pump-amm")) => p,
+        _ => return Err(skipped + n),
     };
     let (Some(ops), Some(mint), Some(ts), Some(slot), Some(quote)) = (
         ops,
@@ -182,8 +240,7 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
         row.get("block").and_then(Value::as_i64),
         row.get("quoteMint").and_then(Value::as_str),
     ) else {
-        o.skipped_ops += n;
-        return o;
+        return Err(skipped + n);
     };
     let (Some(dec_t), Some(dec_q)) = (
         row.get("decimals")
@@ -191,48 +248,88 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
             .and_then(|d| u8::try_from(d).ok()),
         quote_decimals(row, quote),
     ) else {
-        o.skipped_ops += n;
-        return o;
+        return Err(skipped + n);
     };
+    Ok(RowHead {
+        ops,
+        protocol,
+        mint,
+        ts,
+        slot,
+        quote,
+        dec_t,
+        dec_q,
+        skipped,
+    })
+}
+
+/// Sens et montants bruts d'une opération, `None` si elle est rejetée.
+fn op_parts(op: &Value, dec_t: u8, dec_q: u8) -> Option<(Side, i64, i64)> {
+    let side = match op.get("action").and_then(Value::as_str) {
+        Some("buy") => Side::Buy,
+        Some("sell") => Side::Sell,
+        _ => return None,
+    };
+    let t = op.get("tokenAmount").and_then(|v| raw_units(v, dec_t))?;
+    let q = op.get("quoteAmount").and_then(|v| raw_units(v, dec_q))?;
+    Some((side, t, q))
+}
+
+/// Les opérations rejetées d'une ligne, `row_ops(row, _).skipped_ops`, sans
+/// construire les opérations (les bornes des heures, au scellement).
+pub fn rejected_ops(row: &Value) -> u64 {
+    match row_head(row) {
+        Err(n) => n,
+        Ok(h) => {
+            h.skipped
+                + h.ops
+                    .iter()
+                    .filter(|op| op_parts(op, h.dec_t, h.dec_q).is_none())
+                    .count() as u64
+        }
+    }
+}
+
+/// Normalizes provider operations, including hours whose signature sidecar expired.
+pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
+    let mut o = RowOutcome::default();
+    let h = match row_head(row) {
+        Ok(h) => h,
+        Err(n) => {
+            o.skipped_ops = n;
+            return o;
+        }
+    };
+    o.skipped_ops = h.skipped;
+    let (ops, protocol, dec_t, dec_q) = (h.ops, h.protocol, h.dec_t, h.dec_q);
     let pool_id = row
         .get("poolId")
         .and_then(Value::as_str)
-        .unwrap_or(&protocol)
+        .unwrap_or(protocol)
         .to_owned();
     let qpu = row
         .get("quotePriceUsd")
         .filter(|v| dec(v).is_some_and(|x| x.0 > 0));
-    let market = std::sync::Arc::new(row_market(row, &protocol, dec_t, dec_q));
+    let market = std::sync::Arc::new(row_market(row, protocol, dec_t, dec_q));
     for (i, op) in ops.iter().enumerate() {
-        let side = match op.get("action").and_then(Value::as_str) {
-            Some("buy") => Side::Buy,
-            Some("sell") => Side::Sell,
-            _ => {
-                o.skipped_ops += 1;
-                continue;
-            }
-        };
-        let (Some(t), Some(q)) = (
-            op.get("tokenAmount").and_then(|v| raw_units(v, dec_t)),
-            op.get("quoteAmount").and_then(|v| raw_units(v, dec_q)),
-        ) else {
+        let Some((side, t, q)) = op_parts(op, dec_t, dec_q) else {
             o.skipped_ops += 1;
             continue;
         };
         let trader = op.get("trader").and_then(Value::as_str).map(str::to_owned);
         out.push(Op {
-            mint: mint.to_owned(),
+            mint: h.mint.to_owned(),
             pool_id: pool_id.clone(),
-            protocol: protocol.clone(),
-            quote_mint: quote.to_owned(),
+            protocol: protocol.to_owned(),
+            quote_mint: h.quote.to_owned(),
             trader,
             side,
             token_raw: t,
             quote_raw: q,
             decimals: dec_t,
             quote_decimals: dec_q,
-            ts_ms: ts,
-            slot,
+            ts_ms: h.ts,
+            slot: h.slot,
             op_index: i as u32,
             ops_in_row: ops.len() as u32,
             signature: row
@@ -254,6 +351,99 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quote table: the quotes of the customer reads of October (ZEC
+    /// `A7bdi…` 8, SPCX and TTWO 6, PUMP 6), the two `…pump` mints with 9
+    /// decimals (a mint's suffix does not give them), no SOL/USDC, every
+    /// entry at most 18; a row's own `quoteDecimals` comes first.
+    #[test]
+    fn archived_quote_decimals_fill_rows_without_quote_decimals() {
+        use serde_json::json;
+        for (mint, d) in [
+            ("A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS", 8),
+            ("SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb", 6),
+            ("TTWofwAge91oFhZs7kpQdyrVRkmevgM88xijGvQFbKo", 6),
+            ("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", 6),
+            ("2tAnnadRwufRnXY56LgJmNQbojoa37TNLY8EPjNwpump", 9),
+        ] {
+            assert_eq!(archived_quote_decimals(mint), Some(d), "{mint}");
+        }
+        let lines: Vec<&str> = include_str!("quote_decimals.txt").lines().collect();
+        assert_eq!(lines.len(), 2156);
+        for l in &lines {
+            let (m, d) = l.split_once(' ').unwrap();
+            assert!(
+                d.parse::<u8>().unwrap() <= 18 && m != SOL_MINT && m != USDC_MINT,
+                "{l}"
+            );
+            assert_eq!(archived_quote_decimals(m), d.parse().ok());
+        }
+        assert_eq!(
+            archived_quote_decimals("Unknownquote11111111111111111111111111111111"),
+            None
+        );
+        // `known_quote_decimals` (volume search, fee rows) is unchanged.
+        assert_eq!(
+            known_quote_decimals("A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS"),
+            None
+        );
+        let zec = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
+        let mut row = json!({"pool":"pump","mint":"M","timestamp":5,"block":1,
+            "quoteMint":zec,"decimals":6,"action":"buy",
+            "breakdown":[{"action":"buy","tokenAmount":"1.5","quoteAmount":"0.9037633"}]});
+        let mut out = Vec::new();
+        assert_eq!(row_ops(&row, &mut out).skipped_ops, 0);
+        assert_eq!((out[0].quote_decimals, out[0].quote_raw), (8, 90_376_330));
+        assert_eq!(rejected_ops(&row), 0);
+        row["quoteDecimals"] = 7.into();
+        out.clear();
+        row_ops(&row, &mut out);
+        assert_eq!((out[0].quote_decimals, out[0].quote_raw), (7, 9_037_633));
+    }
+
+    /// `rejected_ops` counts what `row_ops` rejects, on every way a row or an
+    /// operation is rejected.
+    #[test]
+    fn rejected_ops_counts_what_row_ops_rejects() {
+        use serde_json::json;
+        let base = json!({"pool":"pump","mint":"M","timestamp":5,"block":1,
+            "quoteMint":SOL_MINT,"decimals":6,"action":"buy",
+            "breakdown":[{"action":"buy","tokenAmount":"1.5","quoteAmount":"0.1"},
+                         {"action":"sell","tokenAmount":"1","quoteAmount":"x"},
+                         {"action":"swap","tokenAmount":"1","quoteAmount":"1"},
+                         {"action":"buy","tokenAmount":"0.0000001","quoteAmount":"1"},
+                         {"action":"sell","tokenAmount":"-1","quoteAmount":"1"}]});
+        let mut rows = vec![base.clone()];
+        for (k, v) in [
+            ("pool", json!("raydium")),
+            ("pool", Value::Null),
+            ("mint", json!(1)),
+            ("timestamp", json!(5.5)),
+            ("block", Value::Null),
+            ("quoteMint", json!("Q")),
+            ("decimals", json!(300)),
+            ("breakdown", json!([])),
+            ("breakdown", Value::Null),
+        ] {
+            let mut r = base.clone();
+            r[k] = v;
+            rows.push(r);
+        }
+        rows.push(json!({"pool":"pump","action":"create","initialBuy":"1"}));
+        rows.push(json!({"pool":"pump","action":"create","initialBuy":"0"}));
+        rows.push(json!({"pool":"other","action":"create","initialBuy":"x","breakdown":[{}]}));
+        let mut r = base.clone();
+        r["quoteMint"] = json!("Q");
+        r["quoteDecimals"] = json!(9);
+        rows.push(r);
+        for r in &rows {
+            let mut out = Vec::new();
+            assert_eq!(rejected_ops(r), row_ops(r, &mut out).skipped_ops, "{r}");
+        }
+        let mut out = Vec::new();
+        assert_eq!(row_ops(&base, &mut out).skipped_ops, 4);
+        assert_eq!(out.len(), 1);
+    }
 
     #[test]
     fn a_huge_fee_rate_gives_no_bps_instead_of_overflowing() {

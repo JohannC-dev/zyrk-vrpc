@@ -117,6 +117,14 @@ fn trades_come_in_chain_order_with_their_indices() -> Result<()> {
         (24, 24, 24)
     );
     let reader = ColumnsReader::open(dir, Live::Off)?;
+    // Both sealed-frame decoders, with the hour's `order.t2`.
+    let scopes = [
+        Scope::Token(address("mint", 0)),
+        Scope::Token(address("mint", 1)),
+        Scope::Wallet(address("bot", 1)),
+    ];
+    let (batches, _, (flat, _)) = decoders_agree(&reader, &scopes, H0 * H, (H0 + 1) * H);
+    assert!(batches > 0 && flat > 0);
     for scope in [
         Scope::Token(address("mint", 0)),
         Scope::Wallet(address("bot", 1)),

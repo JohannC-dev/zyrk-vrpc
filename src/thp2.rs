@@ -13,35 +13,118 @@ use std::{
     path::{Path, PathBuf},
 };
 const FRAME_LIMIT: u64 = 256 << 20;
-/// Day index for market-wide reads (volume search); the primary key is per mint.
-/// Kept out of `SCHEMA` and idempotent so every open path can apply it, which
-/// also backfills the index on stores created before it existed.
-pub const TOKEN_DAYS_DAY_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS token_days_day ON token_days(day);";
+/// Day index of an index version 1 `token_days` (market-wide reads; the
+/// primary key is per mint). Version 1 stores created before it existed gain
+/// it when the collector upgrades them.
+const TOKEN_DAYS_DAY_INDEX: &str = "CREATE INDEX IF NOT EXISTS token_days_day ON token_days(day);";
 /// Rows a wallet page decodes at once from `wallets.t2` before checking
 /// whether it is full.
 pub const WALLET_ROWS_STEP: usize = 256;
 /// Index format: 1 = THP2 storage v2 (`wallets.t2` per hour instead of the
-/// wallet tables, `hours.blocks_file`). `migrate_index` upgrades a version 0
-/// index in place; the old wallet tables are then dead weight until
-/// `history2 drop-wallet-tables` copies the index without them.
-pub const INDEX_VERSION: i64 = 1;
-pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; PRAGMA user_version=1;
+/// wallet tables, `hours.blocks_file`); 2 = token rows split in two tables of
+/// the same key, `token_blocks` (what plans a read) and `token_curves`, so
+/// that planning never walks pages filled with curves (see [`TokenLayout`]).
+/// `migrate_index` upgrades a version 0 or 1 index in place; the old wallet
+/// tables are then dead weight until `history2 drop-wallet-tables` copies the
+/// index without them. The row stats of `hours` (`ts_min`, `ts_max`,
+/// `norm_skips`, [`crate::hour_bounds`]) are additive nullable columns of
+/// any version, not a version of their own.
+pub const INDEX_VERSION: i64 = 2;
+/// Oldest index version readers accept: a version 1 index until the
+/// collector starts its split (readers are deployed first).
+pub const MIN_READ_VERSION: i64 = 1;
+pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; PRAGMA user_version=2;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2');
+CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2', ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER, content_hash BLOB);
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;";
-/// `token_days` rows: one per (mint, day, hour of day) since index version 1,
-/// so that sealing an hour inserts its rows instead of rewriting the day's.
-/// `hod = -1`: a whole day written by index version 0. Readers merge a day's
-/// rows in `hod` order, which is provider order, and ignore the rows of an
-/// hour absent from `hours`: the writer inserts them, in short transactions,
-/// before the `hours` row that publishes them.
-pub const TOKEN_DAYS_INSERT: &str =
-    "INSERT OR REPLACE INTO token_days(mint,day,hod,blocks,curves) VALUES(?1,?2,?3,?4,?5)";
-/// Columns of an `hours` row as the writers insert it.
-pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+CREATE INDEX token_blocks_day ON token_blocks(day);
+INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))));
+INSERT OR IGNORE INTO meta(key,value) VALUES('wallet_days_epoch', CAST(random() AS TEXT));";
+/// The tables and index of index version 2 that version 1 lacks.
+const SPLIT_TABLES: &str = "CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+CREATE INDEX token_blocks_day ON token_blocks(day);";
+/// Gives the store its id ([`store_id`]) unless it has one. Part of
+/// [`SCHEMA`] (a new store gets one with its index); applied again by every
+/// read-write open (`history2`), so that a store made before the id existed
+/// gets one at the collector's next start.
+pub const STORE_ID: &str =
+    "INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))))";
+
+/// The id of the store (`meta` row `store_id`: 16 random bytes, made once
+/// with the store, kept by copies of `index.sqlite`; a store rebuilt from
+/// the same archives gets another). Wallet ids are offsets in the store's
+/// `addrs.bin`, which only grows: they keep their meaning exactly as long as
+/// the store keeps its id. Derived files that hold wallet ids (the per-day
+/// wallet indexes) record it, and are ignored by a store of another id.
+/// `None`: no id yet (or unreadable).
+pub fn store_id(db: &Connection) -> Option<[u8; 16]> {
+    let hex: String = db
+        .query_row("SELECT value FROM meta WHERE key='store_id'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    let b = hex.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut id = [0u8; 16];
+    for (i, v) in id.iter_mut().enumerate() {
+        *v = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(id)
+}
+/// Columns of an `hours` row as the writers insert it, its row stats
+/// ([`crate::hour_bounds`]: `ts_min`, `ts_max`, `norm_skips`, NULL when
+/// unknown) in the same statement. Writers of an older version name only
+/// the first seven columns: their rows get NULL stats.
+///
+/// `content_hash` (?11): SHA-256 of the hour's rows as stored, in stored
+/// order (each row's `sha256(JSON)` as the seal verifies it, block after
+/// block), computed by the seal ([`content_hash`]); kept by the rewrites
+/// that keep the rows (recompression, block cuts, dropped signatures). Files
+/// derived from an hour's rows (`derived/<name>/cols.t2`, the pre-decoded
+/// columns of `history-columns`) record it: they are stale once the hour's
+/// content changes, which [`content_revision`] alone does not tell (two seals
+/// with the same name, rows, blocks and receipt share it). NULL for rows of
+/// older writers.
+pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt,ts_min,ts_max,norm_skips,content_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)";
+
+/// [`HOURS_INSERT`]'s `content_hash` of rows given in stored order by
+/// their `sha256(JSON)` (the seal's own check of each block row).
+#[derive(Default)]
+pub struct ContentHash(sha2::Sha256);
+impl ContentHash {
+    pub fn row(&mut self, row_sha256: &[u8; 32]) {
+        use sha2::Digest;
+        self.0.update(row_sha256);
+    }
+    pub fn finish(self, rows: u64) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = self.0;
+        h.update(rows.to_le_bytes());
+        h.finalize().into()
+    }
+}
+/// Directory of the files derived from the hours' rows by `thp2-derived`
+/// (`history_columns::derived`): `derived/<name>/`, written by its own
+/// service (the store read-only, this directory writable, as `order/`).
+pub const DERIVED_DIR: &str = "derived";
+/// A derived file being written (`derived/<name>/cols.build.t2`, renamed
+/// once synced): the collector's start sweep removes one left over.
+pub const DERIVED_BUILDING: &str = "cols.build.t2";
+
+/// Removes what `thp2-derived` derived from an hour's rows: every writer
+/// that replaces or removes the hour does (seal, repair, `remove-hours`,
+/// retention), as it removes `order.t2`. Readers also check the hour's
+/// `content_hash`, so a file written in between is never used.
+pub fn remove_derived(dir: &Path, name: &str) {
+    std::fs::remove_dir_all(dir.join(DERIVED_DIR).join(name)).ok();
+}
 /// Tables of index version 0 that `wallets.t2` replaces.
 pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_trades",
@@ -50,45 +133,463 @@ pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_days",
 ];
 
-/// Upgrades a version 0 index to [`INDEX_VERSION`] in one transaction:
-/// `hours.blocks_file`, and `token_days` copied with `hod = -1` for its whole
-/// days (readers are blocked meanwhile: seconds to a minute, once). The old
-/// wallet tables are left in place. Idempotent.
+/// Where the token rows of an index are. A token row is keyed by
+/// `(mint, day, hod)`: one per (mint, day, hour of day) since index version
+/// 1, so that sealing an hour inserts its rows instead of rewriting the
+/// day's; `hod = -1` is a whole day written by index version 0. Readers
+/// merge a day's rows in `hod` order, which is provider order, and ignore the
+/// rows of an hour absent from `hours`: the writer inserts them, in short
+/// transactions, before the `hours` row that publishes them.
+///
+/// Readers determine the layout in the read transaction of their query
+/// ([`in_read_tx`]) and read through [`TokenLayout::blocks`],
+/// [`TokenLayout::curves`] or [`TokenLayout::rows`]. Every layout change
+/// renames the tables a reader of the previous layout queries, so a query
+/// built for a stale layout fails ("no such table") instead of reading part
+/// of the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenLayout {
+    /// Index version 1: `token_days(mint,day,hod,blocks,curves)`.
+    Inline,
+    /// Index version 2 while the collector splits a version 1 index, by short
+    /// transactions ([`split_step`]): the rows not moved yet are in
+    /// `token_days_v1` (the version 1 table renamed, with its day index),
+    /// the others (moved, and every row written since) in `token_blocks` and
+    /// `token_curves`. Each transaction keeps every key in exactly one of the
+    /// two places.
+    Splitting,
+    /// Index version 2: `token_blocks(mint,day,hod,blocks)`, with its day
+    /// index, and `token_curves(mint,day,hod,curves)`, same keys.
+    Split,
+}
+
+/// Tables of one place of the token rows ([`TokenLayout::places`]): the
+/// table of `mint,day,hod,blocks` and its index on `day` (which also holds
+/// `mint` and `hod`, the rest of the primary key), the table of
+/// `mint,day,hod,curves` (the same table when inline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenPlace {
+    pub blocks: &'static str,
+    pub curves: &'static str,
+    pub day_index: &'static str,
+}
+
+/// Key of a token row: `(mint, day, hod)`.
+pub type TokenKey = (u32, i64, i64);
+
+/// A column of the token rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenCol {
+    Blocks,
+    Curves,
+}
+impl TokenCol {
+    pub fn name(self) -> &'static str {
+        match self {
+            TokenCol::Blocks => "blocks",
+            TokenCol::Curves => "curves",
+        }
+    }
+}
+
+impl TokenLayout {
+    /// The layout of the index `db` is connected to, as of the current
+    /// transaction (call it inside the transaction of the query).
+    pub fn of(db: &Connection) -> Result<TokenLayout> {
+        let mut st = db.prepare_cached(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('token_days','token_days_v1','token_blocks')",
+        )?;
+        let names: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let has = |n: &str| names.iter().any(|x| x == n);
+        Ok(
+            match (has("token_days"), has("token_days_v1"), has("token_blocks")) {
+                (true, false, false) => TokenLayout::Inline,
+                (false, true, true) => TokenLayout::Splitting,
+                (false, false, true) => TokenLayout::Split,
+                _ => anyhow::bail!("unknown token tables {names:?}"),
+            },
+        )
+    }
+
+    /// Source (table or subquery, for `FROM`) of `mint,day,hod,blocks`.
+    /// Constraints on `mint` (and `day`) use the primary keys, on `day`
+    /// alone the day indexes.
+    pub fn blocks(self) -> &'static str {
+        match self {
+            TokenLayout::Inline => "token_days",
+            TokenLayout::Splitting => {
+                "(SELECT mint,day,hod,blocks FROM token_blocks UNION ALL SELECT mint,day,hod,blocks FROM token_days_v1)"
+            }
+            TokenLayout::Split => "token_blocks",
+        }
+    }
+
+    /// Source of `mint,day,hod,curves`, for constraints on `mint` (or the
+    /// whole key): `token_curves` has no day index; [`TokenLayout::rows`]
+    /// serves a constraint on `day` alone.
+    pub fn curves(self) -> &'static str {
+        match self {
+            TokenLayout::Inline => "token_days",
+            TokenLayout::Splitting => {
+                "(SELECT mint,day,hod,curves FROM token_curves UNION ALL SELECT mint,day,hod,curves FROM token_days_v1)"
+            }
+            TokenLayout::Split => "token_curves",
+        }
+    }
+
+    /// Source of `mint,day,hod,blocks,curves`: the rows of the blocks table
+    /// (its indexes), each with its curves looked up by key.
+    pub fn rows(self) -> &'static str {
+        match self {
+            TokenLayout::Inline => "token_days",
+            TokenLayout::Splitting => {
+                "(SELECT b.mint AS mint,b.day AS day,b.hod AS hod,b.blocks AS blocks,c.curves AS curves FROM token_blocks b CROSS JOIN token_curves c ON c.mint=b.mint AND c.day=b.day AND c.hod=b.hod UNION ALL SELECT mint,day,hod,blocks,curves FROM token_days_v1)"
+            }
+            TokenLayout::Split => {
+                "(SELECT b.mint AS mint,b.day AS day,b.hod AS hod,b.blocks AS blocks,c.curves AS curves FROM token_blocks b CROSS JOIN token_curves c ON c.mint=b.mint AND c.day=b.day AND c.hod=b.hod)"
+            }
+        }
+    }
+
+    /// Where the rows are: one place, two while splitting (each key is in
+    /// exactly one of them). For readers that look rows up by key, place by
+    /// place, instead of through the `UNION ALL` of [`TokenLayout::blocks`].
+    pub fn places(self) -> &'static [TokenPlace] {
+        const INLINE: TokenPlace = TokenPlace {
+            blocks: "token_days",
+            curves: "token_days",
+            day_index: "token_days_day",
+        };
+        const SPLIT: TokenPlace = TokenPlace {
+            blocks: "token_blocks",
+            curves: "token_curves",
+            day_index: "token_blocks_day",
+        };
+        const V1: TokenPlace = TokenPlace {
+            blocks: "token_days_v1",
+            curves: "token_days_v1",
+            day_index: "token_days_day",
+        };
+        match self {
+            TokenLayout::Inline => &[INLINE],
+            TokenLayout::Splitting => &[SPLIT, V1],
+            TokenLayout::Split => &[SPLIT],
+        }
+    }
+
+    pub fn source(self, col: TokenCol) -> &'static str {
+        match col {
+            TokenCol::Blocks => self.blocks(),
+            TokenCol::Curves => self.curves(),
+        }
+    }
+}
+
+/// Runs `f` in a read transaction: the caller's, or one of its own when `db`
+/// is in autocommit mode (several statements then see one state of the
+/// index, its token layout included).
+pub fn in_read_tx<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !db.is_autocommit() {
+        return f();
+    }
+    db.execute_batch("BEGIN")?;
+    let r = f();
+    let end = db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    let v = r?;
+    end?;
+    Ok(v)
+}
+
+/// Writes a token row, replacing the row of its key (wherever the layout
+/// holds it). Inside the caller's write transaction, `layout` read in it.
+pub fn put_token_row(
+    db: &Connection,
+    layout: TokenLayout,
+    (mint, day, hod): TokenKey,
+    blocks: &[u8],
+    curves: &[u8],
+) -> Result<()> {
+    if layout == TokenLayout::Inline {
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO token_days(mint,day,hod,blocks,curves) VALUES(?1,?2,?3,?4,?5)",
+        )?
+        .execute(params![mint, day, hod, blocks, curves])?;
+        return Ok(());
+    }
+    if layout == TokenLayout::Splitting {
+        db.prepare_cached("DELETE FROM token_days_v1 WHERE mint=?1 AND day=?2 AND hod=?3")?
+            .execute(params![mint, day, hod])?;
+    }
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO token_blocks(mint,day,hod,blocks) VALUES(?1,?2,?3,?4)",
+    )?
+    .execute(params![mint, day, hod, blocks])?;
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO token_curves(mint,day,hod,curves) VALUES(?1,?2,?3,?4)",
+    )?
+    .execute(params![mint, day, hod, curves])?;
+    Ok(())
+}
+
+/// Replaces the blocks of an existing token row, its curves unchanged.
+pub fn set_token_blocks(
+    db: &Connection,
+    layout: TokenLayout,
+    (mint, day, hod): TokenKey,
+    blocks: &[u8],
+) -> Result<()> {
+    let tables: &[&str] = match layout {
+        TokenLayout::Inline => &["token_days"],
+        TokenLayout::Splitting => &["token_blocks", "token_days_v1"],
+        TokenLayout::Split => &["token_blocks"],
+    };
+    for t in tables {
+        db.prepare_cached(&format!(
+            "UPDATE {t} SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3"
+        ))?
+        .execute(params![mint, day, hod, blocks])?;
+    }
+    Ok(())
+}
+
+/// Deletes a token row (blocks and curves).
+pub fn delete_token_row(
+    db: &Connection,
+    layout: TokenLayout,
+    (mint, day, hod): TokenKey,
+) -> Result<()> {
+    let tables: &[&str] = match layout {
+        TokenLayout::Inline => &["token_days"],
+        TokenLayout::Splitting => &["token_blocks", "token_curves", "token_days_v1"],
+        TokenLayout::Split => &["token_blocks", "token_curves"],
+    };
+    for t in tables {
+        db.prepare_cached(&format!(
+            "DELETE FROM {t} WHERE mint=?1 AND day=?2 AND hod=?3"
+        ))?
+        .execute(params![mint, day, hod])?;
+    }
+    Ok(())
+}
+
+/// Deletes at most `limit` token rows matching `filter` (a condition on
+/// `mint`, `day`, `hod`, with parameters `p`), blocks and curves, in one
+/// transaction of its own. The number of rows deleted (0: none left).
+pub fn delete_token_rows(
+    db: &Connection,
+    filter: &str,
+    p: impl rusqlite::Params,
+    limit: usize,
+) -> Result<usize> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let layout = TokenLayout::of(&tx)?;
+    let keys: Vec<TokenKey> = tx
+        .prepare_cached(&format!(
+            "SELECT mint,day,hod FROM {} WHERE {filter} LIMIT {}",
+            layout.blocks(),
+            limit.min(i64::MAX as usize)
+        ))?
+        .query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for &k in &keys {
+        delete_token_row(&tx, layout, k)?;
+    }
+    tx.commit()?;
+    Ok(keys.len())
+}
+
+/// Upgrades an index to [`INDEX_VERSION`] in place. Idempotent. Version 0
+/// becomes version 1 in one transaction: `hours.blocks_file`, and
+/// `token_days` copied with `hod = -1` for its whole days (readers are
+/// blocked meanwhile: seconds to a minute, once). The old wallet tables are
+/// left in place. Version 1 becomes version 2 by one short transaction that
+/// only renames `token_days` to `token_days_v1` and creates the empty split
+/// tables ([`TokenLayout::Splitting`]); [`split_step`] then moves the rows.
+/// Any version gains the row stats columns of `hours`
+/// ([`crate::hour_bounds::ensure_columns`], NULL until sealed or filled).
 pub fn migrate_index(db: &Connection) -> Result<()> {
+    migrate_version(db)?;
+    crate::hour_bounds::ensure_columns(db)?;
+    ensure_content_hash(db)
+}
+
+/// Adds `hours.content_hash` ([`HOURS_INSERT`]) to an index without it (one
+/// short transaction, idempotent): additive and nullable, readers that do
+/// not know it never select it.
+pub fn ensure_content_hash(db: &Connection) -> Result<()> {
+    let has = |db: &Connection| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    if has(db)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if !has(&tx)? {
+        tx.execute_batch("ALTER TABLE hours ADD COLUMN content_hash BLOB")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_version(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == INDEX_VERSION {
         return Ok(());
     }
-    ensure!(version == 0, "unsupported THP2 index version {version}");
+    ensure!(
+        version == 0 || version == 1,
+        "unsupported THP2 index version {version}"
+    );
+    if version == 0 {
+        let tx =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let has: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='blocks_file')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            tx.execute_batch(
+                "ALTER TABLE hours ADD COLUMN blocks_file TEXT NOT NULL DEFAULT 'blocks.t2'",
+            )?;
+        }
+        let hod: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_days') WHERE name='hod')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !hod {
+            tx.execute_batch(
+                "ALTER TABLE token_days RENAME TO token_days_v0;
+                 DROP INDEX IF EXISTS token_days_day;
+                 CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+                 INSERT INTO token_days SELECT mint, day, -1, blocks, curves FROM token_days_v0;
+                 DROP TABLE token_days_v0;",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version=1")?;
+        tx.commit()?;
+    }
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    let has: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='blocks_file')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has {
-        tx.execute_batch(
-            "ALTER TABLE hours ADD COLUMN blocks_file TEXT NOT NULL DEFAULT 'blocks.t2'",
-        )?;
+    // Another process (`history2 split-token-rows` next to the collector)
+    // may have started the split since the version was read above.
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == INDEX_VERSION {
+        return Ok(());
     }
-    let hod: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_days') WHERE name='hod')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !hod {
-        tx.execute_batch(
-            "ALTER TABLE token_days RENAME TO token_days_v0;
-             DROP INDEX IF EXISTS token_days_day;
-             CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
-             INSERT INTO token_days SELECT mint, day, -1, blocks, curves FROM token_days_v0;
-             DROP TABLE token_days_v0;",
-        )?;
-        tx.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
-    }
+    // The day index of `token_days_v1` serves market-wide reads until the
+    // split ends.
+    tx.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
+    tx.execute_batch("ALTER TABLE token_days RENAME TO token_days_v1;")?;
+    tx.execute_batch(SPLIT_TABLES)?;
     tx.execute_batch(&format!("PRAGMA user_version={INDEX_VERSION}"))?;
     tx.commit()?;
     Ok(())
+}
+
+/// One transaction of [`split_step`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitBatch {
+    /// Rows moved.
+    pub rows: usize,
+    /// Bytes of blocks and curves moved.
+    pub bytes: u64,
+    /// The split is over (`token_days_v1` dropped, or no split under way).
+    pub done: bool,
+}
+
+/// Token rows [`split_step`] moves per transaction at most.
+pub const SPLIT_ROWS_PER_COMMIT: usize = 500;
+/// Bytes of token rows [`split_step`] moves per transaction, about (at least
+/// one row): a commit stays short with the rows of the busiest tokens too.
+pub const SPLIT_BYTES_PER_COMMIT: u64 = 1 << 20;
+
+/// Moves the first rows of `token_days_v1` (key order) to `token_blocks` and
+/// `token_curves`, at most `max_rows` rows and about `max_bytes` bytes, in
+/// one transaction; once `token_days_v1` is empty, drops it, which ends the
+/// split. Readers read both places meanwhile ([`TokenLayout::Splitting`]);
+/// a row the collector wrote since (in the new tables already) is newer and
+/// wins over the old one. Moved rows are written to compact new pages; the
+/// pages they leave go to the free list, which the next batches reuse: the
+/// file grows by about one batch at most. A no-op on another layout.
+pub fn split_step(db: &Connection, max_rows: usize, max_bytes: u64) -> Result<SplitBatch> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if TokenLayout::of(&tx)? != TokenLayout::Splitting {
+        return Ok(SplitBatch {
+            done: true,
+            ..SplitBatch::default()
+        });
+    }
+    let mut batch = SplitBatch::default();
+    let mut rows: Vec<(TokenKey, Vec<u8>, Vec<u8>)> = Vec::new();
+    {
+        let mut st = tx.prepare_cached(
+            "SELECT mint,day,hod,blocks,curves FROM token_days_v1 ORDER BY mint,day,hod LIMIT ?1",
+        )?;
+        let mut q = st.query([max_rows.max(1) as i64])?;
+        while let Some(r) = q.next()? {
+            let (blocks, curves): (Vec<u8>, Vec<u8>) = (r.get(3)?, r.get(4)?);
+            batch.bytes += (blocks.len() + curves.len()) as u64;
+            rows.push(((r.get(0)?, r.get(1)?, r.get(2)?), blocks, curves));
+            if batch.bytes >= max_bytes {
+                break;
+            }
+        }
+    }
+    batch.rows = rows.len();
+    if rows.is_empty() {
+        tx.execute_batch("DROP TABLE token_days_v1;")?;
+        tx.commit()?;
+        batch.done = true;
+        return Ok(batch);
+    }
+    {
+        let mut blocks = tx.prepare_cached(
+            "INSERT OR IGNORE INTO token_blocks(mint,day,hod,blocks) VALUES(?1,?2,?3,?4)",
+        )?;
+        let mut curves = tx.prepare_cached(
+            "INSERT OR IGNORE INTO token_curves(mint,day,hod,curves) VALUES(?1,?2,?3,?4)",
+        )?;
+        let mut old =
+            tx.prepare_cached("DELETE FROM token_days_v1 WHERE mint=?1 AND day=?2 AND hod=?3")?;
+        for ((mint, day, hod), b, c) in &rows {
+            blocks.execute(params![mint, day, hod, b])?;
+            curves.execute(params![mint, day, hod, c])?;
+            old.execute(params![mint, day, hod])?;
+        }
+    }
+    tx.commit()?;
+    Ok(batch)
+}
+
+/// How long the split stays off the index after a transaction that took
+/// `took`: at least as long as it held the lock, and longer than SQLite's
+/// longest busy-handler sleep (100 ms). Batches run back to back would leave
+/// the write lock free for microseconds only: a waiting reader or writer
+/// (a seal, retention, a repair) would then wait for the whole split rather
+/// than for one transaction.
+pub fn split_pause(took: std::time::Duration) -> std::time::Duration {
+    took.max(std::time::Duration::from_millis(150))
+}
+
+/// Runs [`split_step`] batches, each followed by its [`split_pause`], until
+/// the split is over or `budget` has elapsed; whether it is over.
+pub fn split_for(db: &Connection, budget: std::time::Duration) -> Result<bool> {
+    let t0 = std::time::Instant::now();
+    loop {
+        let t = std::time::Instant::now();
+        if split_step(db, SPLIT_ROWS_PER_COMMIT, SPLIT_BYTES_PER_COMMIT)?.done {
+            return Ok(true);
+        }
+        std::thread::sleep(split_pause(t.elapsed()));
+        if t0.elapsed() >= budget {
+            return Ok(false);
+        }
+    }
 }
 
 /// What identifies the content of a stored hour: its rows and their positions
@@ -172,6 +673,29 @@ impl HourFiles {
         let mut c = vec![0; b.length as usize];
         self.file.read_exact_at(&mut c, b.offset)?;
         decompress_frame(&c)
+    }
+}
+
+/// Compressed bytes of blocks [`Store::read_blocks`] reads together at most
+/// (a larger block alone).
+pub const BLOCK_GROUP_BYTES: u64 = 2 << 20;
+/// Test hook: [`BLOCK_GROUP_BYTES`] instead (0: default).
+#[doc(hidden)]
+pub static TEST_BLOCK_GROUP_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// A stored hour's blocks located, its files opened ([`Store::hour_blocks`]).
+pub struct HourBlocks {
+    files: HourFiles,
+    /// Index in `files.blocks` of each block id.
+    at: HashMap<u32, usize>,
+    sigs: Option<File>,
+    width: usize,
+}
+impl HourBlocks {
+    /// The plan: the hour's row, its blocks, the blocks file opened.
+    pub fn files(&self) -> &HourFiles {
+        &self.files
     }
 }
 
@@ -312,6 +836,9 @@ pub struct Store {
     /// Sealed hours whose wallet rows came from `wallets.t2`.
     pub wallet_file_hours: u64,
     pub compressed_read: u64,
+    /// Reads of blocks and signatures issued (a coalesced run counts once;
+    /// dictionary words of `addrs.bin` not counted).
+    pub block_preads: u64,
 }
 impl Store {
     pub fn directory(&self) -> &Path {
@@ -327,6 +854,14 @@ impl Store {
         let mut bytes = [0; 32];
         self.addrs.read_exact_at(&mut bytes, id as u64 * 32)?;
         Ok(bs58::encode(bytes).into_string())
+    }
+    /// Addresses of global ids `ids`, read overlapped ([`crate::pread::records`]):
+    /// one per distinct id, in id order.
+    pub fn addresses(&self, ids: &[u32]) -> Result<Vec<(u32, String)>> {
+        Ok(crate::pread::records::<32>(&self.addrs, ids)?
+            .into_iter()
+            .map(|(id, k)| (id, bs58::encode(k).into_string()))
+            .collect())
     }
     pub fn open(dir: &Path) -> Result<Store> {
         Self::open_inner(dir, false)
@@ -368,7 +903,7 @@ impl Store {
         ensure!(report["format"] == "THP2", "unsupported THP2 format");
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version == INDEX_VERSION,
+            (MIN_READ_VERSION..=INDEX_VERSION).contains(&version),
             "unsupported THP2 index version {version} (the collector upgrades version 0 at start)"
         );
         if snapshot {
@@ -405,6 +940,7 @@ impl Store {
             wallet_frames_read: 0,
             wallet_file_hours: 0,
             compressed_read: 0,
+            block_preads: 0,
         })
     }
 
@@ -423,6 +959,144 @@ impl Store {
         hour_files(&self.db, &self.dir, hour)
     }
 
+    /// The blocks of a stored hour, located in one query ([`hour_files`]),
+    /// with its blocks and signatures files opened: what [`Store::read_blocks`]
+    /// reads, whatever the index becomes after.
+    pub fn hour_blocks(&self, hour: i64) -> Result<HourBlocks> {
+        let files = self.hour_files(hour)?.context("hour")?;
+        let width = *self.widths.get(&hour).context("hour")?;
+        let sigs = match width {
+            0 => None,
+            _ => Some(File::open(
+                self.dir.join("hours").join(&files.name).join("sigs.bin"),
+            )?),
+        };
+        let at = files
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        Ok(HourBlocks {
+            files,
+            at,
+            sigs,
+            width,
+        })
+    }
+
+    /// Ends the read snapshot of [`Store::snapshot`] (a no-op without one):
+    /// a long job that planned its reads (files opened, locations known)
+    /// stops holding the index's shared lock. Queries after it see the
+    /// index as it is then.
+    pub fn end_snapshot(&self) -> Result<()> {
+        if !self.db.is_autocommit() {
+            self.db.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    /// `each(id, rows)` of blocks `ids` of `h`, in that order, the rows as
+    /// [`Store::block`] gives them. No query: the blocks (and their
+    /// signatures) are read [`BLOCK_GROUP_BYTES`] at a time, adjacent ones
+    /// with one pread ([`crate::pread::read_batches`]), the next group hinted
+    /// to the kernel while one is decoded; the dictionary words of a group in
+    /// one batch. Memory: one group, compressed and decompressed.
+    pub fn read_blocks(
+        &mut self,
+        h: &HourBlocks,
+        ids: &[u32],
+        each: &mut dyn FnMut(u32, &[Value]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::pread::{Batch, GAP, read_batches, will_need};
+        let locs = ids
+            .iter()
+            .map(|id| {
+                let b = h.at.get(id).map(|&i| &h.files.blocks[i]);
+                let b = b.with_context(|| format!("block {id} of hour {}", h.files.hour))?;
+                ensure!(b.length <= FRAME_LIMIT, "block length");
+                Ok(b)
+            })
+            .collect::<Result<Vec<&BlockLoc>>>()?;
+        let w = h.width as u64;
+        let limit = match TEST_BLOCK_GROUP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => BLOCK_GROUP_BYTES,
+            n => n,
+        };
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut start, mut bytes) = (0, 0u64);
+        for (i, b) in locs.iter().enumerate() {
+            if i > start && bytes + b.length > limit {
+                groups.push(start..i);
+                (start, bytes) = (i, 0);
+            }
+            bytes += b.length;
+        }
+        if start < locs.len() {
+            groups.push(start..locs.len());
+        }
+        let hint = |group: &[&BlockLoc]| {
+            for b in group {
+                will_need(&h.files.file, b.offset, b.length);
+                if let Some(sigs) = &h.sigs {
+                    will_need(sigs, u64::from(b.row_start) * w, u64::from(b.rows) * w);
+                }
+            }
+        };
+        for (g, range) in groups.iter().enumerate() {
+            let group = &locs[range.clone()];
+            let blocks: Vec<(u64, u64)> = group.iter().map(|b| (b.offset, b.length)).collect();
+            let sig_ranges: Vec<(u64, u64)> = group
+                .iter()
+                .map(|b| (u64::from(b.row_start) * w, u64::from(b.rows) * w))
+                .collect();
+            let mut batches = vec![Batch {
+                file: &h.files.file,
+                ranges: &blocks,
+                gap: GAP,
+            }];
+            if let Some(sigs) = &h.sigs {
+                batches.push(Batch {
+                    file: sigs,
+                    ranges: &sig_ranges,
+                    gap: GAP,
+                });
+            }
+            let read = read_batches(&batches)?;
+            self.block_preads += read.iter().map(|r| r.runs() as u64).sum::<u64>();
+            if let Some(next) = groups.get(g + 1) {
+                hint(&locs[next.clone()]);
+            }
+            let raws = (0..group.len())
+                .map(|k| decompress_frame(read[0].get(k)))
+                .collect::<Result<Vec<_>>>()?;
+            let ids: Vec<u32> = raws
+                .iter()
+                .filter_map(|raw| packed2::external_ids(raw).ok())
+                .flatten()
+                .collect();
+            let resolve = Self::resolver(&self.addrs, &ids);
+            for (k, b) in group.iter().enumerate() {
+                let s: &[u8] = match read.get(1) {
+                    Some(sigs) => sigs.get(k),
+                    None => &[],
+                };
+                let decoded = packed2::decode_with(&raws[k], &resolve)?;
+                ensure!(decoded.len() == b.rows as usize, "block rows");
+                let w = h.width;
+                let v = decoded
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| expand_stored(r, &s[i * w..(i + 1) * w]))
+                    .collect::<Result<Vec<_>>>()?;
+                self.blocks_read += 1;
+                self.compressed_read += b.length + s.len() as u64;
+                each(b.id, &v)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compressed frame of a block, decompressed: (rows, row_start, raw, compressed length).
     fn frame(&mut self, hour: i64, id: u32) -> Result<(u32, u32, Vec<u8>, u64)> {
         let (offset, length, rows, row_start, file): (u64, u64, u32, u32, String) = self.db.query_row(
@@ -432,6 +1106,7 @@ impl Store {
         )?;
         ensure!(length <= FRAME_LIMIT, "block length");
         self.open_files(hour, file)?;
+        self.block_preads += 1;
         let mut c = vec![0; length as usize];
         self.files
             .as_ref()
@@ -460,11 +1135,31 @@ impl Store {
     fn sigs(&self) -> Option<&File> {
         self.files.as_ref().and_then(|f| f.2.as_ref())
     }
-    fn external(addrs: &File) -> impl Fn(u32) -> Result<String> + '_ {
-        move |id| {
-            let mut k = [0u8; 32];
-            addrs.read_exact_at(&mut k, id as u64 * 32)?;
-            Ok(bs58::encode(k).into_string())
+    /// The global words of frame `raw`, fetched in one overlapped batch, as
+    /// the resolver of `decode_with`. A word the batch could not read (bad
+    /// frame, id past `addrs.bin`) is read alone when asked for, as before.
+    fn external<'f>(addrs: &'f File, raw: &[u8]) -> Result<impl Fn(u32) -> Result<String> + 'f> {
+        let ids = packed2::external_ids(raw).unwrap_or_default();
+        Ok(Self::resolver(addrs, &ids))
+    }
+    /// Words `ids` fetched in one overlapped batch, as the resolver of
+    /// `decode_with`; a word the batch could not read (id past `addrs.bin`)
+    /// is read alone when asked for.
+    fn resolver<'f>(addrs: &'f File, ids: &[u32]) -> impl Fn(u32) -> Result<String> + use<'f> {
+        let known: HashMap<u32, String> = crate::pread::records::<32>(addrs, ids)
+            .map(|v| {
+                v.into_iter()
+                    .map(|(id, k)| (id, bs58::encode(k).into_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        move |id| match known.get(&id) {
+            Some(s) => Ok(s.clone()),
+            None => {
+                let mut k = [0u8; 32];
+                addrs.read_exact_at(&mut k, id as u64 * 32)?;
+                Ok(bs58::encode(k).into_string())
+            }
         }
     }
     /// Expanded rows of one block (row_start of the block returned too).
@@ -475,8 +1170,9 @@ impl Store {
             let mut s = vec![0; rows as usize * w];
             if let Some(sigs) = self.sigs() {
                 sigs.read_exact_at(&mut s, row_start as u64 * w as u64)?;
+                self.block_preads += 1;
             }
-            let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs))?;
+            let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs, &raw)?)?;
             ensure!(decoded.len() == rows as usize, "block rows");
             let v = decoded
                 .into_iter()
@@ -514,7 +1210,7 @@ impl Store {
             return Err(RowOutOfBlock { position: p, rows }.into());
         }
         ensure!(packed2::row_count(&raw)? == rows as usize, "block rows");
-        let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs))?;
+        let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs, &raw)?)?;
         let w = self.widths[&hour];
         let mut s = vec![0; w];
         let v = decoded
@@ -599,7 +1295,7 @@ impl Store {
                     }
                     let raw = &frames[&group[0].0];
                     let decoded =
-                        packed2::decode_rows(raw, &positions, &Self::external(&self.addrs))?;
+                        packed2::decode_rows(raw, &positions, &Self::external(&self.addrs, raw)?)?;
                     let mut v = Vec::with_capacity(group.len());
                     for (r, g) in decoded.into_iter().zip(group) {
                         let sig = self.signature(hour, p.entries[g.2], w)?;
@@ -641,29 +1337,34 @@ impl Store {
         Ok(s)
     }
 
-    /// `token_days` rows of a mint over days `[since_day, until_day]`, in
-    /// provider order (day, hour): `(day, column)`. A row of an hour not
-    /// published in `hours` (written ahead of its hour, see `append_hour`) is
-    /// left out.
+    /// Token rows of a mint over days `[since_day, until_day]`, in provider
+    /// order (day, hour): `(day, column)`, read in one read transaction
+    /// whatever the layout. A row of an hour not published in `hours`
+    /// (written ahead of its hour, see `append_hour`) is left out.
     pub fn token_days(
         &self,
         mint: u32,
-        col: &str,
+        col: TokenCol,
         since_day: i64,
         until_day: i64,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
-        let mut st = self.db.prepare(&format!(
-            "SELECT day,hod,{col} FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day, hod"
-        ))?;
-        let mut v = Vec::new();
-        let mut q = st.query(params![mint, since_day, until_day])?;
-        while let Some(r) = q.next()? {
-            let (day, hod): (i64, i64) = (r.get(0)?, r.get(1)?);
-            if self.published(day, hod) {
-                v.push((day, r.get(2)?));
+        in_read_tx(&self.db, || {
+            let layout = TokenLayout::of(&self.db)?;
+            let mut st = self.db.prepare_cached(&format!(
+                "SELECT day,hod,{} FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day, hod",
+                col.name(),
+                layout.source(col)
+            ))?;
+            let mut v = Vec::new();
+            let mut q = st.query(params![mint, since_day, until_day])?;
+            while let Some(r) = q.next()? {
+                let (day, hod): (i64, i64) = (r.get(0)?, r.get(1)?);
+                if self.published(day, hod) {
+                    v.push((day, r.get(2)?));
+                }
             }
-        }
-        Ok(v)
+            Ok(v)
+        })
     }
 
     /// Whether a `token_days` row is visible: a whole day (`hod = -1`), or
@@ -754,22 +1455,378 @@ CREATE INDEX token_days_day ON token_days(day);";
         assert_eq!(v, INDEX_VERSION);
         let row = hour_row(&db, 480000)?.unwrap();
         assert_eq!(row.blocks_file, "blocks.t2");
-        let s = Store::open(dir.path())?;
-        assert_eq!(
-            s.token_days(7, "blocks", 19999, 20001)?,
-            vec![(20000, vec![0, 0, 0, 1])]
-        );
-        let hod: i64 = db.query_row("SELECT hod FROM token_days", [], |r| r.get(0))?;
+        // Version 1 rows, in `token_days_v1` until the split moves them.
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Splitting);
+        let hod: i64 = db.query_row("SELECT hod FROM token_days_v1", [], |r| r.get(0))?;
         assert_eq!(hod, -1);
-        let index: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='token_days_day')",
-            [],
-            |r| r.get(0),
-        )?;
-        assert!(index);
+        let s = Store::open(dir.path())?;
+        let read = |s: &Store| -> Result<_> {
+            Ok((
+                s.token_days(7, TokenCol::Blocks, 19999, 20001)?,
+                s.token_days(7, TokenCol::Curves, 19999, 20001)?,
+            ))
+        };
+        let want = (vec![(20000, vec![0, 0, 0, 1])], vec![(20000, vec![1, 2])]);
+        assert_eq!(read(&s)?, want);
+        while !split_step(&db, 1, 1)?.done {}
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Split);
+        assert_eq!(read(&s)?, want);
+        let index = |name: &str| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+                [name],
+                |r| r.get(0),
+            )?)
+        };
+        assert!(index("token_blocks_day")?);
+        assert!(!index("token_days_day")?, "dropped with token_days_v1");
         // The old wallet tables stay until drop-wallet-tables.
         let n: i64 = db.query_row("SELECT count(*) FROM wallet_days", [], |r| r.get(0))?;
         assert_eq!(n, 1);
+        Ok(())
+    }
+
+    /// Index version 1 as stores were created before the token rows split.
+    const SCHEMA_V1: &str = "PRAGMA user_version=1;
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2');
+CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
+CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+CREATE INDEX token_days_day ON token_days(day);";
+
+    const DAY: i64 = 20_000;
+
+    /// A store directory with an index made by `schema`, its hours of days
+    /// `DAY` and `DAY + 1` published except hour 5 of `DAY + 1`.
+    fn store(schema: &str) -> Result<(tempfile::TempDir, Connection)> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("report.json"), r#"{"format":"THP2"}"#)?;
+        std::fs::write(dir.path().join("addrs.bin"), [])?;
+        let db = Connection::open(dir.path().join("index.sqlite"))?;
+        db.execute_batch(schema)?;
+        for h in (DAY * 24..(DAY + 2) * 24).filter(|h| *h != (DAY + 1) * 24 + 5) {
+            // As writers of these versions insert (no row stats).
+            db.execute(
+                "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![h, hour_name(h * 3_600_000), 0, 0, 0, 0, "r"],
+            )?;
+        }
+        Ok((dir, db))
+    }
+
+    /// Token rows of mints 1..=6 over two days: hour rows, a whole day,
+    /// a row of the unpublished hour, curves of every size class (inline,
+    /// overflow pages, empty).
+    fn rows() -> Vec<(TokenKey, Vec<u8>, Vec<u8>)> {
+        let mut v = Vec::new();
+        for mint in 1..=6u32 {
+            for day in [DAY, DAY + 1] {
+                let hods: Vec<i64> = match mint {
+                    1 => vec![-1],
+                    _ => (0..24).filter(|h| (h + mint as i64) % 3 != 0).collect(),
+                };
+                for hod in hods {
+                    let n = (mint as usize * 37 + (hod + 1) as usize * 311) % 9_000;
+                    let curves = vec![(mint as u8) ^ (hod as u8); if mint == 6 { 0 } else { n }];
+                    let blocks = vec![hod as u8, mint as u8, day as u8];
+                    v.push(((mint, day, hod), blocks, curves));
+                }
+            }
+        }
+        v
+    }
+
+    /// `mint, day, hod, blocks, curves`.
+    type DayRow = (u32, i64, i64, Vec<u8>, Vec<u8>);
+
+    /// Everything readers read of the token rows: per mint, both columns
+    /// (`Store::token_days`); market-wide, the rows of each day (volume
+    /// search) and each row's curves by key.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Reads {
+        blocks: Vec<Vec<(i64, Vec<u8>)>>,
+        curves: Vec<Vec<(i64, Vec<u8>)>>,
+        days: Vec<DayRow>,
+        by_key: Vec<Option<Vec<u8>>>,
+    }
+
+    fn reads(dir: &Path) -> Result<Reads> {
+        let s = Store::snapshot(dir)?;
+        let layout = TokenLayout::of(&s.db)?;
+        let mut r = Reads {
+            blocks: Vec::new(),
+            curves: Vec::new(),
+            days: Vec::new(),
+            by_key: Vec::new(),
+        };
+        for mint in 0..=7 {
+            r.blocks
+                .push(s.token_days(mint, TokenCol::Blocks, DAY - 1, DAY + 1)?);
+            r.curves
+                .push(s.token_days(mint, TokenCol::Curves, DAY, DAY + 3)?);
+        }
+        let mut st = s.db.prepare(&format!(
+            "SELECT mint,day,hod,blocks,curves FROM {} WHERE day>=?1 AND day<=?2",
+            layout.rows()
+        ))?;
+        r.days = st
+            .query_map([DAY, DAY + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        r.days.sort();
+        let mut st = s.db.prepare(&format!(
+            "SELECT curves FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+            layout.curves()
+        ))?;
+        for ((m, d, h), _, _) in rows() {
+            r.by_key
+                .push(st.query_row(params![m, d, h], |r| r.get(0)).optional()?);
+        }
+        Ok(r)
+    }
+
+    fn count(db: &Connection, table: &str) -> Result<i64> {
+        Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn a_fresh_index_keeps_blocks_and_curves_apart() -> Result<()> {
+        let (dir, db) = store(SCHEMA)?;
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Split);
+        for (k, b, c) in rows() {
+            put_token_row(&db, TokenLayout::Split, k, &b, &c)?;
+        }
+        let r = reads(dir.path())?;
+        // Mint 1's whole days, mint 2's hours but the unpublished one.
+        assert_eq!(
+            r.blocks[1],
+            vec![(DAY, vec![255, 1, 32]), (DAY + 1, vec![255, 1, 33])]
+        );
+        let want: Vec<i64> = rows()
+            .iter()
+            .filter(|((m, d, h), _, _)| *m == 2 && !(*d == DAY + 1 && *h == 5))
+            .map(|((_, d, _), _, _)| *d)
+            .collect();
+        assert_eq!(r.curves[2].iter().map(|x| x.0).collect::<Vec<_>>(), want);
+        assert_eq!(r.days.len(), rows().len());
+        assert!(r.by_key.iter().all(Option::is_some));
+        assert_eq!(count(&db, "token_blocks")?, count(&db, "token_curves")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_1_index_reads_the_same_before_during_and_after_its_split() -> Result<()> {
+        let (dir, db) = store(SCHEMA_V1)?;
+        for (k, b, c) in rows() {
+            put_token_row(&db, TokenLayout::Inline, k, &b, &c)?;
+        }
+        // New readers read a version 1 index (they are deployed first).
+        let want = reads(dir.path())?;
+        assert_eq!(want.days.len(), rows().len());
+        // A reader of the old layout fails instead of reading part of the rows.
+        let old = Connection::open_with_flags(
+            dir.path().join("index.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let stale = "SELECT count(*) FROM token_days WHERE mint=2";
+        assert!(old.query_row(stale, [], |r| r.get::<_, i64>(0))? > 0);
+        migrate_index(&db)?;
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Splitting);
+        assert!(old.query_row(stale, [], |r| r.get::<_, i64>(0)).is_err());
+        assert_eq!(reads(dir.path())?, want);
+        // Small batches; after each commit, every key is in one place and
+        // every read is the same.
+        let total = rows().len() as i64;
+        let mut batches = 0;
+        loop {
+            let b = split_step(&db, 7, 20_000)?;
+            if b.done {
+                break;
+            }
+            assert!(b.rows >= 1 && b.rows <= 7);
+            batches += 1;
+            let (moved, left) = (count(&db, "token_blocks")?, count(&db, "token_days_v1")?);
+            assert_eq!(moved + left, total);
+            assert_eq!(count(&db, "token_curves")?, moved);
+            let both: i64 = db.query_row(
+                "SELECT count(*) FROM token_blocks b JOIN token_days_v1 o USING(mint,day,hod)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(both, 0);
+            assert_eq!(reads(dir.path())?, want, "after batch {batches}");
+        }
+        assert!(batches >= total / 7, "{batches} batches");
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Split);
+        assert_eq!(reads(dir.path())?, want);
+        assert_eq!(
+            split_step(&db, 7, 20_000)?,
+            SplitBatch {
+                done: true,
+                ..Default::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rows_written_during_the_split_win_over_the_old_ones() -> Result<()> {
+        let (dir, db) = store(SCHEMA_V1)?;
+        for (k, b, c) in rows() {
+            put_token_row(&db, TokenLayout::Inline, k, &b, &c)?;
+        }
+        migrate_index(&db)?;
+        split_step(&db, 10, u64::MAX)?;
+        // A rewrite of a row not moved yet (mint 5), and of a moved one (mint 1).
+        let layout = TokenLayout::of(&db)?;
+        let moved: i64 = db.query_row(
+            "SELECT count(*) FROM token_blocks WHERE mint IN (1, 5)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(moved, 2, "mint 1 moved, mint 5 not");
+        put_token_row(&db, layout, (5, DAY, 0), b"new", b"curves5")?;
+        put_token_row(&db, layout, (1, DAY, -1), b"one", b"curves1")?;
+        set_token_blocks(&db, layout, (5, DAY, 2), b"cut")?;
+        set_token_blocks(&db, layout, (1, DAY + 1, -1), b"cut1")?;
+        let check = || -> Result<()> {
+            let s = Store::open(dir.path())?;
+            let b5 = s.token_days(5, TokenCol::Blocks, DAY, DAY)?;
+            assert_eq!(b5[0].1, b"new");
+            assert_eq!(b5[1].1, b"cut");
+            assert_eq!(
+                s.token_days(5, TokenCol::Curves, DAY, DAY)?[0].1,
+                b"curves5"
+            );
+            assert_eq!(
+                s.token_days(1, TokenCol::Blocks, DAY, DAY + 1)?,
+                vec![(DAY, b"one".to_vec()), (DAY + 1, b"cut1".to_vec())]
+            );
+            assert_eq!(
+                s.token_days(1, TokenCol::Curves, DAY, DAY)?[0].1,
+                b"curves1"
+            );
+            Ok(())
+        };
+        check()?;
+        while !split_step(&db, 10, u64::MAX)?.done {}
+        check()?;
+        assert_eq!(count(&db, "token_blocks")?, rows().len() as i64);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_token_rows_removes_their_curves_in_every_layout() -> Result<()> {
+        for (schema, split) in [(SCHEMA, None), (SCHEMA_V1, None), (SCHEMA_V1, Some(40))] {
+            let (dir, db) = store(schema)?;
+            let layout = TokenLayout::of(&db)?;
+            for (k, b, c) in rows() {
+                put_token_row(&db, layout, k, &b, &c)?;
+            }
+            if let Some(n) = split {
+                migrate_index(&db)?;
+                split_step(&db, n, u64::MAX)?;
+                assert_eq!(TokenLayout::of(&db)?, TokenLayout::Splitting);
+            }
+            // An hour, then (by batches of 4) a whole day.
+            delete_token_rows(&db, "day=?1 AND hod=?2", params![DAY + 1, 4], 1000)?;
+            while delete_token_rows(&db, "day < ?1", [DAY + 1], 4)? > 0 {}
+            let left = |db: &Connection| -> Result<Vec<TokenKey>> {
+                let layout = TokenLayout::of(db)?;
+                let mut keys = Vec::new();
+                for src in [layout.blocks(), layout.curves()] {
+                    let mut st =
+                        db.prepare(&format!("SELECT mint,day,hod FROM {src} ORDER BY 1,2,3"))?;
+                    keys.push(
+                        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                            .collect::<Result<Vec<TokenKey>, _>>()?,
+                    );
+                }
+                assert_eq!(
+                    keys[0], keys[1],
+                    "curves without blocks or blocks without curves"
+                );
+                Ok(keys.pop().unwrap())
+            };
+            let want: Vec<TokenKey> = rows()
+                .into_iter()
+                .map(|x| x.0)
+                .filter(|(_, d, h)| *d == DAY + 1 && *h != 4)
+                .collect();
+            assert_eq!(left(&db)?, want);
+            if split.is_some() {
+                while !split_step(&db, 7, u64::MAX)?.done {}
+                assert_eq!(left(&db)?, want);
+            }
+            drop(dir);
+        }
+        Ok(())
+    }
+
+    /// Readers' queries use the primary keys and day indexes in every layout:
+    /// no scan of a token table.
+    #[test]
+    fn token_reads_never_scan_a_token_table() -> Result<()> {
+        let (_dir, db) = store(SCHEMA_V1)?;
+        let mut layouts = vec![(TokenLayout::Inline, db)];
+        let (_dir2, db2) = store(SCHEMA_V1)?;
+        migrate_index(&db2)?;
+        layouts.push((TokenLayout::Splitting, db2));
+        let (_dir3, db3) = store(SCHEMA)?;
+        layouts.push((TokenLayout::Split, db3));
+        for (layout, db) in &layouts {
+            assert_eq!(TokenLayout::of(db)?, *layout);
+            let queries = [
+                format!(
+                    "SELECT day,hod,blocks FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day, hod",
+                    layout.blocks()
+                ),
+                format!(
+                    "SELECT day,hod,curves FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day, hod",
+                    layout.curves()
+                ),
+                format!(
+                    "SELECT blocks FROM {} WHERE mint=?1 AND day=?2 AND hod IN (-1, ?3)",
+                    layout.blocks()
+                ),
+                format!(
+                    "SELECT curves FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+                    layout.curves()
+                ),
+                format!(
+                    "SELECT mint,day,hod,blocks FROM {} WHERE day>=?1 AND day<=?2",
+                    layout.blocks()
+                ),
+                format!(
+                    "SELECT mint,day,hod,curves FROM {} WHERE day>=?1 AND day<=?2",
+                    layout.rows()
+                ),
+                format!(
+                    "SELECT mint,day,hod FROM {} WHERE day=?1 AND hod=?2 LIMIT 500",
+                    layout.blocks()
+                ),
+                format!(
+                    "SELECT mint,day,hod FROM {} WHERE day < ?1 LIMIT 500",
+                    layout.blocks()
+                ),
+            ];
+            for q in &queries {
+                let n = q.matches('?').count();
+                let mut st = db.prepare(&format!("EXPLAIN QUERY PLAN {q}"))?;
+                let plan: Vec<String> = st
+                    .query_map(rusqlite::params_from_iter(vec![1i64; n]), |r| r.get(3))?
+                    .collect::<Result<_, _>>()?;
+                if std::env::var_os("THP2_PRINT_PLANS").is_some() {
+                    eprintln!("{layout:?}: {q}\n  {plan:?}");
+                }
+                assert!(
+                    !plan.iter().any(|p| p.starts_with("SCAN")),
+                    "{layout:?}: {q}: {plan:?}"
+                );
+            }
+        }
         Ok(())
     }
 

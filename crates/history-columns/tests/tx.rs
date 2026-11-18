@@ -116,6 +116,12 @@ fn reads_are_byte_identical_across_threads_readers_and_layouts() -> Result<()> {
         Scope::Token(address("mint", 0)),
         Scope::Wallet(address("bot", 1)),
     ];
+    // Both sealed-frame decoders, with the hour's `tx.t2`.
+    for d in [a.dir.path(), b.dir.path()] {
+        let reader = ColumnsReader::open(d, Live::Off)?;
+        let (batches, _, (flat, _)) = decoders_agree(&reader, &scopes, H0 * H, (H0 + 1) * H);
+        assert!(batches > 0 && flat > 0);
+    }
     for scope in &scopes {
         for all in [false, true] {
             let reader = ColumnsReader::open(a.dir.path(), Live::Off)?;

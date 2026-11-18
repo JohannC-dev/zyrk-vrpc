@@ -24,7 +24,7 @@ def snapshot(tag=SHA, generation='new', health='healthy'):
     return [dict(name=f'/{name}-{UUID}', id=f'{name}-{generation}',
                  image=f'ghcr.io/johannc-dev/token-history-rust:{tag}',
                  status='running', health=health if name == 'token-api' else 'none')
-            for name in ('thp2-live', 'thp2-order', 'token-api')]
+            for name in ('thp2-live', 'thp2-order', 'thp2-derived', 'token-api')]
 
 
 def funrun_snapshot(tag=SHA, generation='new', health='healthy'):
@@ -120,6 +120,12 @@ class DeploymentTests(unittest.TestCase):
         stopped[1]['status'] = 'exited'
         with self.assertRaises(TimeoutError):
             self.run_service([snapshot(generation='old')] + [stopped] * 3)
+
+    def test_derived_service_without_healthcheck_is_required(self):
+        # Same for thp2-derived: the host script must list it first.
+        old_host = [c for c in snapshot() if c['name'] != f'/thp2-derived-{UUID}']
+        with self.assertRaises(TimeoutError):
+            self.run_service([old_host] * 4)
 
     def test_api_without_healthcheck_does_not_count_as_ready(self):
         with self.assertRaises(TimeoutError):

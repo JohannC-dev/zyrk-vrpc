@@ -373,10 +373,15 @@ fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> 
     for x in [(HOUR % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![999u32, HOUR / 24, HOUR % 24, blocks, vec![0xffu8; 16]],
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (999, HOUR / 24, HOUR % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
+    drop(db);
     let s = Store::snapshot(dir.path())?;
     let window = |from: i64| {
         parse_query(&format!(
@@ -431,6 +436,20 @@ fn volume_cursor_preserves_mint_ties_and_usd_is_explicitly_unavailable() -> Resu
     assert!(first["items"][0]["mint"].as_str() < second["items"][0]["mint"].as_str());
     assert_eq!(first["items"][0]["volume"], second["items"][0]["volume"]);
     assert!(second["nextCursor"].is_null());
+    // The quote counted is named, as in `/totals`.
+    assert_eq!(first["quoteMint"], QUOTE);
+    assert_eq!(first["quoteDecimals"], 9);
+    // A ranking needs one quote: `auto` (per token) is refused.
+    let mut auto = p.clone();
+    auto.insert("quote".into(), "auto".into());
+    assert_eq!(
+        query::volume_search(&s, &auto)
+            .unwrap_err()
+            .downcast::<query::ApiError>()
+            .unwrap()
+            .code,
+        "invalid_quote"
+    );
     p.insert("currency".into(), "USD".into());
     assert_eq!(
         query::volume_search(&s, &p)
@@ -479,6 +498,105 @@ fn malformed_cursor_and_skipped_amounts_do_not_claim_complete_history() -> Resul
     Ok(())
 }
 
+/// A token quoted in another token (not SOL, not USDC): with `quote=auto` or
+/// that quote, its totals count in it, at the quote's decimals
+/// (`quoteDecimals` of its rows), complete since its creation. Without
+/// `quote` they stay in SOL (no trade), its quote listed in `quotes`.
+/// Before: a volume at 18 decimals never declared complete, no `quotes`.
+#[test]
+fn totals_of_a_token_quoted_in_another_token_use_its_quote_and_decimals() -> Result<()> {
+    const OTHER: &str = "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh";
+    let quoted = |mut r: Value| {
+        r["quoteMint"] = OTHER.into();
+        r["quoteDecimals"] = 8.into();
+        r
+    };
+    let mut create = quoted(row(0, true));
+    create["action"] = "create".into();
+    create["breakdown"] = json!([]);
+    let dir = fixture(&[
+        create,
+        quoted(row(1, true)),
+        quoted(row(2, false)),
+        quoted(row(3, true)),
+    ])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let by_default = query::token_totals(&mut s, MINT, &Default::default())?;
+    assert_eq!(
+        (
+            by_default["quoteMint"].as_str(),
+            by_default["buys"].as_u64()
+        ),
+        (Some(QUOTE), Some(0))
+    );
+    assert_eq!(
+        by_default["quotes"],
+        json!([{"quoteMint": OTHER, "buys": 2, "sells": 1}])
+    );
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let auto = query::token_totals(&mut s, MINT, &auto)?;
+    let mut p = query::Params::new();
+    p.insert("quote".into(), OTHER.into());
+    let asked = query::token_totals(&mut s, MINT, &p)?;
+    for t in [&auto, &asked] {
+        assert_eq!(t["quoteMint"], OTHER, "{t}");
+        assert_eq!(t["quoteDecimals"], 8);
+        assert_eq!(
+            (t["buys"].as_u64(), t["sells"].as_u64()),
+            (Some(2), Some(1))
+        );
+        // 3 × 1.25 at 8 decimals.
+        assert_eq!(t["cumulativeRaw"], "375000000");
+        assert_eq!(t["buyRaw"], "250000000");
+        assert_eq!(t["sinceCreation"]["complete"], true);
+        assert_eq!(
+            t["quotes"],
+            json!([{"quoteMint": OTHER, "buys": 2, "sells": 1}])
+        );
+        assert_eq!(t["metadata"]["quoteDecimals"], 8);
+    }
+    // SOL asked explicitly: no trade in it.
+    p.insert("quote".into(), QUOTE.into());
+    let sol = query::token_totals(&mut s, MINT, &p)?;
+    assert_eq!(
+        (sol["quoteMint"].as_str(), sol["buys"].as_u64()),
+        (Some(QUOTE), Some(0))
+    );
+    assert_eq!(sol["quoteDecimals"], 9);
+    Ok(())
+}
+
+/// A token with SOL trades keeps SOL by default, its other quotes listed.
+#[test]
+fn totals_default_to_sol_when_the_token_trades_in_sol() -> Result<()> {
+    let mut usdc = row(2, true);
+    usdc["quoteMint"] = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into();
+    usdc["quoteDecimals"] = 6.into();
+    let mut usdc2 = usdc.clone();
+    usdc2["_archiveLine"] = 3.into();
+    let dir = fixture(&[row(1, true), usdc, usdc2])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let t = query::token_totals(&mut s, MINT, &Default::default())?;
+    // `auto` too: the token has SOL trades, even if fewer than in USDC.
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let a = query::token_totals(&mut s, MINT, &auto)?;
+    assert_eq!(a["quoteMint"], QUOTE, "{a}");
+    assert_eq!(a["cumulativeRaw"], t["cumulativeRaw"]);
+    assert_eq!(t["quoteMint"], QUOTE);
+    assert_eq!(t["quoteDecimals"], 9);
+    assert_eq!(t["cumulativeRaw"], "1250000000");
+    assert_eq!(
+        t["quotes"],
+        json!([
+            {"quoteMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "buys": 2, "sells": 0},
+            {"quoteMint": QUOTE, "buys": 1, "sells": 0}
+        ])
+    );
+    Ok(())
+}
+
 #[test]
 fn unattributed_initial_buy_never_establishes_a_complete_lifetime() -> Result<()> {
     let mut c = row(0, true);
@@ -505,9 +623,12 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     for x in [((HOUR + 1) % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    db.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![mint, HOUR / 24, (HOUR + 1) % 24, blocks, vec![0xffu8; 16]],
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (mint, HOUR / 24, (HOUR + 1) % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
     let two_hours = parse_query(&format!(
         "since_ms={START}&until_ms={}&allow_partial=true",
@@ -527,7 +648,19 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     // Published: now read (and its corrupt curves surface).
     db.execute(
         token_history::thp2::HOURS_INSERT,
-        rusqlite::params![HOUR + 1, "2027-01-15-09", 0, 0, 0, 0, "r"],
+        rusqlite::params![
+            HOUR + 1,
+            "2027-01-15-09",
+            0,
+            0,
+            0,
+            0,
+            "r",
+            None::<i64>,
+            None::<i64>,
+            None::<i64>,
+            None::<Vec<u8>>
+        ],
     )?;
     let s = Store::snapshot(dir.path())?;
     assert!(query::volume_search(&s, &volume).is_err());
@@ -618,5 +751,318 @@ fn metadata_is_the_latest_row_of_the_last_block_and_info_reads_two_blocks() -> R
         query::token_totals(&mut s, MINT, &Default::default())?["metadata"],
         Value::Null
     );
+    Ok(())
+}
+
+/// Adds token `mint` (a new address) to the store `dir` with a row of
+/// `(day, hod)`: block entries in hours `hods` of the day, the curves of
+/// `rows` (`None`: an undecodable blob), its hour published.
+fn add_token(
+    dir: &std::path::Path,
+    mint: &str,
+    (day, hod): (i64, i64),
+    hods: &[i64],
+    rows: Option<&[Value]>,
+) -> Result<()> {
+    use std::io::Write;
+    let addrs = dir.join("addrs.bin");
+    let id = (std::fs::metadata(&addrs)?.len() / 32) as u32;
+    let key = token_history::history::address_key(mint);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&addrs)?
+        .write_all(&key)?;
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    db.execute("INSERT INTO keys VALUES(?1,?2)", rusqlite::params![key, id])?;
+    let mut blocks = Vec::new();
+    for &h in hods {
+        for x in [h as u128, 0, 0, 1] {
+            token_history::packed2::uint(&mut blocks, x);
+        }
+    }
+    let curves = match rows {
+        Some(rows) => {
+            let mut c = token_history::history::Curves::default();
+            for r in rows {
+                c.add_row(r);
+            }
+            c.encode()?
+        }
+        None => vec![0xff; 16],
+    };
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (id, day, hod),
+        &blocks,
+        &curves,
+    )?;
+    for h in if hod >= 0 { vec![hod] } else { hods.to_vec() } {
+        let hour = day * 24 + h;
+        db.execute(
+            "INSERT OR IGNORE INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,0,0,0,0,'fixture')",
+            rusqlite::params![hour, token_history::thp2::hour_name(hour * 3_600_000)],
+        )?;
+    }
+    Ok(())
+}
+
+/// A trade of `mint` at `ms`.
+fn trade(mint: &str, ms: i64) -> Value {
+    let mut r = row(1, true);
+    r["mint"] = mint.into();
+    r["poolId"] = mint.into();
+    r["timestamp"] = ms.into();
+    r
+}
+
+fn volume_mints(s: &Store, since_h: i64, until_h: i64) -> Result<Vec<String>> {
+    let v = query::volume_search(
+        s,
+        &parse_query(&format!(
+            "since={}&until={}&allow_partial=true&limit=1000",
+            since_h * 3600,
+            until_h * 3600
+        )),
+    )?;
+    let mut m: Vec<String> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["mint"].as_str().unwrap().to_owned())
+        .collect();
+    m.sort();
+    Ok(m)
+}
+
+/// The rows read for a window shorter than a day are those of its hours and
+/// of the hour on each side, within its days, plus whole-day rows (`hod =
+/// -1`); a row of another hour is never decoded (an undecodable one would
+/// fail the search), across a day boundary too.
+#[test]
+fn volume_search_reads_the_hours_around_the_window_and_whole_days_only() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24; // 00:00 of day `d`
+    let name = |n: u8| bs58::encode([n; 32]).into_string();
+    let (a, b, c, e, f, g) = (name(11), name(12), name(13), name(14), name(15), name(16));
+    let ms = |h: i64, min: i64| h * 3_600_000 + min * 60_000;
+    // `a` at 00:10 of day `d`; `b` at 23:30 of the day before.
+    add_token(dir.path(), &a, (d, 0), &[0], Some(&[trade(&a, ms(h0, 10))]))?;
+    add_token(
+        dir.path(),
+        &b,
+        (d - 1, 23),
+        &[23],
+        Some(&[trade(&b, ms(h0 - 1, 30))]),
+    )?;
+    // `c` at 02:00 of day `d`, undecodable: two hours after the window.
+    add_token(dir.path(), &c, (d, 2), &[2], None)?;
+    // `e` traded at 00:59 but stored in the 01:00 hour (the margin hour).
+    add_token(dir.path(), &e, (d, 1), &[1], Some(&[trade(&e, ms(h0, 59))]))?;
+    // Whole days: `f` active at 00:00 (00:20), `g` at 05:00 only, undecodable.
+    add_token(
+        dir.path(),
+        &f,
+        (d, -1),
+        &[0],
+        Some(&[trade(&f, ms(h0, 20))]),
+    )?;
+    add_token(dir.path(), &g, (d, -1), &[5], None)?;
+    let s = Store::snapshot(dir.path())?;
+    let mut want = vec![a.clone(), e.clone(), f.clone()];
+    want.sort();
+    assert_eq!(volume_mints(&s, h0, h0 + 1)?, want);
+    // The last hour of the day before: `b` only (`a`..`g` are in day `d`).
+    assert_eq!(volume_mints(&s, h0 - 1, h0)?, vec![b.clone()]);
+    // Not aligned (00:00 to 00:59): the same hours. The hour that ends at
+    // 02:00 reads 02:00 (`c`) as its margin: decoded.
+    assert!(volume_search_err(&s, h0, h0 + 1, 60).is_ok());
+    assert!(volume_search_err(&s, h0 + 1, h0 + 2, 0).is_err());
+    // `g`'s hour: its whole-day row is decoded.
+    assert!(volume_search_err(&s, h0 + 5, h0 + 6, 0).is_err());
+    Ok(())
+}
+
+/// A whole-day row (`hod` -1) is never covered by an hour's summary: with a
+/// summary of 23:00 of the day before (the margin hour of a window at 00:00),
+/// the day's tokens are still found.
+#[test]
+fn volume_search_reads_whole_day_rows_next_to_a_summarized_hour() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let name = |n: u8| bs58::encode([n; 32]).into_string();
+    let (b, f) = (name(31), name(32));
+    let ms = |h: i64, min: i64| h * 3_600_000 + min * 60_000;
+    add_token(
+        dir.path(),
+        &b,
+        (d - 1, 23),
+        &[23],
+        Some(&[trade(&b, ms(h0 - 1, 30))]),
+    )?;
+    add_token(
+        dir.path(),
+        &f,
+        (d, -1),
+        &[0],
+        Some(&[trade(&f, ms(h0, 20))]),
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    let name23 = token_history::thp2::hour_row(&s.db, h0 - 1)?.unwrap().name;
+    let sm = token_history::derived_summary::of_index(&s, h0 - 1, Default::default())?.unwrap();
+    token_history::derived_summary::write(dir.path(), &name23, &sm)?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(token_history::derived_summary::current(dir.path(), &s.db, h0 - 1).is_some());
+    assert_eq!(volume_mints(&s, h0, h0 + 1)?, vec![f.clone()]);
+    assert_eq!(volume_mints(&s, h0 - 1, h0)?, vec![b.clone()]);
+    Ok(())
+}
+
+/// The margin hour of the day before (23:00) is not read for a window of
+/// day `d`, from its summary either: its skipped operations do not mark the
+/// window partial (a summary would otherwise turn a 200 into a 409).
+#[test]
+fn volume_search_ignores_the_summary_of_a_margin_hour_of_another_day() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let m = bs58::encode([41u8; 32]).into_string();
+    let mut bad = trade(&m, (h0 - 1) * 3_600_000 + 30 * 60_000);
+    bad["breakdown"][0]["tokenAmount"] = "invalid".into();
+    add_token(dir.path(), &m, (d - 1, 23), &[23], Some(&[bad]))?;
+    // The window's own hour (00:00 of day `d`), with a trade.
+    let n = bs58::encode([42u8; 32]).into_string();
+    add_token(
+        dir.path(),
+        &n,
+        (d, 0),
+        &[0],
+        Some(&[trade(&n, h0 * 3_600_000 + 60_000)]),
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    let query = parse_query(&format!("since={}&until={}", h0 * 3600, (h0 + 1) * 3600));
+    // Without the summary: complete.
+    let before = query::volume_search(&s, &query)?;
+    assert_eq!(before["coverage"]["normalizationSkipped"], 0, "{before}");
+    let name23 = token_history::thp2::hour_row(&s.db, h0 - 1)?.unwrap().name;
+    let sm = token_history::derived_summary::of_index(&s, h0 - 1, Default::default())?.unwrap();
+    token_history::derived_summary::write(dir.path(), &name23, &sm)?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(token_history::derived_summary::current(dir.path(), &s.db, h0 - 1).is_some());
+    let v = query::volume_search(&s, &query)?;
+    assert_eq!(v["coverage"], before["coverage"], "{v}");
+    assert_eq!(v["items"], before["items"], "{v}");
+    Ok(())
+}
+
+/// `volume_search` of `[since_h, until_h)` hours, `until` moved back by
+/// `early` seconds.
+fn volume_search_err(s: &Store, since_h: i64, until_h: i64, early: i64) -> Result<Value> {
+    query::volume_search(
+        s,
+        &parse_query(&format!(
+            "since={}&until={}&allow_partial=true",
+            since_h * 3600,
+            until_h * 3600 - early
+        )),
+    )
+}
+
+/// A window of a day or more reads every row of its days: operations
+/// skipped in an hour outside the window still mark it incomplete.
+#[test]
+fn a_day_window_counts_skipped_operations_of_every_row_of_its_days() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let m = bs58::encode([21u8; 32]).into_string();
+    let mut bad = trade(&m, h0 * 3_600_000 + 60_000);
+    bad["breakdown"][0]["tokenAmount"] = "invalid".into();
+    add_token(dir.path(), &m, (d, 0), &[0], Some(&[bad]))?;
+    let s = Store::snapshot(dir.path())?;
+    let v = volume_search_err(&s, h0 + 12, h0 + 36, 0)?;
+    assert_eq!(v["coverage"]["normalizationSkipped"], 1);
+    // Shorter than a day: rows of other hours are not read.
+    let v = volume_search_err(&s, h0 + 12, h0 + 35, 0)?;
+    assert_eq!(v["coverage"]["normalizationSkipped"], 0);
+    Ok(())
+}
+
+/// Rows sent before 2026-10-29 18:15 UTC: the provider gave no
+/// `quoteDecimals` for any quote (archives and live alike, checked on the
+/// archive of 2026-10-18 15h: 0 of its 39 583 rows quoted outside SOL/USDC
+/// have them). A token quoted in ZEC (`A7bdi…`, 8 decimals) reads its trades
+/// at the decimals of the quote table (`ops::archived_quote_decimals`), like
+/// rows carrying them; totals too. A quote not in the table stays rejected
+/// (`normalizationSkipped`). Before: every trade rejected, the read refused
+/// without `allow_partial`.
+#[test]
+fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> {
+    const ZEC: &str = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
+    const UNKNOWN: &str = "Unknownquote11111111111111111111111111111111";
+    let quoted = |mut r: Value, q: &str| {
+        r["quoteMint"] = q.into();
+        r
+    };
+    let mut create = quoted(row(0, true), ZEC);
+    create["action"] = "create".into();
+    create["initialBuy"] = 1000.5.into();
+    create["txSigner"] = WALLET.into();
+    let rows = [
+        create,
+        quoted(row(1, true), ZEC),
+        quoted(row(2, false), ZEC),
+    ];
+    let dir = fixture(&rows)?;
+    let mut s = Store::snapshot(dir.path())?;
+    let p = params();
+    let mut p = p.clone();
+    p.insert("limit".into(), "10".into());
+    let r = query::token_operations(&mut s, MINT, &p)?;
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{r}");
+    for it in items {
+        assert_eq!(it["quote"]["mint"], ZEC);
+        assert_eq!(it["quote"]["decimals"], 8);
+        assert_eq!(it["quote"]["raw"], "125000000", "{it}");
+    }
+    assert_eq!(r["coverage"]["normalizationSkipped"], 0, "{r}");
+    // The same rows carrying `quoteDecimals` read the same.
+    let with: Vec<Value> = rows
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            r["quoteDecimals"] = 8.into();
+            r
+        })
+        .collect();
+    let dir2 = fixture(&with)?;
+    let mut s2 = Store::snapshot(dir2.path())?;
+    assert_eq!(
+        query::token_operations(&mut s2, MINT, &p)?["items"],
+        r["items"]
+    );
+    let w = query::wallet_operations(&mut s, WALLET, &p)?;
+    assert_eq!(w["items"].as_array().unwrap().len(), 3, "{w}");
+    let mut t = query::Params::new();
+    t.insert("quote".into(), "auto".into());
+    let t = query::token_totals(&mut s, MINT, &t)?;
+    assert_eq!(
+        (&t["quoteMint"], &t["quoteDecimals"], &t["cumulativeRaw"]),
+        (&json!(ZEC), &json!(8), &json!("375000000")),
+        "{t}"
+    );
+    assert_eq!(t["sinceCreation"]["complete"], true, "{t}");
+    assert_eq!(t["metadata"]["quoteDecimals"], 8, "{t}");
+    // A quote missing from the table: rejected as before.
+    let dir3 = fixture(&[quoted(row(1, true), UNKNOWN)])?;
+    let mut s3 = Store::snapshot(dir3.path())?;
+    let mut partial = p.clone();
+    partial.insert("allow_partial".into(), "true".into());
+    let u = query::token_operations(&mut s3, MINT, &partial)?;
+    assert_eq!(u["items"].as_array().unwrap().len(), 0, "{u}");
+    assert_eq!(u["coverage"]["normalizationSkipped"], 1);
     Ok(())
 }

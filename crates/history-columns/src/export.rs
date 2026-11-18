@@ -12,7 +12,7 @@
 //! `skipped`, `length`), its `addresses` dictionary, `signatures` when the
 //! read asked for them, and `columns`: `[name, type, offset]` for every typed
 //! column, with the JavaScript names of the SDK (`market.tokenReserve`,
-//! `order.txIndex`). `type` is `u8`, `u16`, `u32`, `i32`, `u64` or `f64`; the
+//! `order.txIndex`). `type` is `u8`, `u16`, `u32`, `i32`, `u64`, `i64` or `f64`; the
 //! byte length is `length × size`. A reader maps each column onto a typed
 //! array of that type without parsing anything: the arrays are the bytes the
 //! sandbox would hand to V8 (`NaN` payloads included).
@@ -59,14 +59,21 @@ macro_rules! le {
         }
     )*};
 }
-le!(u8 => "u8", u16 => "u16", u32 => "u32", i32 => "i32", u64 => "u64", f64 => "f64");
+le!(u8 => "u8", u16 => "u16", u32 => "u32", i32 => "i32", u64 => "u64", i64 => "i64", f64 => "f64");
 
 struct Writer {
     data: Vec<u8>,
     columns: Vec<Value>,
+    /// `HourBatch::columns`: a column not in the set is not written.
+    only: Option<u64>,
 }
 impl Writer {
     fn column<T: Le>(&mut self, name: &str, values: &[T]) {
+        if let (Some(m), Some(bit)) = (self.only, funrun_proto::columns::column::of(name))
+            && m & bit == 0
+        {
+            return;
+        }
         while !self.data.len().is_multiple_of(8) {
             self.data.push(0);
         }
@@ -88,6 +95,7 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
     let mut w = Writer {
         data: Vec::new(),
         columns: Vec::new(),
+        only: b.columns,
     };
     w.column("line", &b.line);
     w.column("op", &b.op);
@@ -134,8 +142,20 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
         "tx": b.tx.is_some(),
         "columns": Value::Null,
     });
+    if b.market.is_some() {
+        // Market flags carry one bit per virtual side: files without this
+        // mark lost the one-side reserves and are downloaded again.
+        header["virtualSides"] = json!(true);
+        // And the quote chain bits: files without this mark have none (the
+        // SDK reads their rows `quoteChainUnchecked`).
+        header["quoteChain"] = json!(true);
+    }
     if let Some(s) = &b.signatures {
         header["signatures"] = json!(s);
+    }
+    // A read with `columns`: the set it holds (the others are not written).
+    if let Some(m) = b.columns {
+        header["columnSet"] = json!(funrun_proto::columns::column::names(m));
     }
     if let Some(t) = skipped_times {
         header["skippedTimes"] = json!(t);
@@ -178,6 +198,17 @@ fn market(w: &mut Writer, m: &MarketColumns) {
     w.column("market.priorityFeeRaw", &m.priority_fee_raw);
     w.column("market.flags", &m.flags);
     w.column("market.event", &m.event);
+    // Only in a read that named them (`columns`), listed in `columnSet`.
+    if !m.virtual_token_reserve_signed.is_empty() || !m.virtual_quote_reserve_signed.is_empty() {
+        w.column(
+            "market.virtualTokenReserveSigned",
+            &m.virtual_token_reserve_signed,
+        );
+        w.column(
+            "market.virtualQuoteReserveSigned",
+            &m.virtual_quote_reserve_signed,
+        );
+    }
 }
 
 fn order(w: &mut Writer, o: &OrderColumns) {
@@ -256,6 +287,16 @@ pub fn request_from_query(
         Some(_) => return Err(bad("side must be buy, sell or any".into())),
     };
     let with_events = flag("with_events", false)?;
+    // `columns=timeMs,quoteRaw`: only these columns (`""`: none).
+    let columns = match get("columns") {
+        None => None,
+        Some(v) if v.is_empty() => Some(0),
+        Some(v) => Some(v.split(',').try_fold(0u64, |m, name| {
+            funrun_proto::columns::column::of(name)
+                .map(|bit| m | bit)
+                .ok_or_else(|| bad(format!("unknown column {name}")))
+        })?),
+    };
     Ok(ReadRequest {
         scope,
         since_ms,
@@ -268,6 +309,7 @@ pub fn request_from_query(
         with_events,
         with_order: flag("with_order", false)?,
         with_tx: flag("with_tx", false)?,
+        columns,
     })
 }
 
@@ -358,7 +400,7 @@ pub fn hour_response(
         return failure(ReadError {
             code: "export_too_large".into(),
             message: format!(
-                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise FUNRUN_EXPORT_MAX_MB",
+                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise the export size limit",
                 b.hour,
                 raw.len(),
                 bounds.max_bytes

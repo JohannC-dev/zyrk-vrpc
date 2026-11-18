@@ -47,7 +47,7 @@ pub(crate) const QUOTE_PRICE_USD: usize = 18;
 pub(crate) const SIGNATURE: usize = 19;
 /// Raw provider price (quote per token).
 pub(crate) const PRICE: usize = 20;
-const FIELDS: usize = 21;
+pub(crate) const FIELDS: usize = 21;
 
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
@@ -287,6 +287,11 @@ pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
 
 /// `ops::raw_units`.
 pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
+    signed_raw_units(v, decimals).filter(|r| *r >= 0)
+}
+
+/// [`raw_units`], negative values kept (PumpSwap virtual reserves).
+pub(crate) fn signed_raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
     let (n, scale) = dec(v)?;
     let d = decimals as u32;
     let r = if scale <= d {
@@ -298,14 +303,11 @@ pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
         }
         n / p
     };
-    if r < 0 {
-        return None;
-    }
     i64::try_from(r).ok()
 }
 
 /// `ops::mul_micro`.
-fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
+pub(crate) fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
     let (x, sx) = dec(a)?;
     let (y, sy) = dec(b)?;
     let p = x.checked_mul(y)?;
@@ -320,14 +322,15 @@ fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
 }
 
 /// Exact powers of ten representable as f64.
-const POW10: [f64; 23] = [
+pub(crate) const POW10: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
-const EXACT: i128 = 1 << 53;
+pub(crate) const EXACT: i128 = 1 << 53;
 /// `n / 10^scale` rounded once, as parsing its decimal text would.
 pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
-    if n.abs() < EXACT && (scale as usize) < POW10.len() {
+    // `unsigned_abs`: `abs` overflows on `i128::MIN` (a fuzzed value).
+    if n.unsigned_abs() < EXACT.unsigned_abs() && (scale as usize) < POW10.len() {
         // Both operands are exact: IEEE division rounds correctly.
         return n as f64 / POW10[scale as usize];
     }
@@ -337,7 +340,7 @@ pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
 }
 
 /// `ops::num_text` read as a number; `NaN` when absent.
-fn price(v: Option<&V<'_>>) -> f64 {
+pub(crate) fn price(v: Option<&V<'_>>) -> f64 {
     match v {
         Some(V::Dec(n, s)) => decimal_f64(*n, u32::from(*s)),
         Some(V::Num(t)) => t.parse().unwrap_or(f64::NAN),
@@ -478,7 +481,8 @@ impl<'a> Row<'a> {
         };
         let quote_decimals = match as_u64(self.get(QUOTE_DECIMALS)) {
             Some(d) => u8::try_from(d).ok(),
-            None => known_quote_decimals(quote),
+            None => known_quote_decimals(quote)
+                .or_else(|| token_history::serve::ops::archived_quote_decimals(quote)),
         };
         let (Some(decimals), Some(quote_decimals)) = (
             as_u64(self.get(DECIMALS)).and_then(|d| u8::try_from(d).ok()),
@@ -1157,6 +1161,8 @@ mod tests {
             (1 << 60, 9),
             (3, 25),
             (999_999_999_999, 12),
+            (i128::MIN, 9),
+            (i128::MAX, 0),
         ] {
             let text = history::dec_text(n, s);
             assert_eq!(decimal_f64(n, s), text.parse::<f64>().unwrap(), "{text}");

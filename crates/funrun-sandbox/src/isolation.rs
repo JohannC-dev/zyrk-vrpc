@@ -310,6 +310,27 @@ fn allow_list(arch: TargetArch) -> io::Result<SeccompFilter> {
             thread,
         )?])?],
     );
+    // Cold history reads (src/pread.rs), on files already open: a
+    // cache-only first try (`preadv2` with exactly `RWF_NOWAIT`, a `pread`
+    // that never waits for the disk) and a readahead hint (`posix_fadvise`
+    // with `WILLNEED` only: no `DONTNEED`, which could evict pages shared
+    // with other readers).
+    rules.insert(
+        libc::SYS_preadv2,
+        vec![rule(vec![cond(
+            5,
+            SeccompCmpOp::Eq,
+            libc::RWF_NOWAIT as u64,
+        )?])?],
+    );
+    rules.insert(
+        libc::SYS_fadvise64,
+        vec![rule(vec![cond(
+            3,
+            SeccompCmpOp::Eq,
+            libc::POSIX_FADV_WILLNEED as u64,
+        )?])?],
+    );
     // Reading limits only (`getrlimit` is `prlimit64(0, r, NULL, old)`).
     rules.insert(
         libc::SYS_prlimit64,
@@ -369,6 +390,39 @@ fn read_first_file(dir: &std::path::Path, depth: u32) -> io::Result<()> {
     }
 }
 
+/// The process-wide read queue of the history reader, started here as on
+/// the first cold read (after seccomp): its I/O threads read `file` and send
+/// a readahead hint.
+fn read_queue(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let q = history_columns::read_queue::Queue::global()
+        .ok_or_else(|| io::Error::other("read queue off or no I/O thread started"))?;
+    let read = q
+        .run_all(vec![0u64, 1], |o| {
+            let mut b = [0u8; 1];
+            file.read_exact_at(&mut b, o)?;
+            Ok(b[0])
+        })
+        .map_err(io::Error::other)?;
+    if read.len() != 2 {
+        return Err(io::Error::other("read queue lost a read"));
+    }
+    let hinted = file.try_clone()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    q.hint(move || {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a hint on an open descriptor.
+        let rc =
+            unsafe { libc::posix_fadvise(hinted.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+        let _ = tx.send(rc);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(0) => Ok(()),
+        Ok(e) => Err(io::Error::from_raw_os_error(e)),
+        Err(_) => Err(io::Error::other("readahead hint not served")),
+    }
+}
+
 /// Checks run by `funrun-sandbox --probe` after isolation; each value is
 /// `"ok"` or the error. Used by the tests and to check a deployment.
 pub fn probe(
@@ -385,6 +439,48 @@ pub fn probe(
         out.insert("read_history", result(readable(dir)));
         let write = std::fs::write(dir.join("probe-write"), b"x");
         out.insert("write_history", result(write));
+        let file = std::fs::read_dir(dir).ok().and_then(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_file())
+                .and_then(|p| std::fs::File::open(p).ok())
+        });
+        if let Some(f) = file {
+            use std::os::fd::AsRawFd;
+            let fd = f.as_raw_fd();
+            // SAFETY: hints on an open fd; the result is the errno only.
+            let advise = |advice| match unsafe { libc::posix_fadvise(fd, 0, 0, advice) } {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            };
+            out.insert(
+                "fadvise_willneed",
+                result(advise(libc::POSIX_FADV_WILLNEED)),
+            );
+            out.insert(
+                "fadvise_dontneed",
+                result(advise(libc::POSIX_FADV_DONTNEED)),
+            );
+            let mut buf = [0u8; 8];
+            let mut preadv2 = |flags| {
+                let iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast(),
+                    iov_len: buf.len(),
+                };
+                // SAFETY: one iovec over a local buffer, on an open fd.
+                let n = unsafe { libc::preadv2(fd, &iov, 1, 0, flags) };
+                let e = io::Error::last_os_error();
+                // Not cached yet / unsupported here: the call itself passed.
+                match (n, e.raw_os_error()) {
+                    (n, _) if n >= 0 => Ok(()),
+                    (_, Some(libc::EAGAIN | libc::EOPNOTSUPP)) => Ok(()),
+                    _ => Err(e),
+                }
+            };
+            out.insert("preadv2_nowait", result(preadv2(libc::RWF_NOWAIT)));
+            out.insert("preadv2_other_flags", result(preadv2(0)));
+            out.insert("read_queue", result(read_queue(&f)));
+        }
     }
     if let Some(dir) = live_index_dir {
         out.insert("read_live_index", result(readable(dir)));
@@ -398,6 +494,15 @@ pub fn probe(
     out.insert(
         "read_proc_self",
         result(std::fs::read("/proc/self/status").map(|_| ())),
+    );
+    // Opened before Landlock: the memory headroom reads it under seccomp.
+    out.insert(
+        "read_own_memory",
+        result(
+            crate::headroom::process_rss()
+                .map(|_| ())
+                .ok_or_else(|| io::Error::other("unavailable")),
+        ),
     );
     out.insert(
         "write_tmp",

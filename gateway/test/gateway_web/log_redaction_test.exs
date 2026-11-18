@@ -21,7 +21,7 @@ defmodule GatewayWeb.LogRedactionTest do
         "status" => "active",
         "accountStatus" => "active",
         "accountId" => "account-log",
-        "limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 2, "subs" => 5}
+        "limits" => %{"ws" => 2, "subs" => 5}
       }
     ])
 

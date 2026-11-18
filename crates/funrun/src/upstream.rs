@@ -409,6 +409,11 @@ pub trait Upstream: Send + Sync {
     async fn replay_prices(&self, _query: &ReplayQuery, _rule: &Value) -> Result<Value, Fault> {
         Err(fault(Kind::Infrastructure, "replay_unavailable"))
     }
+    /// What the admin snapshot shows of the calls to the data service
+    /// (`null`: not tracked, e.g. a test double).
+    fn health(&self) -> Value {
+        Value::Null
+    }
 }
 
 /// What a replay reads: a window, its tokens (`None`: every token), a cursor.
@@ -446,6 +451,12 @@ const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fault code of a replay source that asks to come back later; the message
 /// is the wait in milliseconds.
 pub const REPLAY_WAIT: &str = "replay_wait";
+/// Fault code of a replay source that token-api cannot serve at all
+/// (`503 replay_unavailable`): not retried.
+pub const REPLAY_UNAVAILABLE: &str = "replay_unavailable";
+/// What the user reads of a [`REPLAY_UNAVAILABLE`] fault.
+pub const REPLAY_UNAVAILABLE_MESSAGE: &str = "History replays are unavailable on this server for now; \
+     retrying does not help until the operator fixes it. Other history reads are not affected.";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -458,6 +469,55 @@ pub struct UpstreamConfig {
 pub struct HttpUpstream {
     config: UpstreamConfig,
     client: reqwest::Client,
+    calls: std::sync::Mutex<Calls>,
+}
+
+/// In-memory counters of the calls made (admin snapshot, [`Upstream::health`]):
+/// nothing is written anywhere. The top-level counters are the data
+/// service's (token-api); `gateway` counts the account checks apart, so a
+/// gateway outage does not read as a data service one.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Calls {
+    #[serde(flatten)]
+    data: CallStats,
+    gateway: CallStats,
+    /// Newest publication seen (its provider time, `time.ms`), and when.
+    newest_event_ms: Option<i64>,
+    newest_event_seen_at: Option<i64>,
+    /// Last successful read of the event feed, and the start of the
+    /// current run of reads (no gap over [`READING_GAP_MS`]). funrun reads
+    /// the feed only while a subscription or a volume window needs it: with
+    /// no read, an old `newestEventSeenAt` says nothing about the feed.
+    last_events_read_at: Option<i64>,
+    events_reading_since: Option<i64>,
+    head_seq: Option<i64>,
+    stream_losses: Option<i64>,
+}
+
+/// Reads further apart than this start a new run of reads
+/// ([`Calls::events_reading_since`]).
+const READING_GAP_MS: i64 = 5 * 60_000;
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallStats {
+    ok: u64,
+    /// No answer, an unreadable one, or a 5xx.
+    failed: u64,
+    consecutive_failures: u64,
+    last_ok_at: Option<i64>,
+    last_failure_at: Option<i64>,
+    last_failure_code: Option<String>,
+}
+
+/// Which service a call went to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Service {
+    /// token-api (history, events, price signals, replays).
+    Data,
+    /// The gateway (account checks).
+    Gateway,
 }
 
 fn unavailable() -> Fault {
@@ -479,7 +539,41 @@ impl HttpUpstream {
             .timeout(Duration::from_secs(15))
             .build()
             .expect("HTTP client");
-        HttpUpstream { config, client }
+        HttpUpstream {
+            config,
+            client,
+            calls: Default::default(),
+        }
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts an answer (`Ok(status)`) or a failure to get one.
+    fn note(&self, service: Service, result: Result<u16, &Fault>) {
+        let now = crate::model::now_ms();
+        let mut calls = self.calls();
+        let c = match service {
+            Service::Data => &mut calls.data,
+            Service::Gateway => &mut calls.gateway,
+        };
+        match result {
+            Ok(status) if status < 500 => {
+                c.ok += 1;
+                c.consecutive_failures = 0;
+                c.last_ok_at = Some(now);
+            }
+            other => {
+                c.failed += 1;
+                c.consecutive_failures += 1;
+                c.last_failure_at = Some(now);
+                c.last_failure_code = Some(match other {
+                    Ok(status) => format!("http_{status}"),
+                    Err(f) => f.code().to_string(),
+                });
+            }
+        }
     }
 
     fn url(base: &str, path: &str) -> String {
@@ -487,10 +581,27 @@ impl HttpUpstream {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Value), Fault> {
-        self.send_within(request, MAX_RESPONSE_BYTES).await
+        self.send_within(Service::Data, request, MAX_RESPONSE_BYTES)
+            .await
     }
 
     async fn send_within(
+        &self,
+        service: Service,
+        request: reqwest::RequestBuilder,
+        max: usize,
+    ) -> Result<(u16, Value), Fault> {
+        let result = self.receive(request, max).await;
+        match &result {
+            Ok((status, _)) => self.note(service, Ok(*status)),
+            // An answer too large is the caller's page, not an outage.
+            Err(f) if f.code() == "upstream_page_too_large" => self.note(service, Ok(200)),
+            Err(f) => self.note(service, Err(f)),
+        }
+        result
+    }
+
+    async fn receive(
         &self,
         request: reqwest::RequestBuilder,
         max: usize,
@@ -537,7 +648,9 @@ impl HttpUpstream {
             .timeout(REPLAY_TIMEOUT)
             .bearer_auth(&self.config.rust_token)
             .header("x-functions-query", "1");
-        let (status, body) = self.send_within(request, MAX_REPLAY_RESPONSE_BYTES).await?;
+        let (status, body) = self
+            .send_within(Service::Data, request, MAX_REPLAY_RESPONSE_BYTES)
+            .await?;
         // token-api never holds a request while it prepares an hour: it
         // answers "come back in N ms" (`replay_preparing`, `replay_busy`).
         let wait = || {
@@ -562,6 +675,15 @@ impl HttpUpstream {
                 Kind::Infrastructure,
                 "replay_prepare_failed",
                 &body.to_string(),
+            )),
+            // token-api cannot write its replay directory (a deployment
+            // setting): retrying does not help.
+            // The answer names the deployment setting: a fixed message for
+            // the user instead.
+            503 if body["error"] == "replay_unavailable" => Err(fault_msg(
+                Kind::Infrastructure,
+                REPLAY_UNAVAILABLE,
+                REPLAY_UNAVAILABLE_MESSAGE,
             )),
             s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),
             _ => Err(fault_msg(
@@ -596,10 +718,35 @@ impl HttpUpstream {
                     ("after_seq", after.to_string()),
                     ("limit", limit.to_string()),
                     ("type", kind.to_string()),
+                    // Trades carry `market` (reserves, fees, signer) only on
+                    // request since the feed made it opt-in; deliveries
+                    // promise it (`Operation.market`).
+                    ("market", "true".to_string()),
                 ],
             )
             .await?;
-        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
+        let page = EventPage::decode(body).map_err(|e| invalid_response("events", &e))?;
+        let newest = page.items.iter().filter_map(MarketEvent::time_ms).max();
+        let now = crate::model::now_ms();
+        let mut c = self.calls();
+        if c.last_events_read_at
+            .is_none_or(|last| now - last > READING_GAP_MS)
+        {
+            c.events_reading_since = Some(now);
+        }
+        c.last_events_read_at = Some(now);
+        c.head_seq = Some(page.head_seq);
+        if page.stream_losses.is_some() {
+            c.stream_losses = page.stream_losses;
+        }
+        if let Some(t) = newest
+            && c.newest_event_ms.is_none_or(|old| t > old)
+        {
+            c.newest_event_ms = Some(t);
+            c.newest_event_seen_at = Some(now);
+        }
+        drop(c);
+        Ok(page)
     }
 }
 
@@ -617,6 +764,10 @@ fn percent_encode(text: &str) -> String {
 
 #[async_trait]
 impl Upstream for HttpUpstream {
+    fn health(&self) -> Value {
+        serde_json::to_value(&*self.calls()).unwrap_or(Value::Null)
+    }
+
     async fn replay_events(&self, query: &ReplayQuery) -> Result<Value, Fault> {
         self.replay_read("/internal/v1/replay/events", &query.params())
             .await
@@ -653,7 +804,9 @@ impl Upstream for HttpUpstream {
             .get(url)
             .bearer_auth(&self.config.service_token)
             .header("x-functions-query", "1");
-        let (status, body) = self.send(request).await?;
+        let (status, body) = self
+            .send_within(Service::Gateway, request, MAX_RESPONSE_BYTES)
+            .await?;
         if status == 503 {
             return Err(fault(Kind::Infrastructure, "authorization_unavailable"));
         }
@@ -744,6 +897,40 @@ impl Upstream for HttpUpstream {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn calls_to_the_data_service_are_counted_in_memory() {
+        let upstream = HttpUpstream::new(UpstreamConfig {
+            // Nothing listens on port 9 of localhost: no answer.
+            rust_url: "http://127.0.0.1:9".into(),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "t".into(),
+        });
+        assert_eq!(upstream.health()["ok"], 0);
+        assert!(upstream.events(0, 1).await.is_err());
+        let health = upstream.health();
+        assert_eq!(health["failed"], 1);
+        assert_eq!(health["consecutiveFailures"], 1);
+        assert_eq!(health["lastFailureCode"], "upstream_unavailable");
+        // The account checks go to the gateway: counted apart.
+        assert!(upstream.allowed("a").await.is_err());
+        let health = upstream.health();
+        assert_eq!(health["failed"], 1);
+        assert_eq!(health["gateway"]["failed"], 1);
+        assert!(health["lastEventsReadAt"].is_null());
+        upstream.note(Service::Data, Ok(200));
+        let health = upstream.health();
+        assert_eq!(
+            (
+                health["ok"].as_u64(),
+                health["consecutiveFailures"].as_u64()
+            ),
+            (Some(1), Some(0))
+        );
+        upstream.note(Service::Data, Ok(503));
+        assert_eq!(upstream.health()["lastFailureCode"], "http_503");
+    }
+
     #[test]
     fn market_events_keep_unknown_fields() {
         let event = MarketEvent::decode(json!({
@@ -793,6 +980,44 @@ mod tests {
         );
     }
 
+    /// Live deliveries promise `Operation.market`: the feed only sends it to
+    /// a request that asks (`market=true`), for trades and pool events alike.
+    #[tokio::test]
+    async fn the_publication_feed_is_asked_for_market() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                lines.push(request.lines().next().unwrap_or_default().to_string());
+                let body = r#"{"headSeq":0,"oldestSeq":0,"items":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            lines
+        });
+        let up = HttpUpstream::new(UpstreamConfig {
+            rust_url: format!("http://{addr}"),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "s".into(),
+        });
+        up.events(0, 32).await.unwrap();
+        up.pool_events(0, 32).await.unwrap();
+        for line in seen.await.unwrap() {
+            assert!(line.starts_with("GET /internal/v1/events?"), "{line}");
+            assert!(line.contains("market=true"), "{line}");
+        }
+    }
+
     #[test]
     fn global_rules_omit_mint() {
         let rule = PriceRule {
@@ -806,5 +1031,42 @@ mod tests {
             serde_json::to_value(&rule).unwrap(),
             json!({"scope": "global", "mode": "rise", "factor": 2, "durationMs": 15000})
         );
+    }
+
+    /// `503 replay_unavailable` comes back as a fixed message: the answer of
+    /// token-api names a deployment setting the user must not see.
+    #[tokio::test]
+    async fn an_unavailable_replay_source_reads_as_a_fixed_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = r#"{"error":"replay_unavailable","detail":{"reason":"replay_dir_unwritable","message":"SECRET_SETTING_NAME"}}"#;
+            let reply = format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let up = HttpUpstream::new(UpstreamConfig {
+            rust_url: format!("http://{addr}"),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "s".into(),
+        });
+        let query = ReplayQuery {
+            since_ms: 0,
+            until_ms: 3_600_000,
+            mints: None,
+            cursor: None,
+            limit: 10,
+        };
+        let f = up.replay_events(&query).await.unwrap_err();
+        assert_eq!(f.0.code, REPLAY_UNAVAILABLE);
+        assert_eq!(f.0.message, REPLAY_UNAVAILABLE_MESSAGE);
+        assert!(!format!("{f:?}").contains("SECRET_SETTING_NAME"));
     }
 }

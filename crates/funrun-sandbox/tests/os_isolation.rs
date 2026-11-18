@@ -50,7 +50,17 @@ fn isolation_probe_refuses_everything_but_reading_history() {
     assert_eq!(report["landlock"], "FullyEnforced");
     let p = &result["probe"];
     assert_eq!(p["read_history"], "ok");
+    // Cold history reads: a cache-only pread and a readahead hint pass,
+    // the other variants (other flags, page eviction) stay refused.
+    assert_eq!(p["preadv2_nowait"], "ok");
+    assert_eq!(p["fadvise_willneed"], "ok");
+    // The read queue's I/O threads start under seccomp and read.
+    assert_eq!(p["read_queue"], "ok");
+    // The memory headroom reads its own resident memory, opened before.
+    assert_eq!(p["read_own_memory"], "ok");
     for denied in [
+        "preadv2_other_flags",
+        "fadvise_dontneed",
         "write_history",
         "read_etc_passwd",
         "read_proc_self",

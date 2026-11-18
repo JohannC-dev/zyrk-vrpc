@@ -108,6 +108,7 @@ fn columns(
         with_events: false,
         with_order: false,
         with_tx: false,
+        columns: None,
     };
     let mut out = Vec::new();
     while let Some(b) = reader.read_hour(&r).unwrap() {

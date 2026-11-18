@@ -29,7 +29,8 @@
 //!   from (32 bytes). A reader uses the file only when it equals the current one;
 //! - footer ([`FOOTER`] bytes): frame rows u32, frames u32, chunks u32,
 //!   version u32, wallets u64, entries u64, copied u64, frame table offset u64,
-//!   magic `THW2`, zstd level u32 (to recompress only once).
+//!   magic `THW2`, zstd level u32 (to recompress only once; bit [`INLINE`]
+//!   set when every copy frame stores its addresses inline).
 //!
 //! The file is written to a temporary name then renamed: a reader sees the old
 //! file or the new one, never a partial one.
@@ -74,6 +75,9 @@ pub const CHUNK_BYTES: usize = 16 << 10;
 pub const ACTIVE_ROWS: usize = 20;
 /// zstd level of a new file (recompressed later, see [`recompress`]).
 pub const LEVEL: i32 = 9;
+/// Footer flag beside the level: copy frames hold no global dictionary id.
+/// Files without it (older ones) are re-encoded by [`recompress`].
+pub const INLINE: u32 = 1 << 8;
 const FOOTER: usize = 56;
 /// Copied rows held in memory at once while writing (JSON bytes).
 const GROUP_ROWS: usize = 131_072;
@@ -255,15 +259,8 @@ impl Builder {
     }
 
     /// Writes the file at `path` (through `path.tmp`, then a rename), tagged
-    /// with `revision`. `external` maps a 32-byte address to its id in the
-    /// global dictionary, as for `blocks.t2`.
-    pub fn finish(
-        mut self,
-        path: &Path,
-        revision: &[u8; 32],
-        level: i32,
-        external: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
-    ) -> Result<Written> {
+    /// with `revision`. Addresses are stored inline in the copy frames.
+    pub fn finish(mut self, path: &Path, revision: &[u8; 32], level: i32) -> Result<Written> {
         self.spill
             .take()
             .context("builder finished")?
@@ -311,7 +308,7 @@ impl Builder {
                 .iter()
                 .map(|r| Ok(serde_json::from_slice::<Value>(r)?))
                 .collect::<Result<Vec<_>>>()?;
-            let c = zc.compress(&packed2::encode_with(&values, external)?)?;
+            let c = zc.compress(&packed2::encode(&values)?)?;
             out.write_all(&c)?;
             frames.push((offset, c.len() as u32));
             offset += c.len() as u64;
@@ -387,7 +384,13 @@ impl Builder {
             written.directory_bytes += c.len() as u64;
         }
         write_tail(
-            &mut out, offset, &frames, &chunks, revision, &written, level,
+            &mut out,
+            offset,
+            &frames,
+            &chunks,
+            revision,
+            &written,
+            level.max(0) as u32 | INLINE,
         )?;
         let f = out.into_inner()?;
         f.sync_all()?;
@@ -413,7 +416,8 @@ fn write_tail(
     chunks: &[(u32, u64, u64, u32)],
     revision: &[u8; 32],
     w: &Written,
-    level: i32,
+    // zstd level, with [`INLINE`] when set.
+    footer_level: u32,
 ) -> Result<()> {
     for (o, l) in frames {
         out.write_all(&o.to_le_bytes())?;
@@ -435,7 +439,7 @@ fn write_tail(
     out.write_all(&w.copied.to_le_bytes())?;
     out.write_all(&table.to_le_bytes())?;
     out.write_all(MAGIC)?;
-    out.write_all(&(level.max(0) as u32).to_le_bytes())?;
+    out.write_all(&footer_level.to_le_bytes())?;
     Ok(())
 }
 
@@ -486,7 +490,12 @@ pub struct WalletFile {
     pub copied: u64,
     /// zstd level the file was written with.
     pub level: i32,
+    /// Copy frames hold their addresses inline (no global dictionary id).
+    pub inline: bool,
 }
+
+/// Bytes read from the end of a wallet file at open (footer and tables).
+const TAIL: u64 = 64 << 10;
 
 impl WalletFile {
     /// Opens a wallet file. A missing file is an `std::io::Error` of kind
@@ -496,10 +505,32 @@ impl WalletFile {
     }
 
     pub fn from_file(file: File) -> Result<WalletFile> {
+        Self::from_file_with(file, |f, b, o| Ok(crate::pread::read_exact_at(f, b, o)?))
+    }
+
+    /// Opens a wallet file from what the page cache holds of its tail (footer
+    /// and tables), without waiting on the disk: `None` when they are not all
+    /// cached (or the file is unreadable). For readahead.
+    fn from_cache(file: File) -> Option<WalletFile> {
+        Self::from_file_with(file, |f, b, o| {
+            ensure!(crate::pread::read_cached(f, b, o) == b.len(), "not cached");
+            Ok(())
+        })
+        .ok()
+    }
+
+    fn from_file_with(
+        file: File,
+        read_at: impl Fn(&File, &mut [u8], u64) -> Result<()>,
+    ) -> Result<WalletFile> {
         let len = file.metadata()?.len();
         ensure!(len >= (FOOTER + 32) as u64, "wallet file too short");
-        let mut f = [0u8; FOOTER];
-        file.read_exact_at(&mut f, len - FOOTER as u64)?;
+        // Footer and tables in one pread from the end when they fit `TAIL`
+        // (a cold open waits on the disk once, not twice).
+        let tail_len = len.min(TAIL);
+        let mut tail = vec![0u8; tail_len as usize];
+        read_at(&file, &mut tail, len - tail_len)?;
+        let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
         ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
@@ -516,8 +547,14 @@ impl WalletFile {
             table.checked_add((size + FOOTER) as u64) == Some(len),
             "wallet file tables"
         );
-        let mut t = vec![0u8; size];
-        file.read_exact_at(&mut t, table)?;
+        let t = if table >= len - tail_len {
+            let at = (table - (len - tail_len)) as usize;
+            tail[at..at + size].to_vec()
+        } else {
+            let mut t = vec![0u8; size];
+            read_at(&file, &mut t, table)?;
+            t
+        };
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         let rd64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
         let frames: Vec<(u64, u32)> = (0..nf)
@@ -558,12 +595,42 @@ impl WalletFile {
             wallets,
             entries,
             copied,
-            level: u32_at(52) as i32,
+            level: (u32_at(52) & (INLINE - 1)) as i32,
+            inline: u32_at(52) & INLINE != 0,
         })
     }
 
     pub fn revision(&self) -> &[u8; 32] {
         &self.revision
+    }
+
+    /// Readahead of what a [`WalletFile::lookup`] of `wallet` in the file at
+    /// `path` waits on: its tail (footer and tables), and its directory
+    /// chunk once the tail is in the page cache (found from the cached
+    /// tail). Only `posix_fadvise(WILLNEED)` and cache-only reads: nothing is
+    /// waited for or decoded. `chunk`: look for the chunk too. Returns
+    /// whether the chunk was looked for, and the bytes hinted (one
+    /// [`crate::pread::HINT_STEP`] at most).
+    pub fn will_need_lookup(path: &Path, wallet: u32, chunk: bool) -> (bool, u64) {
+        let Ok(file) = File::open(path) else {
+            return (false, 0);
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return (false, 0);
+        };
+        if chunk
+            && let Ok(dup) = file.try_clone()
+            && let Some(wf) = Self::from_cache(dup)
+        {
+            let k = wf.chunks.partition_point(|c| c.0 <= wallet);
+            let sent = match k.checked_sub(1).and_then(|k| wf.chunks.get(k)) {
+                Some(&(_, _, off, l)) => crate::pread::will_need_step(&wf.file, off, l as u64),
+                None => 0,
+            };
+            return (true, sent);
+        }
+        let tail = len.min(TAIL);
+        (false, crate::pread::will_need_step(&file, len - tail, tail))
     }
 
     pub fn frame_count(&self) -> usize {
@@ -573,7 +640,7 @@ impl WalletFile {
     fn chunk(&self, k: usize) -> Result<Vec<u8>> {
         let (_, _, off, len) = self.chunks[k];
         let mut c = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut c, off)?;
+        crate::pread::read_exact_at(&self.file, &mut c, off)?;
         crate::thp2::decompress_within(&c, PART_LIMIT as u64)
     }
 
@@ -669,12 +736,52 @@ impl WalletFile {
     pub fn all(&self) -> Result<Vec<(u32, Postings)>> {
         let mut v = Vec::new();
         for k in 0..self.chunks.len() {
-            self.walk(k, &mut |w, read| {
-                v.push((w, read()?));
+            v.extend(self.chunk_postings(k)?);
+        }
+        Ok(v)
+    }
+
+    /// Every wallet of the hour, in id order: its directory chunks only
+    /// (postings skipped, no copy frame read). For `wallet_day_index`.
+    pub fn wallet_ids(&self) -> Result<Vec<u32>> {
+        let mut v = Vec::with_capacity(self.wallets.min(1 << 24) as usize);
+        for k in 0..self.chunks.len() {
+            self.walk(k, &mut |w, _| {
+                v.push(w);
                 Ok(false)
             })?;
         }
+        ensure!(
+            v.windows(2).all(|w| w[0] < w[1]) && v.len() as u64 == self.wallets,
+            "wallet file directory order"
+        );
         Ok(v)
+    }
+
+    /// The wallets of directory chunk `k` with their entries, in id order.
+    fn chunk_postings(&self, k: usize) -> Result<Vec<(u32, Postings)>> {
+        let mut v = Vec::new();
+        self.walk(k, &mut |w, read| {
+            v.push((w, read()?));
+            Ok(false)
+        })?;
+        Ok(v)
+    }
+
+    /// Copy frames `ids`, decompressed, read overlapped
+    /// ([`crate::pread::read_ranges`]).
+    pub fn frames(&self, ids: &[u32]) -> Result<Vec<Vec<u8>>> {
+        let ranges = ids
+            .iter()
+            .map(|&i| {
+                let (off, len) = *self.frames.get(i as usize).context("frame index")?;
+                Ok((off, len as u64))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::pread::read_ranges(&self.file, &ranges)?
+            .iter()
+            .map(|c| crate::thp2::decompress_within(c, PART_LIMIT as u64))
+            .collect()
     }
 
     /// Copy frame `i`, decompressed (packed2).
@@ -699,8 +806,39 @@ pub fn not_found(e: &anyhow::Error) -> bool {
 /// Rewrites a wallet file with every frame and chunk recompressed at `level`
 /// (same content, same revision) into `out`, through a temporary file and a
 /// durable rename; `path` is not touched (the caller installs `out` when the
-/// hour still has that revision). Returns (old size, new size).
-pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)> {
+/// hour still has that revision). Copy frames are re-encoded with their
+/// addresses inline (`external` resolves the global ids of older files).
+/// Returns (old size, new size).
+pub fn recompress(
+    path: &Path,
+    out_path: &Path,
+    level: i32,
+    external: &dyn Fn(u32) -> Result<String>,
+) -> Result<(u64, u64)> {
+    rewrite(path, out_path, level, external, &mut |_| None)
+}
+
+/// A copy of a wallet file in the older encoding: copy frames name the
+/// addresses `ids` maps by global id (tests of the migration only).
+#[doc(hidden)]
+pub fn legacy_copy(
+    path: &Path,
+    out_path: &Path,
+    ids: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
+    external: &dyn Fn(u32) -> Result<String>,
+) -> Result<(u64, u64)> {
+    let level = WalletFile::open(path)?.level;
+    rewrite(path, out_path, level, external, ids)
+}
+
+fn rewrite(
+    path: &Path,
+    out_path: &Path,
+    level: i32,
+    external: &dyn Fn(u32) -> Result<String>,
+    ids: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
+) -> Result<(u64, u64)> {
+    let mut inline = true;
     let wf = WalletFile::open(path)?;
     let old = wf.file.metadata()?.len();
     let tmp = out_path.with_extension("t2.tmp");
@@ -714,8 +852,19 @@ pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)
         copied: wf.copied,
         ..Default::default()
     };
+    // One frame at a time: an hour holds about a million copied rows, and
+    // all of them decoded at once took gigabytes.
     for i in 0..wf.frames.len() {
-        let c = zc.compress(&wf.frame(i as u32)?)?;
+        let values = packed2::decode_with(&wf.frame(i as u32)?, external)?;
+        let mut uses_ids = false;
+        let frame = packed2::encode_with(&values, &mut |k| {
+            let id = ids(k);
+            uses_ids |= id.is_some();
+            id
+        })?;
+        drop(values);
+        inline &= !uses_ids;
+        let c = zc.compress(&frame)?;
         out.write_all(&c)?;
         frames.push((offset, c.len() as u32));
         offset += c.len() as u64;
@@ -736,21 +885,33 @@ pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)
         &chunks,
         &wf.revision,
         &written,
-        level,
+        level.max(0) as u32 | if inline { INLINE } else { 0 },
     )?;
     let f = out.into_inner()?;
     f.sync_all()?;
     let new = f.metadata()?.len();
     drop(f);
-    // Same content: check it before replacing the file.
+    // Same content: check it before replacing the file, chunk by chunk and
+    // frame by frame (each old frame decoded again) to keep memory bounded.
     let back = WalletFile::open(&tmp)?;
     ensure!(
-        back.revision == wf.revision && back.all()? == wf.all()?,
+        back.revision == wf.revision
+            && (back.wallets, back.entries, back.copied) == (wf.wallets, wf.entries, wf.copied)
+            && back.chunks.len() == wf.chunks.len()
+            && back.frames.len() == wf.frames.len(),
         "recompressed wallet file differs"
     );
+    for k in 0..wf.chunks.len() {
+        ensure!(
+            (back.chunks[k].0, back.chunks[k].1) == (wf.chunks[k].0, wf.chunks[k].1)
+                && back.chunk_postings(k)? == wf.chunk_postings(k)?,
+            "recompressed wallet file differs"
+        );
+    }
     for i in 0..wf.frames.len() as u32 {
         ensure!(
-            back.frame(i)? == wf.frame(i)?,
+            packed2::decode_with(&back.frame(i)?, external)?
+                == packed2::decode_with(&wf.frame(i)?, external)?,
             "recompressed wallet frame differs"
         );
     }
@@ -764,7 +925,6 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
     let mut b = Builder::new(&out.with_extension("spill.tmp"), plan.hour)?;
     let names: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     let mut ids: HashMap<String, u32> = HashMap::new();
-    let mut keys: HashMap<[u8; 32], u32> = HashMap::new();
     for blk in &plan.blocks {
         let raw = plan.raw_block(blk)?;
         let rows = packed2::decode_with(&raw, &|e| {
@@ -777,9 +937,6 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
         })?;
         ensure!(rows.len() == blk.rows as usize, "block rows");
         for (id, name) in names.borrow_mut().drain() {
-            if let Ok(k) = <[u8; 32]>::try_from(crate::history::address_key(&name).as_slice()) {
-                keys.insert(k, id);
-            }
             ids.insert(name, id);
         }
         for (pos, reduced) in rows.iter().enumerate() {
@@ -798,7 +955,7 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
             })?;
         }
     }
-    b.finish(out, &plan.revision, level, &mut |k| keys.get(k).copied())
+    b.finish(out, &plan.revision, level)
 }
 
 /// Builds the wallet file of a stored hour from its blocks and installs it
@@ -831,12 +988,21 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
         let _ = fs::remove_file(&backup);
         let kept = fs::hard_link(&target, &backup).is_ok();
         let ours = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&tmp)?);
-        crate::thp2::rename_durable(&tmp, &target)?;
+        // A day index built from the file in place would no longer describe
+        // this one for certain (same revision, rebuilt directory): removed
+        // with the rename, under the days lock (no builder publishes one
+        // from the old file once this one is in place).
+        crate::wallet_day_index::replace_hour_file(store.directory(), hour, &tmp, &target)?;
         if !current(store)? {
             // Replaced in between (a repair sealed it anew): put back what
             // was there, or at least never leave this stale file in place.
             if kept {
-                crate::thp2::rename_durable(&backup, &target)?;
+                crate::wallet_day_index::replace_hour_file(
+                    store.directory(),
+                    hour,
+                    &backup,
+                    &target,
+                )?;
             } else if fs::metadata(&target)
                 .is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == ours)
             {
@@ -864,7 +1030,7 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
 }
 
 /// True when the hour's current wallet file holds what its blocks give
-/// (same entries and frame contents; the compression level may differ).
+/// (same entries and frame rows; the level and address encoding may differ).
 pub fn matches_blocks(store: &Store, hour: i64) -> Result<bool> {
     let plan = store.hour_files(hour)?.context("hour not stored")?;
     let Some(have) = current(&plan, store.directory())? else {
@@ -882,8 +1048,10 @@ pub fn matches_blocks(store: &Store, hour: i64) -> Result<bool> {
     if want.all()? != have.all()? || want.frame_count() != have.frame_count() {
         return Ok(false);
     }
+    // Rows compared, not bytes: an older file names addresses by global id.
+    let external = |e: u32| store.address(e);
     for i in 0..want.frame_count() as u32 {
-        if want.frame(i)? != have.frame(i)? {
+        if packed2::decode(&want.frame(i)?)? != packed2::decode_with(&have.frame(i)?, &external)? {
             return Ok(false);
         }
     }
@@ -951,6 +1119,120 @@ mod tests {
             1,
         )?;
         Ok(f)
+    }
+
+    fn address(tag: u8, i: u32) -> String {
+        let mut k = [tag; 32];
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        bs58::encode(k).into_string()
+    }
+
+    /// A wallet file of `rows` rows over `wallets` wallets (each traded by
+    /// one of them, in turn), every wallet active: all rows are copied.
+    fn synthetic(path: &Path, wallets: u32, rows: u32) -> Result<Written> {
+        let hour = 490_000;
+        let mut b = Builder::new(&path.with_extension("spill"), hour)?;
+        let mut ids = HashMap::new();
+        for n in 0..rows {
+            let w = address(1, n % wallets);
+            let row = serde_json::json!({
+                "mint": address(2, n % 7),
+                "signature": format!("sig{n}"),
+                "timestamp": hour * 3_600_000 + n as i64,
+                "_archiveLine": n,
+                "action": "buy",
+                "txSigner": w,
+                "tokenAmount": (n * 1000).to_string(),
+                "quoteAmount": n.to_string(),
+                "priceSol": 1.5e-7,
+                "breakdown": [{"action": "buy", "trader": w, "tokenAmount": "1", "quoteAmount": "2"}],
+            });
+            let next = ids.len() as u32;
+            b.add(n / 64, n % 64, &row, &row, &mut |t| {
+                Ok(*ids.entry(t.to_owned()).or_insert(next))
+            })?;
+        }
+        b.finish(path, &[7; 32], 1)
+    }
+
+    /// Every copied row of the file, frame by frame.
+    fn copied_rows(wf: &WalletFile) -> Result<Vec<Vec<Value>>> {
+        let none = |e: u32| -> Result<String> { bail!("global id {e}") };
+        (0..wf.frame_count() as u32)
+            .map(|i| packed2::decode_with(&wf.frame(i)?, &none))
+            .collect()
+    }
+
+    #[test]
+    fn recompress_of_a_multi_frame_legacy_file_keeps_every_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("src.t2");
+        // Three full frames and a partial one, over several directory chunks.
+        let rows = 3 * FRAME_ROWS as u32 + 100;
+        let w = synthetic(&src, 150, rows)?;
+        assert_eq!((w.copied, w.frames), (rows as u64, 4));
+        let built = WalletFile::open(&src)?;
+        assert!(built.inline && built.chunks.len() > 1);
+        let want = copied_rows(&built)?;
+        assert_eq!(want.iter().map(Vec::len).sum::<usize>(), rows as usize);
+
+        // Older encoding: wallet `i` named by global id `i`.
+        let mut ids = |k: &[u8; 32]| {
+            (k[4..] == [1; 28]).then(|| u32::from_le_bytes(k[..4].try_into().unwrap()))
+        };
+        let external = |e: u32| -> Result<String> { Ok(address(1, e)) };
+        let legacy = dir.path().join("legacy.t2");
+        legacy_copy(&src, &legacy, &mut ids, &external)?;
+        let old = WalletFile::open(&legacy)?;
+        assert!(!old.inline && copied_rows(&old).is_err());
+
+        let out = dir.path().join("out.t2");
+        let (before, after) = recompress(&legacy, &out, 3, &external)?;
+        assert_eq!(before, fs::metadata(&legacy)?.len());
+        assert_eq!(after, fs::metadata(&out)?.len());
+        assert!(!out.with_extension("t2.tmp").exists());
+        let new = WalletFile::open(&out)?;
+        assert!(new.inline && new.level == 3);
+        assert_eq!(new.revision(), built.revision());
+        assert_eq!(new.all()?, built.all()?);
+        assert_eq!(copied_rows(&new)?, want);
+        // The source is left as it was.
+        assert!(!WalletFile::open(&legacy)?.inline);
+
+        // A global id that no longer resolves: refused, nothing installed.
+        let missing = dir.path().join("missing.t2");
+        assert!(recompress(&legacy, &missing, 3, &|e| bail!("global id {e}")).is_err());
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lookup_is_read_ahead_from_a_cached_tail_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("w.t2");
+        synthetic(&path, 150, 3 * FRAME_ROWS as u32)?;
+        let wf = WalletFile::open(&path)?;
+        assert!(wf.chunks.len() > 1);
+        // The tail is cached (just read): the chunk of any wallet is hinted,
+        // where the file system reads from the cache alone (not tmpfs).
+        let nowait = crate::pread::read_cached(&File::open(&path)?, &mut [0; 1], 0) == 1;
+        for wallet in [0, 75, 149, 10_000] {
+            assert_eq!(WalletFile::will_need_lookup(&path, wallet, true).0, nowait);
+        }
+        // Tail only, or no file: nothing more.
+        let len = std::fs::metadata(&path)?.len();
+        assert_eq!(
+            WalletFile::will_need_lookup(&path, 3, false),
+            (false, len.min(TAIL))
+        );
+        assert_eq!(
+            WalletFile::will_need_lookup(&dir.path().join("none"), 3, true),
+            (false, 0)
+        );
+        // A file that is not a wallet file: its tail hinted, nothing parsed.
+        std::fs::write(dir.path().join("x"), vec![0u8; 100_000])?;
+        assert!(!WalletFile::will_need_lookup(&dir.path().join("x"), 3, true).0);
+        Ok(())
     }
 
     #[test]

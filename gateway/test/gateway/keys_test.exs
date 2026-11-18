@@ -12,7 +12,7 @@ defmodule Gateway.KeysTest do
         "hash" => Keys.hash(@raw),
         "status" => "active",
         "accountStatus" => "active",
-        "limits" => %{"rpm" => 2, "daily" => 1000, "ws" => 1, "subs" => 5}
+        "limits" => %{"ws" => 1, "subs" => 5}
       }
     ])
 
@@ -42,7 +42,7 @@ defmodule Gateway.KeysTest do
           "hash" => Keys.hash(@raw),
           "status" => "active",
           "accountStatus" => "active",
-          "limits" => %{"rpm" => 2, "daily" => 1000, "ws" => 1, "subs" => 5}
+          "limits" => %{"ws" => 1, "subs" => 5}
         }
       ],
       old
@@ -51,12 +51,27 @@ defmodule Gateway.KeysTest do
     assert {:error, :auth_unavailable} = Keys.verify(@raw)
   end
 
-  test "rpm and ws limits" do
+  test "rate limit of a verified key" do
     {:ok, key} = Keys.verify(@raw)
     now = 1_800_000_000_000
-    assert :ok = RateLimit.hit(key, now)
-    assert :ok = RateLimit.hit(key, now)
-    assert {:error, :rate_limited, _} = RateLimit.hit(key, now)
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(key, now))
+    assert {:error, :rate_limited, 1} = RateLimit.hit(key, now)
+  end
+
+  test "limits: ws and subs required, the old rpm and daily optional and ignored" do
+    row = fn limits ->
+      %{
+        "keyId" => @id,
+        "hash" => Keys.hash(@raw),
+        "status" => "active",
+        "accountStatus" => "active",
+        "limits" => limits
+      }
+    end
+
+    assert {:ok, _} = Gateway.Key.parse(row.(%{"ws" => 1, "subs" => 5}))
+    assert {:ok, _} = Gateway.Key.parse(row.(%{"rpm" => 2, "daily" => 9, "ws" => 1, "subs" => 5}))
+    assert :error = Gateway.Key.parse(row.(%{"rpm" => 2, "daily" => 9, "ws" => 1}))
   end
 
   test "shared key format fixture" do
@@ -105,7 +120,7 @@ defmodule Gateway.KeysTest do
       "hash" => Keys.hash(@raw),
       "status" => "active",
       "accountStatus" => "active",
-      "limits" => %{"rpm" => 2, "daily" => 1000, "ws" => 1, "subs" => 5}
+      "limits" => %{"ws" => 1, "subs" => 5}
     }
 
     Keys.put_all([row])
@@ -181,5 +196,61 @@ defmodule Gateway.KeysTest do
     start_supervised!(Keys)
     assert_receive {:sync_attempt, 1}, 5_000
     assert_receive {:sync_attempt, 2}, 5_000
+  end
+
+  test "functions_enabled is kept per account by every snapshot" do
+    row = fn id, account, enabled, status, account_status ->
+      %{
+        "keyId" => id,
+        "hash" => Keys.hash(id),
+        "status" => status,
+        "accountStatus" => account_status,
+        "accountId" => account,
+        "functionsEnabled" => enabled,
+        "limits" => %{"ws" => 1, "subs" => 5}
+      }
+    end
+
+    a1 = "1111111111111111"
+    a2 = "2222222222222222"
+    b1 = "3333333333333333"
+    enabled = fn account -> Keys.functions_enabled(account) end
+
+    Keys.put_all([
+      row.(a1, "acct-a", true, "active", "active"),
+      row.(a2, "acct-a", false, "active", "active"),
+      row.(b1, "acct-b", true, "active", "active")
+    ])
+
+    assert {enabled.("acct-a"), enabled.("acct-b"), enabled.("acct-c")} ==
+             {{:ok, true}, {:ok, true}, {:ok, false}}
+
+    # The only enabled key of acct-a is revoked: its other key does not count.
+    Keys.put_all([
+      row.(a1, "acct-a", true, "revoked", "active"),
+      row.(a2, "acct-a", false, "active", "active"),
+      row.(b1, "acct-b", true, "active", "active")
+    ])
+
+    assert {enabled.("acct-a"), enabled.("acct-b")} == {{:ok, false}, {:ok, true}}
+
+    Keys.put_all([
+      row.(a1, "acct-a", true, "active", "suspended"),
+      row.(b1, "acct-b", true, "active", "active")
+    ])
+
+    assert enabled.("acct-a") == {:ok, false}
+
+    # A key moved to another account; acct-b's key removed.
+    Keys.put_all([row.(a1, "acct-c", true, "active", "active")])
+
+    assert {enabled.("acct-a"), enabled.("acct-b"), enabled.("acct-c")} ==
+             {{:ok, false}, {:ok, false}, {:ok, true}}
+
+    # An invalid snapshot changes nothing.
+    assert {:error, :invalid_snapshot} = Keys.put_all([%{"keyId" => "bad"}])
+    assert enabled.("acct-c") == {:ok, true}
+    Keys.put_all([])
+    assert enabled.("acct-c") == {:ok, false}
   end
 end

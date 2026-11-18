@@ -40,6 +40,8 @@ import {
   threeHours,
   SUM,
 } from "./local-helpers.ts";
+// @ts-expect-error untyped build script
+import { stripComments } from "../scripts/strip.mjs";
 
 test("the bootstrap shipped with the SDK is the sandbox's", () => {
   const source = readFileSync(
@@ -51,7 +53,7 @@ test("the bootstrap shipped with the SDK is the sandbox's", () => {
     ),
     "utf8",
   );
-  assert.equal(sandboxBootstrap(), source);
+  assert.equal(sandboxBootstrap(), stripComments(source));
 });
 
 test("an exported hour keeps every column, type and NaN", () => {

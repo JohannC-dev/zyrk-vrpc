@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compress, compressHour, encodeHour } from "../dist/hourfile.js";
-import { readId, spec } from "../dist/local-data.js";
+import { LocalData, readId, spec } from "../dist/local-data.js";
 import { LocalRunner, runLocal } from "../dist/local.js";
 import { exportHistory, ExportError } from "../dist/export.js";
 import type { HourBatch } from "../dist/sdk.js";
@@ -135,6 +135,38 @@ test("wall_limit is checked before state is committed", async () => {
   const run = await runner.run("slow");
   assert.deepEqual([run.error?.kind, run.error?.code], ["limit", "wall_limit"]);
   assert.equal(runner.state.has("x"), false);
+});
+
+test("time waiting for tokenTotals is given back to wallMs, each call up to readCallWaitMs", async () => {
+  // Totals answered after 40 ms of work, like a slow read on the service.
+  class SlowTotals extends LocalData {
+    override totals(): ReturnType<LocalData["totals"]> {
+      const end = performance.now() + 40;
+      while (performance.now() < end) {}
+      return { mint: "m" };
+    }
+  }
+  const code = bundle(
+    `reads: async (ctx) => { for (let i = 0; i < 4; i++) await ctx.data.tokenTotals("m"); return 1; }`,
+  );
+  // 160 ms of reads under a 30 ms wall limit.
+  const given = await LocalRunner.load(code, {
+    data: new SlowTotals(join(tmpdir(), "no-export")),
+    limits: { exec: { wallMs: 30 } },
+  });
+  const run = await given.run("reads");
+  assert.equal(run.error, undefined);
+  assert.equal(run.result, 1);
+  // At most 5 ms of each given back: 35 ms a call counts.
+  const capped = await LocalRunner.load(code, {
+    data: new SlowTotals(join(tmpdir(), "no-export")),
+    limits: { exec: { wallMs: 30, readCallWaitMs: 5 } },
+  });
+  const over = await capped.run("reads");
+  assert.deepEqual(
+    [over.error?.kind, over.error?.code],
+    ["limit", "wall_limit"],
+  );
 });
 
 test("a failed parent cancels its children; oversized job args are input_too_large", async () => {
@@ -308,7 +340,7 @@ test("export: history_timeout is not retried in a loop; 503 is, a few times", as
   rmSync(out, { recursive: true });
 });
 
-test("export: a daily budget stops the export with a clear error; export_busy waits", async () => {
+test("export: a long wait (an older server's daily budget) stops the export with a clear error; export_busy and rate_limited wait", async () => {
   const out = mkdtempSync(join(tmpdir(), "zyrk-export-"));
   const budget = asFetch(async () =>
     Response.json(
@@ -342,6 +374,23 @@ test("export: a daily budget stops the export with a clear error; export_busy wa
   );
   await exportHistory(
     { url: "http://api.test", apiKey: "k", fetch: busy },
+    out,
+    read,
+  );
+  assert.equal(calls, 2);
+  // The gateway's rate limit: 429 with Retry-After in seconds, then retried.
+  calls = 0;
+  const limited = asFetch(async () =>
+    ++calls === 1
+      ? Response.json(
+          { error: "rate_limited" },
+          { status: 429, headers: { "retry-after": "1" } },
+        )
+      : answer(null),
+  );
+  rmSync(out, { recursive: true });
+  await exportHistory(
+    { url: "http://api.test", apiKey: "k", fetch: limited },
     out,
     read,
   );

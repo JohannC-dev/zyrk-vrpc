@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -29,14 +29,23 @@ et, pour les clés, par le WebSocket de synchronisation Convex (`CONVEX_URL`).
 * **Fail closed** : sans instantané valide ni ping serveur depuis 5 min, toutes
   les clés sont refusées.
 * **Usage** : un envoi par heure (`usage_flush_interval_ms`), par lots de 100
-  enchaînés. Les compteurs sont durables sur disque ; les quotas sont appliqués
-  localement en temps réel. Le quota journalier (`daily`) est **par compte** :
-  toutes ses clés, révoquées comprises (`accountUsageToday` de l'instantané,
-  plus le compteur local du compte) ; révoquer ou régénérer une clé ne le
-  remet pas à zéro. `rpm` reste par clé. L'usage par clé est gardé pour
-  l'affichage. Le jour du déploiement de ce changement, ce que la session
-  avait compté avant ne compte pas dans le total du compte (une fois). Le dashboard affiche l'usage avec jusqu'à 1 h de
-  retard.
+  enchaînés. Les compteurs sont durables sur disque, par clé, pour
+  l'affichage seulement : **aucun quota journalier**. Le dashboard affiche
+  l'usage avec jusqu'à 1 h de retard.
+* **Limite de débit** (`Gateway.RateLimit`) : **30 requêtes par seconde par
+  compte** (toutes ses clés, révoquées comprises ; une clé sans compte a son
+  propre compteur), rafale d'une seconde (seau de 30 jetons rempli à 30/s).
+  Au-delà : `429 {"error":"rate_limited"}` avec `Retry-After` en secondes
+  (arrondi au-dessus, au moins 1). Chaque requête compte 1, quelle que soit
+  sa taille (export, stockage) ou son attente (`waitMs`). Compteur en
+  mémoire, par nœud : un redémarrage de la gateway le remet à zéro (sans
+  effet notable à cette échelle). La valeur est la même pour tous les comptes
+  (constante du code, `RATE_LIMIT_PER_SECOND` dans `dashboard/convex/lib.ts`,
+  vérifiée par un test de la gateway) ; seules les limites WebSocket (`ws`,
+  `subs`) se règlent par compte dans l'admin. Convex garde dans les anciens
+  documents `rpm`/`daily`, acceptés et ignorés ; l'instantané envoie encore
+  `rpm: 1800, daily: 1000000000` pour qu'une ancienne gateway (retour
+  arrière) accepte les clés.
 
 Mise en place de la clé de signature (une fois) :
 
@@ -68,6 +77,7 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
+| `FUNCTIONS_WAIT_MAX_HELD` (16) / `FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT` (4) | gateway (optionnel) | lectures d'exécution retenues (`waitMs`) en même temps, en tout (taille du pool dédié vers funrun) / par compte ; au-delà, la requête part sans attente, comme avant. À garder ≤ `FUNRUN_WAIT_MAX_HELD` (la place que funrun réserve à ce pool) |
 | `WEBHOOK_BLOCKED_CIDRS` | gateway (recommandé) | nos propres adresses publiques (IP de Contabo, proxy Coolify), en plus des plages privées : `1.2.3.4, 2a02:…/64`. Une valeur invalide empêche la gateway de démarrer. `WEBHOOK_RATE_PER_SEC` (20) et `WEBHOOK_HOST_RATE_PER_SEC` (50) règlent les débits par compte et par hôte de destination |
 | `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
 | `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set --prod`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
@@ -123,8 +133,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
-     exécuter que la lecture des versions et états des trois conteneurs Rust
-     (`thp2-live`, `thp2-order`, `token-api`).
+     exécuter que la lecture des versions et états des quatre conteneurs Rust
+     (`thp2-live`, `thp2-order`, `thp2-derived`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -271,17 +281,27 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
+   | `FUNRUN_SANDBOX_RECYCLE_PERCENT` (50) | au-dessus de ce pourcentage de `FUNRUN_SANDBOX_RSS_BYTES`, un moteur JavaScript qui retient plus de 32 MiB après une exécution (ou qui en a fait 20 au-dessus du seuil) est remplacé par un neuf, prêt avant l'exécution suivante (hors du temps des exécutions) ; en dessous, rien ne change ; 0 : jamais |
+   | `FUNRUN_SANDBOX_TRIM_PERCENT` (75) | au-dessus de ce pourcentage de `FUNRUN_SANDBOX_RSS_BYTES`, un moteur JavaScript qui vient de finir une exécution rend sa mémoire au système (hors du temps de l'exécution) ; 0 : jamais |
+   | `FUNRUN_SANDBOX_SHED_PERCENT` (95) | au-dessus de ce pourcentage, le processus arrête l'exécution qui tient le plus de mémoire (`account_memory_limit`, réessayée une fois) au lieu d'être tué en entier, une à la fois et seulement si l'arrêt précédent a vraiment rendu de la mémoire ; 5 points plus bas, il fait d'abord le ménage dans tous ses moteurs ; 0 : jamais (le processus est alors tué en entier au-delà de la limite, comme avant) |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
-   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
+   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est vidé pour un autre compte qui attend une place : il ne démarre plus de nouvelle exécution de son compte, celles en cours finissent (rien n'est arrêté ni relancé), puis la place passe au compte qui attend (incident `sandbox_draining`) ; 0 : jamais |
    | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
+   | `FUNRUN_WAIT_MAX_HELD` (16) / `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4) | lectures d'exécution retenues (`waitMs`) en même temps, en tout / par compte ; au-delà, réponse immédiate comme avant (FUNCTIONS.md, « Attente longue ») ; `FUNRUN_WAIT_MAX_HELD` vaut au plus 4096 (au-delà, funrun refuse de démarrer). funrun accepte 64 connexions + `FUNRUN_WAIT_MAX_HELD` (80 par défaut) : les autres appels gardent leurs 64. Une lecture retenue ne prend aucun thread (`pids_limit` inchangé) ; le compose fixe `nofile` à 65536 |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
+   | `FUNRUN_MAX_PROGRAMS` (32) | programmes déployés par compte, pour tout le service ; au-delà, un déploiement de nouveau nom répond `429 program_count_limit` (un `DELETE /v1/functions/programs/{nom}` libère une place). Le baisser ne supprime rien : les comptes au-dessus gardent leurs programmes et ne peuvent plus en ajouter |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
    | `FUNRUN_WORKFLOW_READ_MS` (180000) | temps de lecture d'historique d'un workflow (CPU passé à servir les lectures), enfants compris |
    | `FUNRUN_WORKFLOW_READ_MB` (1024) | volume d'historique lu par un workflow, enfants compris |
    | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution, lectures d'historique non comprises |
    | `FUNRUN_EXEC_READ_MS` (30000) | temps de lecture d'historique d'une exécution |
-   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
+   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU), attente des lectures d'historique non comprise (jusqu'à `FUNRUN_EXEC_READ_WAIT_MS`) |
+   | `FUNRUN_READ_LIMIT_MODE` (`strict`) | `strict` : limites de lecture ci-dessus (256 Mio et 30 s par exécution, 1 Gio et 180 s par workflow). `meter` : les lectures sont seulement mesurées (`readBytes`, `readMs`), sous les plafonds de sécurité `FUNRUN_METER_*` ; jamais plus strict que `strict`. Mesures et choix : [READ_BUDGETS.md](READ_BUDGETS.md) |
+   | `FUNRUN_METER_EXEC_READ_MB` (16384), `FUNRUN_METER_EXEC_READ_MS` (300000) | en `meter` : historique lu et temps de lecture (CPU) d'une exécution, au plus |
+   | `FUNRUN_METER_WORKFLOW_READ_MB` (65536), `FUNRUN_METER_WORKFLOW_READ_MS` (1800000) | en `meter` : les mêmes pour un workflow, enfants compris |
+   | `FUNRUN_EXEC_READ_WAIT_MS` (840000) | attente des lectures d'historique rendue à la durée d'une exécution, au plus : une exécution dure au plus `FUNRUN_EXEC_WALL_MS` + cette valeur (15 min par défaut). 0 : les lectures comptent dans la durée, comme avant |
+   | `FUNRUN_EXEC_READ_CALL_WAIT_MS` (120000) | attente rendue pour un seul appel de lecture, au plus : une lecture bloquée finit par compter dans la durée |
    | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
    | `FUNRUN_EXEC_STORAGE_MB` (1024) | stockage utilisateur lu + écrit par une exécution |
    | `FUNRUN_STORAGE_DIR` (`/data/funrun/storage`) | stockage utilisateur (`ctx.storage`) ; vide : désactivé |
@@ -299,13 +319,21 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée réelle maximale d'un replay, attentes comprises |
    | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
    | `FUNRUN_MEM_LIMIT` (9g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+   | `FUNRUN_EXEC_COMPUTE_MS` (300000) | temps service `ctx.compute` d'une exécution (tous les fils) |
+   | `FUNRUN_COMPUTE_DAILY_S` (0 : pas de plafond) | temps service `ctx.compute` d'un compte par jour UTC (passé par `deploy/funrun.compose.yml`) ; une exécution en réserve sa part (au plus `FUNRUN_EXEC_COMPUTE_MS`) à son premier appel de `ctx.compute`, jusqu'à sa fin |
+   | `FUNRUN_EXPORT_COMPUTE_GLOBAL` (1) | `POST /v1/compute` (exports `zyrk export --compute`) en cours à la fois dans l'orchestrateur ; chacun peut tenir ≈ 768 MiB estimés et 2 fils |
 
    **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
    `FUNRUN_SANDBOX_RSS_BYTES` + les tmpfs (0,5 Gio d'index du direct + 16 Mio
    de `/tmp`, comptés dans la mémoire du conteneur) + 256 Mio pour
    l'orchestrateur. Par défaut : 4 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 9 Go (le serveur a
    23 Go). Pour 2 comptes seulement : `FUNRUN_MAX_SANDBOXES=2` et
-   `FUNRUN_MEM_LIMIT=6g`. funrun vérifie
+   `FUNRUN_MEM_LIMIT=6g`. Hors de cette règle : un `POST /v1/compute` en
+   cours (`FUNRUN_EXPORT_COMPUTE_GLOBAL`, 1 par défaut) peut tenir jusqu'à
+   ≈ 0,9 Gio de plus dans l'orchestrateur ; si toutes les sandboxes sont à
+   leur plafond en même temps, le noyau tue une sandbox d'abord (voir plus
+   bas). Pour l'y faire entrer, passer `FUNRUN_MEM_LIMIT` à `10g` (le
+   serveur a 23 Go). funrun vérifie
    cette règle au démarrage (il lit `memory.max` de son cgroup) et **refuse de
    démarrer** si elle est fausse (journal `fatal` avec la valeur à changer).
    Le compose pose `oom_score_adj: -900` sur le conteneur et chaque sandbox
@@ -324,6 +352,36 @@ pour ne jamais déployer rust sans funrun).
    nombre doit dépasser 2 × `FUNRUN_MAX_SANDBOXES`), `FUNRUN_CGROUP_ROOT`
    (`off` retire la limite mémoire par sandbox), `FUNRUN_SANDBOX_LOG`
    (journaux de débogage des sandboxes, relayé tel quel).
+
+   Repli de lecture de l'historique : `HISTORY_COLUMNS_DECODER` (relayée aux
+   sandboxes) choisit le décodeur des heures scellées. `tree`, `old` ou `off`
+   (majuscules ou minuscules, espaces ignorés) : l'ancien décodeur
+   (`packed2::project`, puis une ligne `Row` par ligne). `flat`, `new`, `on`,
+   vide ou absente : le décodeur par colonnes (`history-columns/src/flat.rs`,
+   par défaut). **Toute autre valeur** (faute de frappe) : l'ancien décodeur,
+   avec un avertissement dans le journal de funrun au démarrage
+   (`"event":"warning"`, message `HISTORY_COLUMNS_DECODER=... reading sealed
+   history with the OLD decoder`) et sur la sortie d'erreur de chaque
+   sandbox ; on ne reste donc jamais par erreur sur le nouveau décodeur en
+   voulant le couper. Résultats identiques au bit près, environ 4 fois plus
+   lent ; un redémarrage du service suffit, sans redéploiement. À laisser
+   vide sauf soupçon d'écart.
+
+   Interrupteurs du chemin de lecture (`docs/READ_PATH.md`) : funrun vide
+   l'environnement de chaque sandbox et ne lui passe que la liste
+   `funrun::sandbox::FORWARDED_ENV` : `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`,
+   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`,
+   `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`,
+   `FUNRUN_SANDBOX_RECYCLE_PERCENT` et les neuf
+   `TOKEN_HISTORY_*` (`READ_QUEUE`, `READ_DEPTH`, `WINDOW_PLAN`,
+   `INDEX_PREFETCH`, `READ_AHEAD`, `READ_AHEAD_HOURS`, `READ_AHEAD_MB`,
+   `READ_AHEAD_INFLIGHT_KB`, `READ_AHEAD_ASSUMED_MBPS`). Les poser sur le
+   service funrun suffit ; au démarrage, funrun écrit l'état reçu par les
+   sandboxes (`"event":"sandbox_read_switches"`, `batch_reads` `on`/`off`,
+   et les interrupteurs posés). `FUNRUN_BATCH_READS` reste **vide** en
+   production tant que la mesure sur le disque de production n'est pas
+   faite ; le lanceur local du SDK suit la même variable de son propre
+   processus : la poser de la même façon des deux côtés.
 
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
@@ -443,12 +501,58 @@ funrun garde lui-même l'historique, borné : compteurs par compte et par jour
 (400 jours, table `measurements`, dont les issues : réussies, erreur du
 programme, CPU, lecture, durée, mémoire, sandbox, annulées, budget, autres
 limites, panne interne, refus pour file pleine), tendance par tranches de
-5 min (48 h), 200 derniers échecs des programmes, échecs dus au service et
-incidents (trois listes séparées), 100 derniers
+5 min (24 h), 50 derniers échecs des programmes, échecs dus au service et
+incidents (trois listes séparées), 20 derniers
 démarrages (avec arrêt propre ou non). Écrits environ chaque minute et à
 l'arrêt. Chaque incident est aussi dans les journaux (`execution_failed`,
 `sandbox_crashed`, `sandbox_memory_limit`, `sandbox_killed`,
 `live_index_restart`, `store_error`…, une répétition au plus par minute).
+La page se lit de haut en bas : **santé** (un statut vert / orange / rouge,
+les raisons et depuis quand, calculés par la page à partir de l'instantané ;
+seuils listés en bas de page), **indicateurs clés** (chaque valeur face à sa
+limite, avec une phrase d'explication), **courbes 24 h et 30 jours** (unité,
+fenêtre, tranche et limite indiquées), **qui consomme** (comptes du jour ou
+des 30 jours, programmes de la dernière heure environ, stockage, webhooks,
+exports, sandboxes), **événements** (incidents, échecs dus au service,
+redémarrages, et sur demande les échecs des programmes) et **réglages** en
+vigueur, dont les variables de lecture transmises aux sandboxes.
+
+Champs de l'instantané ajoutés pour cette page, tous tirés de la mémoire ou
+de lignes déjà lues (aucune écriture, aucune requête lourde ; un dashboard
+plus ancien les ignore, la page affiche « non disponible » face à un funrun
+plus ancien) : `latency` (médiane et p95 de la durée des exécutions et du
+temps de lecture, 15 min et 1 h, sur les 4 096 dernières exécutions),
+`programs` (programmes les plus gourmands et les plus en échec, heure en
+cours et précédente, en mémoire, perdu au redémarrage), `heldReads` (lectures
+d'exécution en attente : en cours, pic, accordées, refusées),
+`health.upstream` (appels au service de données : réussis, échoués, échecs
+de suite, dernière publication vue), `capacity.oldestReadyAt` (plus ancien
+job prêt, même requête que les files), `capacity.sandboxesStarted`,
+`config.heldReadsMax`, `config.heldReadsPerAccount`,
+`config.sandboxSwitches` (variables `FUNRUN_BATCH_READS`,
+`HISTORY_COLUMNS_DECODER`, `TOKEN_HISTORY_*` passées aux sandboxes),
+`wallMs` et `ranAttempts` (exécutions qui ont vraiment tourné : la durée
+moyenne est `wallMs / ranAttempts` ; une tranche sans ce champ, enregistrée
+avant, est « non mesurée ») dans chaque tranche de la tendance,
+`capacity.runnable` (jobs prêts qui **pourraient** démarrer : leur compte a
+une place libre, leur programme n'est pas en déploiement, le compte n'est
+pas refusé — seul ce signal colore la santé), `capacity.heldBack` (jobs
+retenus exprès par les limites de leur compte : exécutions parallèles,
+places de replay, déploiement, compte refusé), par compte `ready`,
+`oldestReadyAt` et `heldBy`, `health.upstream.gateway` (appels à la gateway
+pour vérifier les comptes, comptés à part du service de données),
+`health.upstream.lastEventsReadAt` et `eventsReadingSince` (dernière lecture
+du flux de marché et début de la série de lectures : funrun ne lit le flux
+que si un abonnement ou une fenêtre de volume en a besoin) et, dans
+`capacity.cgroup`, `memoryAnonBytes`, `memoryInactiveFileBytes`, `cpuPeriods` et `cpuThrottledPeriods`
+(`memory.stat` et `cpu.stat` : la mémoire du conteneur sans le cache que le noyau libère
+seul, et la part des périodes où le CPU a été freiné par sa limite).
+
+Règles de santé de la page, et pourquoi : voir l'en-tête de
+`dashboard/lib/funrunHealth.ts`. En bref, seule une gêne du **service**
+colore la page ; ce qu'un compte s'inflige à lui-même (sa file pleine, ses
+exécutions parallèles prises, un gros replay) va dans « Qui consomme ».
+
 **Aucune alerte automatique** : un funrun ou une gateway arrêté s'affiche en
 rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
 l'heure de la dernière réponse), les coupures passées dans « Redémarrages » et
@@ -541,6 +645,53 @@ journaux scellés après 2 h et des restes de `tmp/` sont gérées uniquement pa
 le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
 volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
 commande interne supervisée ; ne pas la lancer indépendamment du collecteur.
+
+### Cache des replays de token-api (`TOKEN_API_REPLAY_DIR`)
+
+`token-api` tourne avec une racine en lecture seule (`read_only: true`) et le
+magasin monté en lecture seule. Il écrit à un seul endroit : les heures
+préparées des replays (`/internal/v1/replay/events` et `price-signals`, utilisés
+par les replays de funrun) et les fichiers temporaires de SQLite. Le compose lui
+donne pour cela un volume nommé à lui, `token-api-cache`, monté sur
+`/var/cache/token-api` (le dossier existe dans l'image, propriétaire `app`,
+uid 10001 : le volume hérite de ce propriétaire à sa création), avec
+`TOKEN_API_REPLAY_DIR=/var/cache/token-api/replay` et
+`TMPDIR=/var/cache/token-api`. Sans lui, chaque replay échouait avant la
+première livraison (`replay_prepare_failed`, « Read-only file system (os
+error 30) » : le défaut était `/tmp`, en lecture seule dans le conteneur).
+
+| Variable (token-api) | Défaut | Rôle |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_DIR` | `/var/cache/token-api/replay` dans le compose (hors compose : le répertoire temporaire) | où les heures préparées sont écrites (`token-api-replay-<pid>/`) |
+| `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (les plus anciennes sont supprimées au-delà) |
+
+**Taille.** Mesuré sur le magasin local (heures du 11 novembre) : une heure
+préparée de **tous les tokens** ≈ **125 Mo** (374 Mo pour une fenêtre d'une
+heure, qui prépare aussi l'heure d'avant et celle d'après, 830 000 événements),
+une heure d'**un token** très actif ≈ 1,8 Mo (14 000 événements). Avec 12
+heures gardées, plus celle en préparation et celles encore lues après leur
+éviction : ≈ 15 × 125 Mo ≈ 1,9 Go ; **prévoir 4 Go** sur le disque (marge ×2
+pour les heures chargées). Le volume n'a pas de taille fixe : c'est
+`TOKEN_API_REPLAY_CACHE_HOURS` qui la borne.
+
+**Volume disque plutôt que tmpfs.** Un tmpfs serait compté en RAM (jusqu'à
+4 Go) sur un hôte de 23 Go où funrun prend jusqu'à 9 Go et où le cache de pages
+du noyau sert les lectures froides de l'index THP2 (≈ 16,5 Go) : chaque Go pris
+au cache de pages ralentit les lectures historiques. Les fichiers du cache sont
+écrits une fois puis lus en séquence : le disque convient, et il reste de la
+place (200 Go, THP2 ≈ 55 Go à 30 jours). Le contenu est jetable : au démarrage,
+token-api supprime ce qu'ont laissé les processus précédents.
+
+**Vérification au déploiement.** Au démarrage, token-api crée le répertoire et y
+écrit un fichier d'essai. S'il échoue, il journalise une seule ligne
+`{"error":"replay_dir_unwritable","dir":...,"detail":...}` ; `/health/ready`
+montre `"replay":{"available":false,"error":"replay_dir_unwritable"}` (sans
+changer `ready` : les autres lectures n'en dépendent pas) ; et chaque requête
+de replay répond aussitôt `503 replay_unavailable`
+(`detail.reason = "replay_dir_unwritable"`, message explicite), que funrun
+transmet tel quel sans réessayer. Après correction, redémarrer token-api (la
+vérification est faite une fois par processus). Contrôle après un déploiement :
+`/health/ready` doit montrer `"replay":{"available":true}`.
 
 ### Procédure de bascule vers le contrat 2
 
@@ -821,6 +972,89 @@ Cohabitation, vérifiée dans le code :
   s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
   `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
 
+### Colonnes pré-décodées (`derived/`)
+
+Service `thp2-derived` du compose `rust` :
+`nice -n 10 thp2-derived fill /data/thp2 --loop 60`. Il écrit, pour chaque
+heure scellée, `derived/<heure>/cols.t2` (≈ 10 Mo par heure, ≈ 12,5 Go à
+30 jours, ≈ 25 Go à 60 jours), que `ctx.compute` lit au lieu de décoder les
+blocs de l'heure. Rien n'attend ces fichiers : sans eux, l'heure est lue
+depuis ses blocs, avec le même résultat. Même montage que `thp2-order` :
+le magasin **en lecture seule**, seul le sous-dossier `thp2/derived` en
+écriture (`subpath`), conteneur `read_only`, `cpus: 1.0`,
+`mem_limit: 768m` (≈ 300 Mo mesurés), pas de healthcheck, sous son verrou
+`derived/fill.lock` (une seule passe à la fois, service ou commande à la
+main).
+
+**Avant le premier déploiement qui contient ce service** :
+
+1. Créer le dossier une fois, **en utilisateur 10001** (propriétaire du
+   volume, l'utilisateur `app` de l'image) : Docker refuse un `subpath` qui
+   n'existe pas, et `thp2-derived` peut démarrer avant que `thp2-live` le
+   crée. Un dossier créé par root resterait illisible en écriture pour lui.
+   `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/derived`
+   puis `ls -ld /data/thp2/derived` (propriétaire 10001).
+2. Réinstaller `scripts/coolify-service-status.sh` sur Contabo
+   (`/usr/local/bin/zyrk-deploy-status`, root, 755) : sa liste « rust »
+   inclut maintenant `thp2-derived` ; avec l'ancien script la CI ne le voit
+   jamais et le déploiement rust échoue par délai dépassé, sans rien casser.
+
+**Ordre** : le collecteur (`thp2-live`) de cette version **d'abord** (c'est le
+cas dans le même compose : `depends_on`). C'est lui qui calcule
+`hours.content_hash` à chaque scellement et qui efface `derived/<heure>/`
+quand il réécrit ou retire une heure (scellement, réparation,
+`remove-hours`, rétention, fichier de blocs retrouvé) ; son balayage de
+démarrage retire les dossiers d'heures disparues et les `cols.build.t2`
+abandonnés. **Ne jamais revenir à un collecteur plus ancien** tant que
+`derived/` existe : il ne sait ni effacer ces fichiers ni écrire le
+`content_hash`, et une heure qu'il rescellerait avec le même nom, le même
+nombre de lignes, les mêmes blocs et le même reçu mais d'autres lignes
+garderait un fichier que les lecteurs croiraient à jour. Pour revenir en
+arrière quand même : arrêter `thp2-derived`, vider le dossier
+(`rm -rf /data/thp2/derived/*`, en 10001), puis démarrer l'ancien
+collecteur.
+
+**Heures scellées avant ce changement** : elles n'ont pas de
+`content_hash` (NULL) ; leurs fichiers n'en enregistrent pas non plus. Ce qui
+les protège : un fichier n'est lu que si la révision de l'heure, son
+découpage en blocs, la version du format et celle des règles du lecteur sont
+celles du fichier ; tout nouveau scellement d'une telle heure par ce
+collecteur écrit un `content_hash`, ce qui rend le fichier périmé (il est
+refait) ; et elles sortent de la rétention en 30 à 60 jours. Le seul risque
+est le retour à un ancien collecteur ci-dessus. Pas de remplissage de fond
+du `content_hash` : il faudrait relire et rehacher toutes les lignes de chaque
+heure comme le scellement (une lecture complète du magasin, par le seul
+écrivain de l'index) pour un risque que la règle ci-dessus écarte déjà.
+
+**Rattrapage** : au premier démarrage, `thp2-derived` écrit les fichiers de
+toutes les heures, les plus récentes d'abord : ≈ 1,8 s de CPU par heure
+(un cœur, `nice`), ≈ 2 Go de blocs lus par jour d'heures : **≈ 25 min de
+CPU pour 30 jours, ≈ 50 min pour 60 jours**, quelques heures en tout à
+basse priorité ; ≈ 12,5 Go écrits à 30 jours. Les heures de plus de 3 h
+quittent le cache de pages une fois lues, pour ne pas chasser ce que lit
+`token-api`. **Si `upgrade-hours` (redécoupage des blocs) n'a pas encore
+été passé sur toutes les heures, le passer d'abord** et arrêter
+`thp2-derived` dans Coolify en attendant (*Stop*) : un redécoupage change le
+découpage en blocs, chaque fichier écrit avant serait périmé et refait.
+
+**Changement de format** : une version qui change le format des fichiers
+(`derived::VERSION`) ou les règles du lecteur (`derived::RULES`) rend tous
+les fichiers écrits avant périmés : `thp2-derived` les refait tous, les plus
+récents d'abord, comme au premier rattrapage (≈ 45 min de CPU pour 30 jours
+mesurés en prod le 13/11, à basse priorité), et en attendant chaque heure
+se lit depuis ses blocs (même résultat). Le format 3 ajoute aussi
+`summary.t2` (résumé de l'heure pour `volumeSearch` et `tokenTotals`).
+Rien à faire à la main.
+
+**Fichiers abîmés** : `fill` relit en entier (tous les CRC) quelques fichiers
+à jour par passe (`--check-hours`, 4 par défaut, ≈ 10 Mo lus chacun), les
+plus récents d'abord : un fichier dont un morceau s'est abîmé après son
+écriture est refait (journal `derived_rebuild`) en quelques heures pour
+60 jours d'heures. Un lecteur qui tombe sur un fichier abîmé le journalise
+une fois (`derived_corrupt`) et lit l'heure depuis ses blocs en attendant.
+`thp2-derived status /data/thp2 [--full]` : fichiers à jour, manquants,
+périmés, abîmés (`--full` : chaque fichier lu en entier).
+
 ### Ordre des déploiements
 
 **funrun avant rust**, à chaque déploiement qui change le format du magasin
@@ -836,6 +1070,106 @@ n'est déployé) : un déploiement de funrun à la main pendant que la CI déplo
 rust juste après n'est pas possible à temps. Sans la variable, il faut soit la
 poser, soit passer `DEPLOY_ENABLED=false`, déployer funrun à la main, puis
 rust (`docs/RELEASE_GUIDE.md`, A9).
+
+### Index version 2 (blocs et bougies séparés)
+
+**Lecteurs d'abord** : funrun, puis `token-api`, puis `thp2-live`. Les
+nouveaux lecteurs lisent les versions 1 et 2, et l'état intermédiaire. Au
+démarrage, `thp2-live` passe l'index en version 2 par une transaction courte,
+puis le matérialiseur déplace les lignes par petits lots entre deux
+scellements, jusqu'au journal `{"token_rows_split":"done"}`. Un ancien lecteur
+face à un index version 2 refuse de l'ouvrir (`unsupported THP2 index version
+2`). Une connexion d'un ancien lecteur déjà ouverte échoue (`no such table:
+token_days`) : elle ne renvoie jamais une partie des lignes. Pour faire
+le déplacement à la main, collecteur en marche ou non :
+`history2 split-token-rows /data/thp2`. Espace : environ un lot (quelques Mo)
+plus son journal ; les pages libérées sont réutilisées. Retour arrière : pas
+d'ancienne image face à un index version 2 (restaurer une sauvegarde
+version 1).
+
+### Index des wallets par jour (`days/`)
+
+`days/<AAAA-MM-JJ>/wallets.idx` dit, pour chaque wallet d'un jour UTC, les
+heures où il a des entrées : une lecture de wallet saute les autres sans les
+ouvrir (voir `docs/READ_PATH.md`, section 4). Facultatif : sans lui, ou s'il
+n'est pas à jour, les lectures prennent le chemin heure par heure, avec le
+même résultat.
+
+- **Lecteurs d'abord**, comme pour l'index version 2 : funrun, `token-api`,
+  puis `thp2-live`. Un ancien lecteur ignore `days/`.
+- Construit par `thp2-live` (un fil à basse priorité, quand rien n'attend),
+  un jour complet à la fois : 1,7 s de CPU et ~167 Mo lus par jour, ~0,8 Mo
+  écrits. À la main : `docker exec <conteneur> history2 build-wallet-days
+  /data/thp2` (sans `-u` : `days/` doit appartenir à l'utilisateur du
+  collecteur, uid 10001). Coupé par `TOKEN_HISTORY_BUILD_WALLET_DAYS=off`
+  (collecteur) ; lecture coupée par `TOKEN_HISTORY_WALLET_DAYS=off`.
+- Époque : `index.sqlite` garde une valeur aléatoire (ligne
+  `wallet_days_epoch` de `meta`) que chaque index recopie ; un index n'est
+  cru que si les deux sont égales. Elle change quand un écrivain n'a pas pu
+  retirer un index (droits, disque en lecture seule) : tous les index sont
+  alors ignorés et refaits. Au premier démarrage de cette version, la ligne
+  est créée : un index construit par une version de test antérieure est
+  refait une fois (1,7 s de CPU par jour présent).
+- **Après avoir restauré `index.sqlite` depuis une sauvegarde** (seul ou
+  avec le magasin), **supprimer `days/`** avant de relancer le collecteur
+  (`rm -rf /data/thp2/days`, collecteur arrêté). Un index resté là a pu être
+  construit, avant la sauvegarde, depuis des fichiers qui ont changé depuis ;
+  avec l'époque de la sauvegarde, il serait cru à nouveau. Le collecteur
+  refait les jours (un par moment de calme) ; en attendant, les lectures
+  prennent le chemin heure par heure. Ne jamais copier un `days/` d'un
+  magasin à un autre.
+
+### Bornes des lignes des heures (replays)
+
+Colonnes ajoutées à `hours` : `ts_min`, `ts_max`, `norm_skips`
+(docs/DESIGN.md, *Bornes des lignes d'une heure*). Elles laissent token-api
+ignorer une heure voisine d'une fenêtre de replay qui n'a aucune ligne dans
+la fenêtre : une fenêtre d'une heure de tous les tokens prépare 1 heure au
+lieu de 3 (2 quand l'heure suivante a des lignes de la fenêtre).
+
+**Ordre : indifférent.** Aucune version d'index nouvelle (le découpage
+version 2 en cours continue tel quel).
+
+- Nouveau `token-api` face à un ancien collecteur (colonnes absentes, ou
+  NULL) : lit toutes les voisines, comme avant.
+- Nouveau `thp2-live` : au démarrage `migrate_index` ajoute les colonnes
+  (une transaction courte, `ALTER TABLE ADD COLUMN`, NULL) ; chaque heure
+  scellée ensuite les porte ; le matérialiseur remplit en fond celles qui ne
+  les ont pas (thread de priorité basse, CPU et I/O, lancé quand il n'y a
+  rien à sceller, une transaction courte par heure suivie d'une pause comme
+  le découpage des lignes de token). Journal :
+  `{"hour_bounds_filled":N,...}`, erreurs `hour_bounds_error`.
+- Ancien `token-api` : ne lit pas ces colonnes.
+- Ancien `thp2-live` après un nouveau (retour arrière) : il insère ses lignes
+  `hours` sans ces colonnes, donc NULL : une heure qu'il scelle ou rescelle
+  n'a pas de bornes (lue comme avant), jamais des bornes périmées. Ses
+  recompressions et découpes gardent les bornes (mêmes lignes). Seule
+  différence : sa relocalisation d'un fichier de blocs (incident au
+  démarrage) ne les remet pas à NULL. Au retour du nouveau binaire, le fil de
+  fond remplit les heures NULL. Les colonnes restent, sans effet sur un
+  ancien binaire (`drop-wallet-tables` les copie telles quelles).
+
+Coût du remplissage (24 h réelles, 1 worker, priorité basse, machine
+chargée) : 475 à 1 035 s pour 24 heures (≈ 20 à 43 s par heure, surtout le
+décodage des blocs) ; transaction d'écriture médiane 4 ms, 90 % sous 26 ms,
+la plus longue 0,2 s (3,4 s une fois, pendant des compilations qui
+saturaient le disque). Les heures scellées par le nouveau collecteur ne
+coûtent rien de plus à remplir : le calcul se fait pendant le scellement
+(≈ 1,5 s de CPU sur une heure d'environ 1 M de lignes, ≈ 0,7 % d'un
+scellement).
+
+À la main, collecteur en marche ou non :
+`history2 fill-hour-bounds /data/thp2 [--workers N] [--max-hours N]`
+(résumé JSON : heures écrites, changées pendant la lecture, sans bornes,
+plus longue transaction). Une heure modifiée pendant sa lecture (rescellée,
+recompressée, fichier réécrit) n'est pas écrite : elle sera reprise.
+
+Interrupteurs :
+
+| Variable | Où | Effet |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_HOUR_BOUNDS=0` | token-api | lit toutes les voisines, sans regarder les bornes |
+| `HISTORY2_FILL_HOUR_BOUNDS=0` | thp2-live (hérité par le matérialiseur) | pas de remplissage en fond (les scellements écrivent toujours les bornes) |
 
 ### Noms des tokens (`tokens.t2`)
 
@@ -903,6 +1237,8 @@ complet, **collecteur arrêté**, pour obtenir un ensemble cohérent :
 Ne pas copier uniquement l’index pendant une réparation ou une purge.
 Restaurer cet ensemble collecteur et API arrêtés, puis reprendre le collecteur
 avant l’API. `history2 verify MAGASIN` contrôle le magasin restauré.
+Après toute restauration d’`index.sqlite`, supprimer `days/` (index des
+wallets par jour, refaits par le collecteur ; voir plus haut).
 
 La publication et les cumuls live résident en mémoire. Un redémarrage ou une
 restauration les perd ; Phoenix se recale à la nouvelle tête sans replay et

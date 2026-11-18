@@ -148,6 +148,34 @@ fn a_store_changed_between_hours_is_read_as_it_is_now() -> Result<()> {
     Ok(())
 }
 
+/// The postings a read keeps between its hours (`read_hour` after
+/// `read_hour`) are dropped as soon as the index changes.
+#[test]
+fn postings_kept_between_hours_follow_the_index() -> Result<()> {
+    let built = store()?;
+    let dir = built.dir.path();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let mint = address("mint", 0);
+    let mut r = request(
+        &Scope::Token(mint.clone()),
+        SideFilter::Any,
+        H0 * H,
+        (H0 + 3) * H,
+        false,
+        true,
+    );
+    let all = batches(&reader, r.clone()).unwrap();
+    assert_eq!(all.len(), 3);
+    let first = reader.read_hour(&r).unwrap().unwrap();
+    assert_eq!(from_batch(&first), from_batch(&all[0]));
+    // The token's postings go between two hours of the same read.
+    let id = Store::open(dir)?.id(&mint)?.unwrap();
+    token_history::thp2::delete_token_rows(&writer(dir)?, "mint=?1", [id], usize::MAX)?;
+    r.after_hour = Some(first.hour);
+    assert!(reader.read_hour(&r).unwrap().is_none());
+    Ok(())
+}
+
 /// Why the index stays in `journal_mode=DELETE`: in WAL mode a reader that
 /// cannot write the store directory (`token-api` mounts it read-only, the
 /// sandbox reads it under Landlock) cannot open the index once its writer

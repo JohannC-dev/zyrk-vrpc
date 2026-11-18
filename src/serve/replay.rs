@@ -6,12 +6,22 @@
 //! `order.t2`), hour files in sequence. Items are the JSON of the live
 //! publication (`query::operation`, `query::pool_event`).
 //!
+//! A window reads its own hours and one neighbour on each side (a row can
+//! sit in the file of a neighbouring hour), except a neighbour whose row
+//! bounds (`hours.ts_min`, `ts_max`, [`crate::hour_bounds`]) prove it holds
+//! no row of the window ([`plan_hours`]): that one is neither prepared nor
+//! merged, which only removes hours from a window's list (a skipped hour is
+//! prepared later, in full and under its usual key, by a window that needs
+//! it). `TOKEN_API_REPLAY_HOUR_BOUNDS=0` reads every neighbour.
+//!
 //! An hour is prepared once per (store, hour revision, tokens), whatever the
 //! window: one pass over its blocks (every block for every token, the
 //! postings otherwise) writes sorted runs of items (`key\ttime\tjson` lines)
 //! to compressed temporary files; pages then merge the runs from a cursor,
-//! reading a few frames each and keeping the window by item time. Memory
-//! stays bounded by one run under construction ([`RUN_ITEMS`] items);
+//! reading a few frames each and keeping the window by item time. Blocks are
+//! located in one query and read in bounded groups, after which the
+//! preparation no longer holds the index snapshot. Memory stays bounded by
+//! one run under construction ([`RUN_ITEMS`] items) and one group of blocks;
 //! [`cache_hours`] prepared hours are kept (files deleted once evicted and no
 //! longer read).
 //!
@@ -20,7 +30,10 @@
 //! [`queue_capacity`] jobs): an HTTP request never waits for one. It gets its
 //! page if the hours it needs are ready, else `503 replay_preparing` (the job
 //! is queued, once), `429 replay_busy` (queue full, or [`MERGES`] pages
-//! already merging) or `502 replay_prepare_failed` (reported once).
+//! already merging) or `502 replay_prepare_failed` (reported once). When the
+//! replay directory ([`root`]) cannot be written, checked once at startup
+//! ([`check_dir`]), every replay request fails at once with `503
+//! replay_unavailable` (a deployment setting, not a transient failure).
 //!
 //! `GET /internal/v1/replay/price-signals`: the live price engine, fresh and
 //! private to the job, fed with the same stream on a simulated clock.
@@ -69,6 +82,29 @@ pub static PREPARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// Test hook: items per run instead of [`RUN_ITEMS`] (0: default).
 #[doc(hidden)]
 pub static TEST_RUN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+/// Test hook: hours are read as before grouped reads (one query and one
+/// read per block, the index snapshot held), under keys of their own: the
+/// pages of both ways can be compared in one process. The items prepared
+/// are the same; only the reads differ.
+#[doc(hidden)]
+pub static LEGACY_PREPARE: AtomicBool = AtomicBool::new(false);
+/// Test hook: neighbours are read whatever their bounds, as with
+/// `TOKEN_API_REPLAY_HOUR_BOUNDS=0` (pages of both ways compared in one
+/// process: the keys are the same).
+#[doc(hidden)]
+pub static HOUR_BOUNDS_OFF: AtomicBool = AtomicBool::new(false);
+/// Test hook: a page waits for the preparation of the hours it reads (on the
+/// calling thread, as a price replay does) instead of answering
+/// `503 replay_preparing` or ending at an hour not ready, and prefetches
+/// nothing: its content, and the cache after it, then depend on the
+/// requests only.
+#[doc(hidden)]
+pub static WAIT_PREPARED: AtomicBool = AtomicBool::new(false);
+/// Test hook: called by a page once it planned its hours, before their
+/// keys are read.
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub static AFTER_PLAN: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -89,11 +125,69 @@ pub fn replay_threads() -> usize {
 pub fn queue_capacity() -> usize {
     env_usize("TOKEN_API_REPLAY_QUEUE", 4).max(1)
 }
+/// Neighbours left out by their row bounds (`TOKEN_API_REPLAY_HOUR_BOUNDS`,
+/// default on, `0` off: every neighbour read, as before the bounds).
+pub fn hour_bounds_enabled() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("TOKEN_API_REPLAY_HOUR_BOUNDS").map_or(true, |v| v != "0"))
+        && !HOUR_BOUNDS_OFF.load(Ordering::Relaxed)
+}
 
 fn root() -> PathBuf {
     std::env::var_os("TOKEN_API_REPLAY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Whether the replay directory can be written: created if missing, then a
+/// probe file written and deleted. The error is the system's.
+#[doc(hidden)]
+pub fn probe_dir(dir: &Path) -> std::result::Result<(), String> {
+    let probe = dir.join(format!(".token-api-replay-probe-{}", std::process::id()));
+    std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(&probe, b"probe"))
+        .and_then(|_| std::fs::remove_file(&probe))
+        .map_err(|e| e.to_string())
+}
+
+/// [`probe_dir`] of the replay directory, once per process: at startup
+/// ([`super::http::serve`]), which logs one error when it fails, or on the
+/// first replay request. Preparations need the directory: without it
+/// replay requests fail at once ([`unavailable`]).
+pub fn check_dir() -> std::result::Result<(), String> {
+    static DIR: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = root();
+        let r = probe_dir(&dir);
+        if let Err(e) = &r {
+            eprintln!(
+                "{}",
+                json!({"error": "replay_dir_unwritable", "dir": dir.to_string_lossy(), "detail": e,
+                    "hint": "replays are unavailable: set TOKEN_API_REPLAY_DIR to a writable directory (docs/DEPLOY.md)"})
+            );
+        }
+        r
+    })
+    .clone()
+}
+
+/// What `/health/ready` says of replays (not part of `ready`: the other
+/// reads do not need the directory).
+pub fn dir_status() -> Value {
+    match check_dir() {
+        Ok(()) => json!({"available": true}),
+        Err(_) => json!({"available": false, "error": "replay_dir_unwritable"}),
+    }
+}
+
+/// `503 replay_unavailable`: the replay directory cannot be written.
+fn unavailable() -> anyhow::Error {
+    api_err(
+        503,
+        "replay_unavailable",
+        json!({"reason": "replay_dir_unwritable",
+            "message": "History replays are unavailable on this server: its replay directory cannot be written. Other history reads are not affected; retrying does not help until the operator fixes it."}),
+    )
 }
 
 /// Deletes the run directories of processes that ended (a crash, a restart)
@@ -126,6 +220,22 @@ pub fn prepare_count(store: &Path) -> u64 {
     pool().lock().prepares.get(store).copied().unwrap_or(0)
 }
 
+/// Cache keys of a store's hours, queued, building, ready or failed, sorted
+/// (test visible).
+#[doc(hidden)]
+pub fn hour_ids(store: &Path) -> Vec<String> {
+    let prefix = format!("{}|", store.display());
+    let mut v: Vec<String> = pool()
+        .lock()
+        .hours
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
 struct Frame {
     first: PageKey,
     offset: u64,
@@ -147,6 +257,8 @@ pub struct Prepared {
     pub bytes: u64,
     pub build_ms: f64,
     pub blocks_read: u64,
+    /// Block and signature reads issued.
+    pub block_preads: u64,
     runs: Vec<Run>,
     paths: Vec<PathBuf>,
     /// A page already reported its preparation cost.
@@ -179,6 +291,8 @@ struct HourJob {
     hour: i64,
     generation: String,
     mints: Option<Arc<HashSet<String>>>,
+    /// [`LEGACY_PREPARE`] when queued.
+    legacy: bool,
 }
 
 struct PriceJob {
@@ -330,6 +444,17 @@ impl Pool {
                 self.wake.notify_one();
                 Err(self.preparing(&st, &id, Some(hour)))
             }
+        }
+    }
+
+    /// Marks a prepared hour as just used (as reading it would), if ready:
+    /// a window that leaves a neighbour out keeps the cache's order what it
+    /// would have been had it read it, so that no later window finds an
+    /// hour evicted that it would have found prepared.
+    fn touch_ready(&self, id: &str) {
+        let mut st = self.lock();
+        if matches!(st.hours.get(id), Some(Slot::Ready(_))) {
+            touch(&mut st.lru, id);
         }
     }
 
@@ -496,7 +621,7 @@ impl Pool {
             std::thread::sleep(Duration::from_millis(delay));
         }
         let start = Instant::now();
-        let blocks_before = s.blocks_read;
+        let (blocks_before, preads_before) = (s.blocks_read, s.block_preads);
         let dir = runs_dir(&job.dir);
         std::fs::create_dir_all(&dir)?;
         let per_run = match TEST_RUN_ITEMS.load(Ordering::Relaxed) {
@@ -519,20 +644,25 @@ impl Pool {
                 Ok(())
             };
         let mut failed = None;
-        let (ordered, skipped) =
-            query::replay_hour(&mut s, job.hour, job.mints.as_deref(), &mut |k, v| {
-                items += 1;
-                let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
-                chunk.push((k, time, serde_json::to_vec(&v)?));
-                if chunk.len() >= per_run
-                    && let Err(e) = flush(&mut chunk, &mut partial)
-                {
-                    failed = Some(e);
-                    bail!("replay run write failed");
-                }
-                Ok(())
-            })
-            .map_err(|e| failed.take().unwrap_or(e))?;
+        let mut sink = |k, v: Value| {
+            items += 1;
+            let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
+            chunk.push((k, time, serde_json::to_vec(&v)?));
+            if chunk.len() >= per_run
+                && let Err(e) = flush(&mut chunk, &mut partial)
+            {
+                failed = Some(e);
+                bail!("replay run write failed");
+            }
+            Ok(())
+        };
+        let mints = job.mints.as_deref();
+        let (ordered, skipped) = if job.legacy {
+            query::replay_hour_legacy(&mut s, job.hour, mints, &mut sink)
+        } else {
+            query::replay_hour(&mut s, job.hour, mints, &mut sink)
+        }
+        .map_err(|e| failed.take().unwrap_or(e))?;
         flush(&mut chunk, &mut partial)?;
         Ok(Prepared {
             hour: job.hour,
@@ -542,6 +672,7 @@ impl Pool {
             bytes,
             build_ms: start.elapsed().as_secs_f64() * 1000.0,
             blocks_read: s.blocks_read - blocks_before,
+            block_preads: s.block_preads - preads_before,
             runs,
             paths: std::mem::take(&mut partial.0),
             reported: AtomicBool::new(false),
@@ -595,8 +726,12 @@ impl Pool {
         let mut items = Vec::new();
         let mut truncated = false;
         let mut failed = None;
-        for hour in hours_of(&s, w) {
-            let hj = hour_job(&s, hour, Some(&job.mints), &scope)?;
+        for u in plan_hours(&s, w, Reader::Price)? {
+            let hj = hour_job(&s, u.hour, Some(&job.mints), &scope)?;
+            if u.skips(&hj) {
+                self.touch_ready(&hj.id);
+                continue;
+            }
             let prep = self.hour_for_worker(hj)?;
             merge(&prep, None, w, &mut |_, v| {
                 if start.elapsed() > PRICE_WALL {
@@ -716,12 +851,18 @@ fn hour_job(
         query::sidecars(s, hour)?
     );
     let dir = s.directory().to_path_buf();
+    let id = format!("{}|{hour}|{generation}|{scope}", dir.display());
+    let legacy = LEGACY_PREPARE.load(Ordering::Relaxed);
     Ok(HourJob {
-        id: format!("{}|{hour}|{generation}|{scope}", dir.display()),
+        id: match legacy {
+            true => format!("legacy|{id}"),
+            false => id,
+        },
         dir,
         hour,
         generation,
         mints: mints.cloned(),
+        legacy,
     })
 }
 
@@ -883,9 +1024,55 @@ fn window(p: &Params, max: i64) -> Result<(i64, i64)> {
     Ok((since, until))
 }
 
-/// Stored hour files that may hold rows of the window (a row can sit in the
-/// file of a neighbouring hour), ascending.
-fn hours_of(s: &Store, (since, until): (i64, i64)) -> Vec<i64> {
+/// Who reads a window's hours: what a neighbour left out must still give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reader {
+    /// `replay/events`: `all` without `mints`.
+    Events { all: bool },
+    /// A price replay: nothing but the items.
+    Price,
+}
+
+/// A stored hour file a window may read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HourUse {
+    hour: i64,
+    skip: Option<Skip>,
+}
+
+/// A neighbour whose row bounds prove it holds no row of the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Skip {
+    /// Generation of the revision the bounds were read with.
+    generation: String,
+    /// Its `normalizationSkipped` for the window's tokens when known without
+    /// preparing it (listed in `hours` then): every token, or an hour where
+    /// a replay of every token rejects nothing.
+    listed: Option<u64>,
+}
+
+impl HourUse {
+    /// Left out, `job` (its key) being of the content the bounds describe.
+    fn skips(&self, job: &HourJob) -> bool {
+        self.skip
+            .as_ref()
+            .is_some_and(|k| job.generation.split('|').next() == Some(k.generation.as_str()))
+    }
+}
+
+/// Stored hour files that may hold rows of the window, ascending: its own
+/// hours, always read, and one neighbour on each side (a row can sit in the
+/// file of a neighbouring hour), left out ([`Skip`]) when its row bounds
+/// `[ts_min, ts_max]` prove it holds no row whose time is in `[since,
+/// until)`: `ts_max < since` or `ts_min >= until` (unknown bounds: read).
+/// Before the window that is all; after it, `replay/events` also needs the
+/// hour's `normalizationSkipped` (funrun marks since-creation totals
+/// incomplete when a listed hour has one): left out only when it is known
+/// ([`Skip::listed`]). The neighbour before is always in the first page of a
+/// replay, before any item, where funrun has no total yet. The bounds and the
+/// revision come from one read of the hour's row: `HourUse::skips` checks
+/// that revision is the one of the hour's key.
+fn plan_hours(s: &Store, (since, until): (i64, i64), reader: Reader) -> Result<Vec<HourUse>> {
     let (a, b) = (since.div_euclid(HOUR) - 1, (until - 1).div_euclid(HOUR) + 1);
     let mut v: Vec<i64> = s
         .hours
@@ -894,7 +1081,119 @@ fn hours_of(s: &Store, (since, until): (i64, i64)) -> Vec<i64> {
         .filter(|h| (a..=b).contains(h))
         .collect();
     v.sort();
-    v
+    let on = hour_bounds_enabled();
+    let columns = on && crate::hour_bounds::has_columns(&s.db)?;
+    v.into_iter()
+        .map(|hour| {
+            let neighbour = hour == a || hour == b;
+            let skip = match neighbour && columns {
+                false => None,
+                true => crate::hour_bounds::planned(&s.db, hour, true)?.and_then(|p| {
+                    if !p.stats.none_in((since, until)) {
+                        return None;
+                    }
+                    // An hour sealed with rows sent before
+                    // `QUOTE_DECIMALS_SINCE_MS` may have counted trades that
+                    // `ops::archived_quote_decimals` now reads: its count is
+                    // trusted only when 0 (reads reject no more than then).
+                    let norm_skips = p
+                        .stats
+                        .norm_skips
+                        // One hour of margin: an hour's file can hold late
+                        // rows stamped before its start.
+                        .filter(|n| {
+                            *n == 0 || (hour - 1) * HOUR > super::ops::QUOTE_DECIMALS_SINCE_MS
+                        });
+                    let listed = match (reader, norm_skips) {
+                        (Reader::Events { all: true }, n) => n,
+                        (_, Some(0)) => Some(0),
+                        _ => None,
+                    };
+                    let after = hour == b && reader != Reader::Price;
+                    (!after || listed.is_some()).then(|| Skip {
+                        generation: query::generation_of(&p.revision),
+                        listed,
+                    })
+                }),
+            };
+            Ok(HourUse { hour, skip })
+        })
+        .collect()
+}
+
+/// CPU time of this process so far, user and system, in ms.
+fn cpu_ms() -> f64 {
+    // SAFETY: `getrusage` fills the zeroed struct it is given.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(u.ru_utime) + ms(u.ru_stime)
+}
+
+/// Read syscalls, bytes read and bytes read from storage of this process so
+/// far (`/proc/self/io`).
+fn proc_io() -> (u64, u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (field("syscr:"), field("rchar:"), field("read_bytes:"))
+}
+
+/// The stored hours a window reads, ascending, and whether each is read or
+/// left out by its row bounds ([`plan_hours`], as `replay/events` plans them
+/// for every token when `all`, else for a token list) (the `replay_prep`
+/// example).
+#[doc(hidden)]
+pub fn window_hours(dir: &Path, window: (i64, i64), all: bool) -> Result<Vec<(i64, bool)>> {
+    let s = Store::snapshot(dir)?;
+    let scope = scope_id(None);
+    plan_hours(&s, window, Reader::Events { all })?
+        .into_iter()
+        .map(|u| Ok((u.hour, !u.skips(&hour_job(&s, u.hour, None, &scope)?))))
+        .collect()
+}
+
+/// Prepares hour `hour` for `window` now, on this thread (the
+/// `replay_prep` example): its counts, and a digest of the items the
+/// window merges (key and JSON of each, in page order). `legacy`: read as
+/// before grouped reads. Not cached.
+#[doc(hidden)]
+pub fn prepare_stats(
+    dir: &Path,
+    hour: i64,
+    mints: Option<HashSet<String>>,
+    window: (i64, i64),
+    legacy: bool,
+) -> Result<Value> {
+    let s = Store::snapshot(dir)?;
+    let mints = mints.map(Arc::new);
+    let scope = scope_id(mints.as_deref());
+    let mut job = hour_job(&s, hour, mints.as_ref(), &scope)?;
+    drop(s);
+    job.legacy = legacy;
+    let (io, cpu) = (proc_io(), cpu_ms());
+    let p = pool().build(&job)?;
+    let (after, cpu) = (proc_io(), cpu_ms() - cpu);
+    let (mut merged, mut digest) = (0u64, Sha256::new());
+    merge(&p, None, window, &mut |k, v| {
+        merged += 1;
+        digest.update(key_text(&k));
+        digest.update(b"\t");
+        digest.update(v.as_bytes());
+        digest.update(b"\n");
+        Ok(true)
+    })?;
+    Ok(json!({"hour": hour, "legacy": legacy,
+        "operations": p.items, "itemsInWindow": merged,
+        "normalizationSkipped": p.skipped, "ordered": p.ordered,
+        "blocksRead": p.blocks_read, "blockPreads": p.block_preads,
+        "readSyscalls": after.0 - io.0, "readBytes": after.1 - io.1,
+        "storageReadBytes": after.2 - io.2,
+        "preparedBytes": p.bytes, "ms": p.build_ms, "cpuMs": cpu,
+        "digest": format!("{:x}", digest.finalize())}))
 }
 
 /// `GET /internal/v1/replay/events?since_ms&until_ms&mints&cursor&limit`.
@@ -902,6 +1201,7 @@ fn hours_of(s: &Store, (since, until): (i64, i64)) -> Vec<i64> {
 pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let w = window(p, MAX_WINDOW_MS)?;
+    check_dir().map_err(|_| unavailable())?;
     let mints = mints_of(p)?.map(Arc::new);
     let scope = scope_id(mints.as_deref());
     let limit: usize = match p.get("limit").map(|l| l.parse()) {
@@ -927,16 +1227,35 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         _ => None,
     };
     let pool = pool();
-    let todo: Vec<i64> = hours_of(s, w)
-        .into_iter()
-        .filter(|&h| from_hour.is_none_or(|f| h >= f))
-        .collect();
+    let todo: Vec<HourUse> = plan_hours(
+        s,
+        w,
+        Reader::Events {
+            all: mints.is_none(),
+        },
+    )?
+    .into_iter()
+    .filter(|u| from_hour.is_none_or(|f| u.hour >= f))
+    .collect();
+    if let Some(hook) = AFTER_PLAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        hook();
+    }
+    let wait = WAIT_PREPARED.load(Ordering::Relaxed);
+    // The next hour read after position `n` (a neighbour left out is not).
+    let next_read = |n: usize| todo[n..].iter().find(|u| u.skip.is_none()).map(|u| u.hour);
     let mut items = Vec::new();
     let mut hours = Vec::new();
     let mut next = None;
     let mut slot = None;
     let (mut built, mut build_ms, mut blocks) = (0u64, 0.0f64, 0u64);
-    for (n, &hour) in todo.iter().enumerate() {
+    // Hours this page merged.
+    let mut merged = 0usize;
+    for (n, u) in todo.iter().enumerate() {
+        let hour = u.hour;
         let resume = from_hour == Some(hour);
         if resume
             && let Some(g) = cursor.as_ref().and_then(|c| c["g"].as_str())
@@ -961,20 +1280,35 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
                 json!({"hint": "the chain order of the hour was computed meanwhile: restart the replay (it then follows chain order)"})
             ));
         }
+        // A neighbour without a row of the window: nothing to merge (the
+        // cursor checks above still apply, as to an hour read).
+        if u.skips(&job) {
+            pool.touch_ready(&job.id);
+            if let Some(skipped) = u.skip.as_ref().and_then(|k| k.listed) {
+                hours.push(
+                    json!({"hour": hour, "prepared": false, "normalizationSkipped": skipped}),
+                );
+            }
+            continue;
+        }
         let prepared_as = job.generation.clone();
-        let prep = match pool.hour(job, items.is_empty()) {
+        let ready = match wait {
+            true => pool.hour_for_worker(job),
+            false => pool.hour(job, items.is_empty()),
+        };
+        let prep = match ready {
             Ok(prep) => prep,
             // Hours read already, without items (the tokens were quiet):
             // a page without items whose cursor keeps them read. Waiting
             // instead would read them again, and more such hours than the
             // cache keeps would never end.
-            Err(_) if items.is_empty() && n > 0 => {
+            Err(_) if items.is_empty() && merged > 0 => {
                 next = Some(json!({"h": hour, "k": null}));
                 break;
             }
             Err(e) if items.is_empty() => {
                 // Waiting anyway: the following hour too, if the pool idles.
-                if let Some(&h) = todo.get(n + 1) {
+                if let Some(h) = next_read(n + 1) {
                     pool.prefetch(hour_job(s, h, mints.as_ref(), &scope)?);
                 }
                 return Err(e);
@@ -988,6 +1322,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         if slot.is_none() {
             slot = Some(pool.merge_slot()?);
         }
+        merged += 1;
         if !prep.reported.swap(true, Ordering::Relaxed) {
             built += 1;
             build_ms += prep.build_ms;
@@ -1014,8 +1349,12 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
     }
     drop(slot);
     // The hour of the next page, prepared while this one is read.
-    if let Some(h) = next.as_ref().and_then(|c| c["h"].as_i64())
-        && let Some(&h) = todo.iter().find(|&&x| x >= h)
+    if !wait
+        && let Some(h) = next.as_ref().and_then(|c| c["h"].as_i64())
+        && let Some(h) = todo
+            .iter()
+            .find(|u| u.hour >= h && u.skip.is_none())
+            .map(|u| u.hour)
     {
         pool.prefetch(hour_job(s, h, mints.as_ref(), &scope)?);
     }
@@ -1095,6 +1434,7 @@ fn op_of(item: &Value) -> Option<Op> {
 /// result once (asking again starts a new job).
 pub fn price_signals(s: &mut Store, p: &Params) -> Result<Value> {
     let w = window(p, MAX_PRICE_WINDOW_MS)?;
+    check_dir().map_err(|_| unavailable())?;
     let Some(mints) = mints_of(p)? else {
         bail!(api_err(
             400,

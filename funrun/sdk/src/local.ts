@@ -3,8 +3,7 @@
  * `ctx` as the service, on exported history (`zyrk export`).
  *
  * Each execution gets a fresh V8 context (`node:vm`) in which the sandbox's
- * own bootstrap (`crates/funrun-sandbox/src/bootstrap.js`, copied into the
- * package at build) builds `ctx`, `console`, `TextEncoder`... before the
+ * own bootstrap (shipped in the package) builds `ctx`, `console`, `TextEncoder`... before the
  * bundle runs: the guest code paths are the production ones. This module
  * answers what the sandbox's natives and the orchestrator answer there:
  * history reads from the exported hours, state, jobs, subscriptions, logs,
@@ -35,7 +34,13 @@ import {
   type PendingEvent,
   type ReplayProgress,
 } from "./local-replay.js";
-import { LocalData, ReadFailed, spec as readSpec } from "./local-data.js";
+import {
+  LocalData,
+  canonical,
+  ReadFailed,
+  spec as readSpec,
+  type ReadFailure,
+} from "./local-data.js";
 import {
   LocalStorage,
   StorageOpError,
@@ -52,6 +57,63 @@ import {
 } from "./sdk.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
+let batchReadsSaid = false;
+/**
+ * Batched history reads (`FUNRUN_BATCH_READS`, docs/READ_PATH.md section 5),
+ * one rule for both sides: the hosted sandboxes follow the variable of the
+ * funrun service, this runner the variable of its own process, read the same
+ * way (`on`, `1` or `true`: on; unset or anything else: off, the default of
+ * both). Set it the same way on both sides; when it is set here, the state
+ * used is said once per process on stderr.
+ */
+function batchReadsFromEnv(): boolean {
+  const raw = process.env.FUNRUN_BATCH_READS;
+  const v = (raw ?? "").trim();
+  const on = v === "on" || v === "1" || v === "true";
+  if (raw !== undefined && !batchReadsSaid) {
+    batchReadsSaid = true;
+    process.stderr.write(
+      `zyrk local runner: FUNRUN_BATCH_READS=${JSON.stringify(raw)}: batched history reads ${on ? "on" : "off"} (hosted functions batch only when the service has the same setting; off there by default)\n`,
+    );
+  }
+  return on;
+}
+
+/** A saved `ctx.compute` answer (`ComputeResult::to_json`). */
+interface SavedCompute {
+  length: number;
+  keys: string[];
+  measures: string[];
+  columns: Record<
+    string,
+    { type: "text" | "f64" | "int"; values: (string | number | null)[] }
+  >;
+  coverage: Json;
+  complete: boolean;
+  skipped: number;
+  stats: Json;
+}
+
+/** Bytes of JSON lines a result written to storage may have (hosted:
+ * `funrun_proto::compute::MAX_OUTPUT_BYTES`, one storage object). */
+const COMPUTE_OUTPUT_BYTES = 64 * 2 ** 20;
+
+/** One row of a result as a JSON line, as the sandbox writes it. */
+const computeLine = (r: SavedCompute, row: number): string => {
+  const parts = [...r.keys, ...r.measures].map((n) => {
+    const c = r.columns[n]!;
+    const v = c.values[row];
+    const value =
+      c.type === "f64"
+        ? typeof v === "number" && Number.isFinite(v)
+          ? v
+          : null
+        : v;
+    return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
+  });
+  return `{${parts.join(",")}}\n`;
+};
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -210,7 +272,7 @@ const INFRA_CODES = new Set([
   "storage_busy",
   "history_unavailable",
 ]);
-/** `funrun_sandbox::codes::kind_of_sdk_code`. */
+/** The kind of an execution ending on an uncaught SDK error, as the service decides it. */
 const kindOfSdkCode = (code: string): Kind =>
   LIMIT_CODES.has(code)
     ? "limit"
@@ -221,17 +283,30 @@ const kindOfSdkCode = (code: string): Kind =>
         : "program";
 
 const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-/** `natives::MAX_OP_BYTES`: 2 MiB here, 6 MiB with user storage (4 MiB chunks in base64). */
+/** Largest host operation: 2 MiB, 6 MiB with user storage (4 MiB chunks in base64). */
 const MAX_OP_BYTES = 2 * 1024 * 1024 + 4096;
 const MAX_STORAGE_OP_BYTES = 6 * 1024 * 1024 + 4096;
 const EMIT_OVERHEAD_BYTES = 768;
-/** `WebhookOptions` defaults: per-execution sends, payload and output charge. */
+/** Webhook defaults of the service: per-execution sends, payload and output charge. */
 const WEBHOOK_MAX_PER_EXECUTION = 32;
 const WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
 const WEBHOOK_OVERHEAD_BYTES = 256;
-/** `WebhookOptions::queue_per_account` of the service. */
+/** Messages waiting per account in the service's webhook queue. */
 const WEBHOOK_QUEUE_LIMIT = 1000;
 const MAX_MESSAGE_BYTES = 2048;
+/**
+ * A saved answer whose coverage still had an open hour (`unsealed`, or open
+ * hours indexed up to `liveUntilMs`): the service may now answer otherwise.
+ */
+const openWhenExported = (v: Json) => {
+  const c = (v as { coverage?: Record<string, unknown> } | null)?.coverage;
+  return (
+    typeof c === "object" &&
+    c !== null &&
+    (c.unsealed === true ||
+      (c.liveUntilMs !== null && c.liveUntilMs !== undefined))
+  );
+};
 const jsonBytes = (v: unknown) =>
   Buffer.byteLength(JSON.stringify(v) ?? "null");
 const truncate = (m: string) =>
@@ -279,6 +354,11 @@ interface Exec {
   pending: number;
   io: { bytes: number };
   startedAt: number;
+  /**
+   * Wall time spent in history reads (hours, totals, info, volume search),
+   * each call counted up to `readCallWaitMs`: given back to `wallMs`.
+   */
+  readWaitMs: number;
   done: Promise<void>;
   finish: () => void;
 }
@@ -492,6 +572,7 @@ export class LocalRunner {
       pending: 0,
       io: { bytes: 0 },
       startedAt: 0,
+      readWaitMs: 0,
       done,
       finish,
     };
@@ -665,7 +746,7 @@ export class LocalRunner {
       e.usage.outputBytes += size;
       // Checked before anything is committed, as the service ends an
       // execution at 60 s (here it is only measured: nothing is preempted).
-      if (performance.now() - e.startedAt > this.limits.exec.wallMs)
+      if (this.#wallUsed(e) > this.limits.exec.wallMs)
         throw limit(
           "wall_limit",
           `The execution ran over ${this.limits.exec.wallMs} ms (measured locally, not preempted)`,
@@ -719,7 +800,7 @@ export class LocalRunner {
       );
     }
     if (e.error?.code === "cancelled") e.status = "cancelled";
-    // As `policy::fail_job`: a parent that fails for good (there are no
+    // As the service: a parent that fails for good (there are no
     // retries locally) cancels the jobs it started that are not over.
     if (e.status === "failed" || e.status === "cancelled")
       this.#cancelChildren(e);
@@ -792,6 +873,51 @@ export class LocalRunner {
       new HostError(kindOfSdkCode(f.code), f.code, f.message, f.retryAfterMs);
     const guestJson = (v: unknown) =>
       realm.JSON.parse(JSON.stringify(v) ?? "null") as unknown;
+    // ctx.compute: answers saved by `zyrk export --compute`
+    // (`ComputeResult::to_json` of the service), as the sandbox hands them
+    // to the guest: text columns as arrays, numbers as Float64Array, exact
+    // integers as bigint (or null).
+    const computeOutputs = new Map<
+      number,
+      { result: SavedCompute; row: number }
+    >();
+    let computeNext = 0;
+    const computeSummary = (r: SavedCompute) => ({
+      length: r.length,
+      keys: r.keys,
+      measures: r.measures,
+      coverage: r.coverage,
+      complete: r.complete,
+      skipped: r.skipped,
+      stats: r.stats,
+    });
+    const computeObject = (r: SavedCompute) => {
+      const o = guestJson(computeSummary(r)) as Record<string, unknown>;
+      const columns = new realm.Object() as Record<string, unknown>;
+      for (const n of [...r.keys, ...r.measures]) {
+        const c = r.columns[n]!;
+        columns[n] =
+          c.type === "f64"
+            ? realm.Float64Array.from(
+                c.values.map((v) =>
+                  v === "NaN"
+                    ? NaN
+                    : v === "Infinity"
+                      ? Infinity
+                      : v === "-Infinity"
+                        ? -Infinity
+                        : Number(v),
+                ),
+              )
+            : c.type === "int"
+              ? realm.Array.from(
+                  c.values.map((v) => (v === null ? null : BigInt(String(v)))),
+                )
+              : realm.Array.from(c.values);
+      }
+      o.columns = columns;
+      return o;
+    };
     const ms = (v: unknown) =>
       typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 9e15
         ? Math.trunc(v)
@@ -831,6 +957,13 @@ export class LocalRunner {
       )
         throw readLimit();
     };
+    // The wall time of one read, given back to `wallMs` as the service does.
+    const waited = (t0: number) => {
+      e.readWaitMs += Math.min(
+        performance.now() - t0,
+        this.limits.exec.readCallWaitMs,
+      );
+    };
     const data = () => {
       if (!this.data)
         throw sdkError(
@@ -841,8 +974,44 @@ export class LocalRunner {
         );
       return this.data;
     };
+    // A `ctx.data` call answered from the export: the answer saved, or the
+    // error saved instead (thrown as the sandbox throws the reader's), or
+    // `local_data_missing`.
+    const saved = (
+      answer: () => Json | undefined,
+      failure: () => ReadFailure | undefined,
+      missing: string,
+    ) => {
+      let value: Json | undefined;
+      let failed: ReadFailure | undefined;
+      const t0 = performance.now();
+      try {
+        value = answer();
+        failed = value === undefined ? failure() : undefined;
+      } catch (error) {
+        if (error instanceof ReadFailed)
+          throw sdkError(fromRead(error.failure));
+        throw error;
+      } finally {
+        waited(t0);
+      }
+      if (failed) throw sdkError(fromRead(failed));
+      if (value === undefined)
+        throw sdkError(program("local_data_missing", missing));
+      if (openWhenExported(value))
+        this.#warn(
+          "Totals or volume search pages were exported while an hour was still open: the service may now answer otherwise. Run zyrk export again (--totals, --volume-search) to download them again.",
+        );
+      charge(jsonBytes(value));
+      return guestJson(value);
+    };
     return {
       maxDepth: this.limits.account.maxDepth,
+      // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
+      // off by default): same order of calls and settlements as there; the
+      // hint has nothing to do here (no cold disk).
+      batchReads: batchReadsFromEnv(),
+      hint: () => undefined,
       fail: (code: unknown, message: unknown) =>
         sdkError(
           new HostError(
@@ -866,6 +1035,7 @@ export class LocalRunner {
         withEvents: unknown,
         withOrder: unknown,
         withTx: unknown,
+        columns: unknown,
       ) => {
         if (typeof key !== "string")
           throw sdkError(
@@ -905,6 +1075,12 @@ export class LocalRunner {
               withEvents: withEvents === true,
               withOrder: withOrder === true,
               withTx: withTx === true,
+              columns:
+                typeof columns === "string"
+                  ? columns === ""
+                    ? []
+                    : columns.split(",")
+                  : null,
             }),
             sinceMs,
             untilMs,
@@ -918,12 +1094,13 @@ export class LocalRunner {
           throw error;
         } finally {
           e.usage.readMs += performance.now() - t0;
+          waited(t0);
           sample();
         }
         if (hour === null) return null;
         if (hour.stale)
           this.#warn(
-            "Some hours were open or not sealed when they were exported: the service may now answer otherwise. Run zyrk export again to download them again.",
+            "Some hours were open or not sealed when they were exported, or were exported by an older version: the service may now answer otherwise. Run zyrk export again to download them again.",
           );
         if (hour.recut)
           this.#warn(
@@ -942,16 +1119,11 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        const value = data().totals(mint, quote);
-        if (value === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
-            ),
-          );
-        charge(jsonBytes(value));
-        return guestJson(value);
+        return saved(
+          () => data().totals(mint, quote),
+          () => data().totalsFailure(mint, quote),
+          `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
+        );
       },
       info: (mint: unknown) => {
         readAllowed();
@@ -960,50 +1132,104 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        // `/info` is `totals` without volumes: derived from the exported totals.
-        const t = data().totals(mint, null) as
-          | { creation?: Json; metadata?: Json; createdMs?: Json }
-          | undefined;
-        if (t === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}`,
-            ),
-          );
-        const creation = (t.creation ?? null) as Json;
-        const metadata = (t.metadata ?? null) as Json;
-        const created =
-          creation !== null &&
-          typeof creation === "object" &&
-          !Array.isArray(creation) &&
-          typeof (creation as { timestamp?: unknown }).timestamp === "number"
-            ? ((creation as { timestamp: number }).timestamp as Json)
-            : ((t.createdMs ?? null) as Json);
-        const value: Json = {
-          mint,
-          known: creation !== null || metadata !== null || created !== null,
-          createdMs: created,
-          creation,
-          metadata,
-        };
-        charge(jsonBytes(value));
-        return guestJson(value);
+        // Only as the service answered it: an older export saved the totals
+        // alone, and the service's info is not derived from them (`known`,
+        // `createdMs` and `creation` differ).
+        return saved(
+          () => data().info(mint),
+          () => data().infoFailure(mint),
+          `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
+        );
+      },
+      // The service reserves the execution's share of the daily budget at
+      // the first ctx.compute; local runs have no daily budget.
+      computeAsk: () => realm.Promise.resolve(),
+      compute: (text: unknown, toStorage: unknown) => {
+        readAllowed();
+        e.usage.readCalls++;
+        let plan: unknown;
+        try {
+          plan = JSON.parse(String(text));
+        } catch {
+          throw sdkError(program("invalid_plan", "The plan is not JSON"));
+        }
+        // The answer the service gave at export (same engine): local runs
+        // and hosted ones see the same result.
+        const answer = saved(
+          () => data().computeResult(plan),
+          () => data().computeFailure(plan),
+          `No exported result for this plan: zyrk export --compute '${canonical(plan)}'`,
+        );
+        if (toStorage === true) {
+          // The bootstrap writes one output at a time, as hosted.
+          if (computeOutputs.size > 0)
+            throw sdkError(
+              program(
+                "invalid_argument",
+                "One ctx.compute output at a time per execution: await the one being written first",
+              ),
+            );
+          if (Array.isArray(answer))
+            throw sdkError(
+              program("invalid_plan", "output writes the result of one plan"),
+            );
+          // One storage object holds it all, as hosted: refused before any
+          // write.
+          const result = answer as SavedCompute;
+          let bytes = 0;
+          for (let row = 0; row < result.length; row++)
+            bytes += Buffer.byteLength(computeLine(result, row), "utf8");
+          if (bytes > COMPUTE_OUTPUT_BYTES)
+            throw sdkError(
+              limit(
+                "compute_result_limit",
+                `the result is ${Math.ceil(bytes / 2 ** 20)} MiB of JSON lines (${result.length} rows), more than the ${COMPUTE_OUTPUT_BYTES / 2 ** 20} MiB of one storage object: add a limit, a top or a having, group less finely, or split the range into several calls`,
+              ),
+            );
+          const handle = computeNext++;
+          computeOutputs.set(handle, {
+            result: answer as SavedCompute,
+            row: 0,
+          });
+          return guestJson({
+            handle,
+            summary: computeSummary(answer as SavedCompute),
+          });
+        }
+        return Array.isArray(answer)
+          ? realm.Array.from(
+              answer.map((a) => computeObject(a as SavedCompute)),
+            )
+          : computeObject(answer as SavedCompute);
+      },
+      computeChunk: (handle: unknown) => {
+        const o = computeOutputs.get(Number(handle));
+        if (!o)
+          throw sdkError(program("invalid_argument", "Unknown compute output"));
+        const r = o.result;
+        if (o.row >= r.length) return null;
+        let text = "";
+        while (o.row < r.length && text.length < 4 * 1024 * 1024 - 64 * 1024) {
+          text += computeLine(r, o.row);
+          o.row++;
+        }
+        const bytes = Buffer.from(text, "utf8");
+        const out = new realm.Uint8Array(bytes.length);
+        out.set(bytes);
+        return out;
+      },
+      computeDrop: (handle: unknown) => {
+        computeOutputs.delete(Number(handle));
       },
       volume: (text: unknown) => {
         readAllowed();
         e.usage.readCalls++;
         const params = JSON.parse(String(text)) as [string, string][];
-        const page = data().volumePage(params);
-        if (page === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
-            ),
-          );
-        charge(jsonBytes(page));
-        return guestJson(page);
+        return saved(
+          () => data().volumePage(params),
+          () => data().volumeFailure(params),
+          `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
+        );
       },
       encode: (text: unknown) => {
         const bytes = Buffer.from(String(text), "utf8");
@@ -1045,8 +1271,17 @@ export class LocalRunner {
     };
   }
 
+  /** Wall time counted against `wallMs`: history reads left out, as hosted. */
+  #wallUsed(e: Exec): number {
+    return (
+      performance.now() -
+      e.startedAt -
+      Math.min(e.readWaitMs, this.limits.exec.readWaitMs)
+    );
+  }
+
   #checkWall(e: Exec) {
-    if (performance.now() - e.startedAt > this.limits.exec.wallMs) {
+    if (this.#wallUsed(e) > this.limits.exec.wallMs) {
       e.fatal ??= limit(
         "wall_limit",
         `The execution ran over ${this.limits.exec.wallMs} ms`,
@@ -1320,8 +1555,7 @@ export class LocalRunner {
             "job_wait_limit",
             `At most ${account.parallelExecutions - 1} executions wait at once`,
           );
-        const left =
-          this.limits.exec.wallMs - (performance.now() - e.startedAt);
+        const left = this.limits.exec.wallMs - this.#wallUsed(e);
         const timeout = Math.max(
           0,
           Math.min(
@@ -1745,9 +1979,9 @@ export interface KeepStorage {
   readonly keys?: readonly string[];
 }
 
-/** The service's `ReplayLimits::max_duration_ms` (30 min). */
+/** Longest replay of the service (30 min). */
 export const REPLAY_MAX_DURATION_MS = 30 * 60_000;
-/** The service's `FeedLimits::replay_bytes` (16 MiB). */
+/** Unread feed of one replay on the service (16 MiB). */
 export const REPLAY_FEED_BYTES = 16 * 1024 * 1024;
 
 const checkKeep = (k: KeepStorage): KeepStorage => {
@@ -1830,7 +2064,7 @@ function loadContext(
 ): Guest {
   const context = vm.createContext({});
   const realm = vm.runInContext(
-    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, Float64Array, Array, Object, Error, Promise, JSON })",
+    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, BigInt64Array, Float64Array, Array, Object, Error, Promise, JSON })",
     context,
   ) as GuestRealm;
   let mode: "load" | "run" = "load";

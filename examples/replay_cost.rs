@@ -10,7 +10,8 @@
 //!   cargo run --release --example replay_cost -- STORE SINCE_MS UNTIL_MS (MINT|top:N|all) [price]
 //!
 //! `REPLAY_DUMP=FILE` also writes every page, one JSON per line (the input
-//! of funrun's `replay_bench`).
+//! of funrun's `replay_bench`). `REPLAY_LEGACY=1` reads hours the
+//! previous way (one query and one read per block), to compare.
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path, thread, time::Duration, time::Instant};
@@ -74,6 +75,9 @@ fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
     let (since, until): (i64, i64) = (a[2].parse()?, a[3].parse()?);
+    if std::env::var_os("REPLAY_LEGACY").is_some() {
+        replay::LEGACY_PREPARE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut s = Store::snapshot(dir)?;
     let mints = match a[4].as_str() {
         "all" => None,

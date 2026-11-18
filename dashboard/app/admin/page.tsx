@@ -32,7 +32,7 @@ export default function Admin() {
       </select>
       {users?.length === 0 ? <p className="muted">Aucun compte dans cette catégorie.</p> : (
         <table>
-          <thead><tr><th>Compte</th><th>État</th><th>Limites (rpm / jour / ws / abonnements)</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Compte</th><th>État</th><th>Limites WebSocket (connexions / abonnements)</th><th>Actions</th></tr></thead>
           <tbody>
             {users?.map((u) => (
               <tr key={u.id}>
@@ -68,7 +68,7 @@ function LimitsEditor({ value, onSave }: { value: Limits; onSave: (l: Limits) =>
   );
   return (
     <span className="row nowrap">
-      {field("rpm")}{field("daily")}{field("ws")}{field("subs")}
+      {field("ws")}{field("subs")}
       <button disabled={!dirty} onClick={() => void onSave(l).then(() => setSaved(true))}>Enregistrer</button>
       {saved && !dirty && <span className="good">✓</span>}
     </span>

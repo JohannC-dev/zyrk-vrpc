@@ -78,7 +78,66 @@ export interface Window {
 export interface TradeQuery extends Window {
   /** Only buys or only sells. Default: both. */
   readonly side?: "buy" | "sell";
+  /**
+   * Only these columns of each {@link HourBatch} (the others are
+   * `undefined`; `hour`, `source`, `complete`, `skipped`, `length` and
+   * `addresses` are always there, and the groups `withMarket`, `withOrder`,
+   * `withTx`, `withSignatures` ask for come whole). Same values as without
+   * `columns`, but `addresses` holds only the addresses these columns name,
+   * so their indexes differ. Token reads of {@link FastColumn}s only (no
+   * `with*` option) are served from pre-decoded columns: several times
+   * faster for backtests over many tokens. Fewer columns also count less
+   * against the read limit.
+   */
+  readonly columns?: readonly Column[];
 }
+
+/** A column of {@link HourBatch} a read can ask for (`columns`). */
+export type Column =
+  | FastColumn
+  | "receivedMs"
+  | "pool"
+  | "price"
+  | "priceSol"
+  | "priceUsd"
+  | "quotePriceUsd"
+  | "usdValue"
+  | "market.tokenReserve"
+  | "market.quoteReserve"
+  | "market.virtualTokenReserve"
+  | "market.virtualQuoteReserve"
+  | "market.poolFeeBps"
+  | "market.routeFeeBps"
+  | "market.holderRewardsBps"
+  | "market.creatorFeeRecipient"
+  | "market.signer"
+  | "market.priorityFeeRaw"
+  | "market.event"
+  | "market.virtualTokenReserveSigned"
+  | "market.virtualQuoteReserveSigned";
+
+/**
+ * Columns kept pre-decoded: a token read asking for these only is served
+ * from them. The execution price is `quoteAmount[i] / tokenAmount[i]` (or
+ * exactly, from `quoteRaw` and `tokenRaw`).
+ */
+export type FastColumn =
+  | "line"
+  | "op"
+  | "slot"
+  | "timeMs"
+  | "side"
+  | "protocol"
+  | "mint"
+  | "trader"
+  | "quoteMint"
+  | "tokenRaw"
+  | "tokenDecimals"
+  | "quoteRaw"
+  | "quoteDecimals"
+  | "tokenAmount"
+  | "quoteAmount"
+  | "market.flags";
 
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;
@@ -303,7 +362,12 @@ export const MarketEvent = {
 export const MarketFlag = {
   /** `tokenReserve` and `quoteReserve` are set. */
   reserves: 1,
-  /** `virtualTokenReserve` and `virtualQuoteReserve` are set. */
+  /**
+   * `virtualTokenReserve` and `virtualQuoteReserve` are both set (always
+   * with {@link MarketFlag.virtualTokenReserve} and
+   * {@link MarketFlag.virtualQuoteReserve}). PumpSwap trades usually carry
+   * one side only: test the side you need instead.
+   */
   virtualReserves: 2,
   /**
    * The provider row holds several operations on this pool (e.g. a buy and
@@ -313,12 +377,18 @@ export const MarketFlag = {
   multiOpRow: 4,
   /**
    * Token reads only: the previous trade of this pool in the batch, with
-   * this trade's token amount, does not give this trade's token reserve. An
+   * this trade's token amount, does not give this trade's **token**
+   * reserve (the SOL side is {@link MarketFlag.quoteChainBreak}'s). An
    * event between them is missing (liquidity, migration, a row the provider
    * did not send) or the provider order differs from the chain order.
    */
   chainBreak: 8,
-  /** No earlier trade of this pool in the batch to check against. */
+  /**
+   * No token reserve check: no earlier trade of this pool in the batch (first
+   * of the pool in the hour, a wallet read), an earlier inverted-pool row
+   * without fee rate, or an inverted-pool row of so many operations that its
+   * possible fees make more than 256 sums.
+   */
   chainUnchecked: 16,
   /** The creator's initial buy, made by the `create` of the token. */
   creatorInitialBuy: 32,
@@ -335,11 +405,43 @@ export const MarketFlag = {
   feeWithoutToken: 256,
   /**
    * PumpSwap pool inverted on-chain (token is the on-chain quote): fees are
-   * taken in tokens. The reserve is the provider's, which leaves them out: a
-   * buy of X leaves `ceil(X * 25 / 10000)` more tokens in the pool, and the
-   * trader receives 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
+   * taken in tokens. The reserve is the provider's, which leaves out the
+   * token fee of the row's last trade: a buy of X leaves
+   * `ceil(X * 25 / 10000)` more tokens in the pool, and the trader receives
+   * 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
    */
   invertedPool: 512,
+  /** `virtualTokenReserve` is set (a negative provider value is not). */
+  virtualTokenReserve: 1024,
+  /**
+   * `virtualQuoteReserve` is set (a negative provider value is not: see
+   * `market.virtualQuoteReserveSigned`). On PumpSwap (pools created by
+   * pump.fun) it is the virtual reserve **before** the trade, while
+   * `quoteReserve` is after it: see {@link MarketColumns} for the effective
+   * reserve.
+   */
+  virtualQuoteReserve: 2048,
+  /**
+   * Token reads only (as {@link MarketFlag.chainBreak}): the SOL (quote)
+   * reserve does not follow from the previous row of the pool. PumpSwap:
+   * the effective reserve before this row
+   * (`quoteReserve − quote flow of the row + virtualQuoteReserveSigned`)
+   * differs from the previous row's plus that row's quote flow by more than
+   * that row's possible fees (`quoteRaw × max(poolFeeBps, routeFeeBps) /
+   * 10 000`, rounded up, + 2, plus the row's own fees but its last trade's
+   * on a multi-operation row; none on inverted pools, whose SOL side takes no
+   * fee). Pump.fun: `quoteReserve` differs from the
+   * previous row's plus this row's quote flow. Quote flow: buys and
+   * liquidity added count `+quoteRaw`, sells and liquidity removed
+   * `−quoteRaw`.
+   */
+  quoteChainBreak: 4096,
+  /**
+   * No SOL reserve check: every row with {@link MarketFlag.chainUnchecked},
+   * a virtual quote reserve given on one side of the pair only, a previous
+   * PumpSwap row without fee rate; rows of exports written before this bit.
+   */
+  quoteChainUnchecked: 8192,
 } as const;
 
 /**
@@ -347,16 +449,31 @@ export const MarketFlag = {
  * trade `i`. Reserves are raw integers (token at `tokenDecimals`, quote at
  * `quoteDecimals`): the state of the pool **after** the provider row of the
  * trade. `0` when absent (see `flags`). Rates in basis points, `NaN` when
- * absent. See docs/FUNCTIONS.md, "Pool state".
+ * absent.
  */
 export interface MarketColumns {
   /** Real reserves (provider `tokensInPool`, `quoteInPool`). */
   readonly tokenReserve: BigUint64Array;
   readonly quoteReserve: BigUint64Array;
   /**
-   * Pumpfun: the virtual reserves of the bonding curve, the ones its
-   * constant product uses. Pumpswap: the provider's virtual reserves, when
-   * it gives them.
+   * Pumpfun: the total virtual reserves of the bonding curve, the ones its
+   * constant product uses (after the row, as the real ones). Pumpswap: a
+   * virtual amount added to the real reserve, usually on one side only, and
+   * the value **before** the trade (on-chain `virtual_quote_reserves` of the
+   * swap event). Each side is set when its flag is
+   * ({@link MarketFlag.virtualTokenReserve},
+   * {@link MarketFlag.virtualQuoteReserve}), `0` otherwise: a negative
+   * provider value too (see the signed columns).
+   *
+   * PumpSwap's `quoteReserve` is the on-chain reserve before the trade plus
+   * `quoteRaw` (buy) or minus it (sell): fees ignored. So the effective
+   * quote reserve **before** a trade is
+   * `quoteReserve − quoteRaw (buy) / + quoteRaw (sell) +
+   * virtualQuoteReserveSigned`; the one after it is that of the pool's next
+   * row (no formula from the row alone: the split of the fees is not
+   * given). The provider's `price` is
+   * `(quoteReserve + virtualQuoteReserve) / tokenReserve` (normal pools),
+   * `quoteReserve / (tokenReserve + virtualTokenReserve)` (inverted pools).
    */
   readonly virtualTokenReserve: BigUint64Array;
   readonly virtualQuoteReserve: BigUint64Array;
@@ -376,14 +493,25 @@ export interface MarketColumns {
   readonly flags: Uint16Array;
   /** {@link MarketEvent}: `0` for a trade. */
   readonly event: Uint8Array;
+  /**
+   * The provider's virtual reserves with their sign, `0n` when absent. Only
+   * when the read names them in `columns` (`withMarket` alone does not send
+   * them). A side is set when its flag is set (then equal to the unsigned
+   * column) or when it is negative (the unsigned column then holds `0n` and
+   * its flag is unset). PumpSwap sends negative ones: fees parked in the
+   * SOL vault (`virtualQuoteReserveSigned`), most inverted pools
+   * (`virtualTokenReserveSigned`).
+   */
+  readonly virtualTokenReserveSigned?: BigInt64Array;
+  readonly virtualQuoteReserveSigned?: BigInt64Array;
 }
 
 /**
- * Latest known token metadata (`/v1/tokens/{mint}/info`, also `metadata` of
+ * Latest known token metadata (`ctx.data.tokenInfo`, also `metadata` of
  * `tokenTotals`): provider values copied verbatim from the newest row of the
  * mint that is cheap to reach, `null` when the row lacks them. `name`,
- * `symbol` and `uri` of stored hours come from the hour's `tokens.t2` (the
- * newest hour that has them), cut at 128, 64 and 512 UTF-8 bytes.
+ * `symbol` and `uri` of sealed hours come from the token index of the newest
+ * sealed hour that has them, cut at 128, 64 and 512 UTF-8 bytes.
  */
 export type TokenMetadata = {
   readonly name: string | null;
@@ -399,6 +527,12 @@ export type TokenMetadata = {
   readonly quoteName: string | null;
   readonly quoteSymbol: string | null;
   readonly quoteUri: string | null;
+  /**
+   * Decimals of `quoteMint`: the row's, else 9 for SOL and 6 for USDC, else
+   * those of the quote table (rows sent before 2026-10-29 18:15 UTC lack
+   * them), else `null` (absent from metadata saved by older exports).
+   */
+  readonly quoteDecimals?: number | null;
   /** Time, slot and signature of the row the values come from. */
   readonly asOfMs: number | null;
   readonly slot: number | null;
@@ -422,8 +556,8 @@ export type TokenInfo = {
 };
 
 /**
- * Parameters of `/v1/volume/search`, with the same names and units
- * (`since`/`until` in **seconds**, multiples of 60). Paging is handled by
+ * Parameters of `ctx.data.volumeSearch` (`since`/`until` in **seconds**,
+ * multiples of 60, `[since, until)`, at most 31 days). Paging is handled by
  * `ctx.data.volumeSearch`: there is no `cursor`.
  */
 export interface VolumeSearchParams {
@@ -554,9 +688,9 @@ export interface Subscription {
 }
 
 /**
- * A trade as published by the live feed, in the JSON shape of the public API
- * (`/v1/tokens/{mint}/operations`). Only the fields most programs read are
- * typed; the others are kept as they come.
+ * A trade as published by the live feed (the `operation` of a `trade` or
+ * `volume` event), with `id` the trade id `"hour:line:op"`. Only the fields
+ * most programs read are typed; the others are kept as they come.
  */
 export interface MarketOperation {
   readonly id: string;
@@ -627,6 +761,13 @@ export interface PoolEvent {
     readonly quoteReserveRaw: string | null;
     readonly virtualTokenReserveRaw: string | null;
     readonly virtualQuoteReserveRaw: string | null;
+    /**
+     * The same with their sign (negative ones are `null` above). Absent
+     * from older servers and from local replays of exports without the
+     * signed columns.
+     */
+    readonly virtualTokenReserveSignedRaw?: string | null;
+    readonly virtualQuoteReserveSignedRaw?: string | null;
     readonly signer: Address | null;
     readonly [field: string]: unknown;
   };
@@ -876,10 +1017,9 @@ export interface ExecutionInfo {
 }
 
 // ---------------------------------------------------------------- storage --
-// Shaped like Lakebed's storage (`StorageProvider`, `StorageErrorCode`,
-// `StorageLedgerUsage`), with TTL areas and a few helpers on top.
+// A small object store per account, with TTL areas and a few helpers on top.
 
-/** Lakebed's `StoragePutOptions` (every field optional here). */
+/** Options of `put` (every field optional). */
 export interface StoragePutOptions {
   /** `type/subtype`; parameters are dropped. Default: `text/plain` for a string, else `application/octet-stream`. */
   readonly contentType?: string;
@@ -894,7 +1034,7 @@ export interface StoragePutOptions {
   readonly ifMatch?: string;
 }
 
-/** Lakebed's `StorageObjectHead`, plus where the object stands in time. */
+/** The head of a stored object, with where it stands in time. */
 export interface StorageObjectHead {
   readonly key: string;
   readonly size: number;
@@ -910,12 +1050,12 @@ export interface StorageObjectHead {
   readonly etag: string;
 }
 
-/** Lakebed's `StorageReadResult`. With a range, `body` is that range and `size` the whole object's. */
+/** What `get` answers. With a range, `body` is that range and `size` the whole object's. */
 export interface StorageReadResult extends StorageObjectHead {
   readonly body: Uint8Array;
 }
 
-/** Lakebed's `StorageObjectSummary` (what `list` answers), plus expiry. */
+/** One object of a `list` answer, with its expiry. */
 export interface StorageObjectSummary {
   readonly key: string;
   readonly size: number;
@@ -925,7 +1065,7 @@ export interface StorageObjectSummary {
 }
 
 /**
- * What `list` answers: Lakebed's array of summaries, plus `cursor` (pass it
+ * What `list` answers: an array of summaries, plus `cursor` (pass it
  * as `after` for the next page, `null` at the end) and `truncated`.
  */
 export type StorageListPage = StorageObjectSummary[] & {
@@ -933,7 +1073,7 @@ export type StorageListPage = StorageObjectSummary[] & {
   readonly truncated: boolean;
 };
 
-/** Lakebed's `StorageLedgerUsage` for one area of the account, with its limits. */
+/** Usage of one storage area of the account, with its limits. */
 export interface StorageUsage {
   readonly area: "short" | "long" | "durable";
   readonly initialized: boolean;
@@ -978,13 +1118,13 @@ export interface StorageWriter {
  * execution fails afterwards.
  */
 export interface StorageArea {
-  /** Lakebed's `put`. Answers the new head. */
+  /** Writes an object. Answers the new head. */
   put(
     key: string,
     body: StorageBody,
     options?: StoragePutOptions,
   ): Promise<StorageObjectHead>;
-  /** Lakebed's `get`; `range` reads part of a large object. `null` when absent or expired. */
+  /** Reads an object; `range` reads part of a large object. `null` when absent or expired. */
   get(
     key: string,
     range?: { offset?: number; length?: number },
@@ -993,7 +1133,7 @@ export interface StorageArea {
   /** Idempotent. With `ifMatch`, only if the object still has that etag (`precondition_failed`). */
   delete(key: string, options?: { ifMatch?: string }): Promise<void>;
   /**
-   * Lakebed's `list`: keys starting with `prefix`, in byte order, at most
+   * Lists keys starting with `prefix`, in byte order, at most
    * `maxObjects` (1000). For the next page, pass the last key as `after`.
    */
   list(
@@ -1013,6 +1153,250 @@ export interface StorageArea {
   writer(key: string, options?: StoragePutOptions): Promise<StorageWriter>;
 }
 
+// ---------------------------------------------------------------- compute --
+// `ctx.compute(plan)`: an aggregate over the trades of every token (or of
+// some tokens) in a window, described as data and run natively next to the
+// history, which reads each hour once for all tokens. Same trades, amounts,
+// quote rules and rejected operations as the same computation written over
+// `ctx.data.tokenTrades` (see the docs: "ctx.compute").
+
+/** Milliseconds, or text such as `"500ms"`, `"30s"`, `"15m"`, `"6h"`, `"30d"`. */
+export type ComputeDuration =
+  | number
+  | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+
+/** `[since, until)` in ms; `until` defaults to the call's time. */
+export type ComputeWindow =
+  | { readonly since: number; readonly until?: number }
+  | { readonly last: ComputeDuration; readonly until?: number };
+
+/** Fields of a trade a filter or a measure reads. */
+export type ComputeField =
+  | "side"
+  | "protocol"
+  | "token"
+  | "trader"
+  | "quoteMint"
+  | "timeMs"
+  | "ageMs"
+  | "quoteRaw"
+  | "tokenRaw"
+  | "quoteAmount"
+  | "tokenAmount"
+  | "execPrice"
+  | "isCreator"
+  | "marketFlags"
+  | "orderFlags";
+
+/** Fields measured by `sum`, `min`, `max`, `avg`, `first`, `last`, `anchor`, `asOf`. */
+export type ComputeNumericField =
+  | "timeMs"
+  | "ageMs"
+  | "quoteRaw"
+  | "tokenRaw"
+  | "quoteAmount"
+  | "tokenAmount"
+  | "execPrice";
+
+type ComputeValue = string | number | boolean;
+
+/** A comparison of one field: a value (equality), or operators (all must hold). */
+export type ComputeCondition =
+  | ComputeValue
+  | {
+      readonly eq?: ComputeValue;
+      readonly ne?: ComputeValue;
+      readonly gt?: number | string;
+      readonly gte?: number | string;
+      readonly lt?: number | string;
+      readonly lte?: number | string;
+      readonly in?: readonly ComputeValue[];
+      readonly notIn?: readonly ComputeValue[];
+      /** Flag fields (`marketFlags`, `orderFlags`): bits of the mask set. */
+      readonly hasAll?: number;
+      readonly hasAny?: number;
+      readonly hasNone?: number;
+    };
+
+/**
+ * A filter: every field listed must pass (`and`), with `and`, `or`, `not`
+ * to combine. In `where`, the fields of a trade (and `"<stage>.<measure>"`);
+ * in `having`, the measures and keys of a group. A comparison with an
+ * unknown value (no trader, a creation not seen, a missing stage value) is
+ * false, `ne` and `notIn` included.
+ */
+export interface ComputeFilter {
+  readonly and?: readonly ComputeFilter[];
+  readonly or?: readonly ComputeFilter[];
+  readonly not?: ComputeFilter;
+  readonly [field: string]:
+    | ComputeCondition
+    | ComputeFilter
+    | readonly ComputeFilter[]
+    | undefined;
+}
+
+export type ComputeKey =
+  | "token"
+  | "trader"
+  | "quoteMint"
+  | "side"
+  | "protocol"
+  /** `floor(timeMs / width) * width`. */
+  | { readonly time: ComputeDuration }
+  /** `floor(ageMs / width) * width` (tokens whose creation is known). */
+  | { readonly age: ComputeDuration };
+
+type MeasureOptions = {
+  /** Only the trades that pass it. */
+  readonly where?: ComputeFilter;
+  /** Plans with `anchors`: the token's trades in `[anchor + from, anchor + to)` ms. */
+  readonly window?: readonly [number, number];
+};
+
+export type ComputeMeasure =
+  | ({ readonly count: true } & MeasureOptions)
+  | ({
+      readonly countDistinct: "token" | "trader" | "quoteMint";
+    } & MeasureOptions)
+  | ({ readonly sum: ComputeNumericField } & MeasureOptions)
+  | ({ readonly min: ComputeNumericField } & MeasureOptions)
+  | ({ readonly max: ComputeNumericField } & MeasureOptions)
+  | ({ readonly avg: ComputeNumericField } & MeasureOptions)
+  /** In the token's trade sequence (see the docs). */
+  | ({ readonly first: ComputeNumericField } & MeasureOptions)
+  | ({ readonly last: ComputeNumericField } & MeasureOptions)
+  /** `Number(a) / Number(b)` of two other measures. */
+  | { readonly ratio: readonly [string, string] }
+  /** Plans with `anchors`: a field of the anchor trade. */
+  | { readonly anchor: ComputeNumericField }
+  /**
+   * Plans with `anchors`: `field` of the token's trade as of `anchor +
+   * offsetMs` (the last at or before it; with `direction: "after"`, the
+   * first at or after it), within `withinMs` (default and at most 1 h). An
+   * array of offsets gives one column each, `"<name>@<offset>"`.
+   */
+  | ({
+      readonly asOf: ComputeNumericField;
+      readonly offsetMs: number | readonly number[];
+      readonly direction?: "before" | "after";
+      readonly withinMs?: number;
+    } & Omit<MeasureOptions, "window">);
+
+export interface ComputePlan {
+  readonly range: ComputeWindow;
+  /** Only these mints (1 to 10 000). */
+  readonly tokens?: readonly Address[];
+  /** Only the tokens created in this window (creations seen in its hours). */
+  readonly created?: ComputeWindow;
+  /** `"SOL"` (default), a quote mint, `"auto"` (per token, as `tokenTotals`) or `"any"`. */
+  readonly quote?: "SOL" | "auto" | "any" | Address;
+  readonly where?: ComputeFilter;
+  readonly groupBy?: readonly ComputeKey[];
+  /** 1 to 16 named measures; results list them in name order. */
+  readonly measures: Readonly<Record<string, ComputeMeasure>>;
+  readonly having?: ComputeFilter;
+  /** The `n` groups with the largest `by`, per partition of the `per` keys. */
+  readonly top?: {
+    readonly by: string;
+    readonly n: number;
+    readonly per?: readonly string[];
+  };
+  readonly orderBy?: readonly (
+    | string
+    | { readonly by: string; readonly desc?: boolean }
+  )[];
+  readonly limit?: number;
+  /** Accept a window not fully covered, or rejected operations. */
+  readonly allowPartial?: boolean;
+  /** Stages: measures per token, read in `where` as `"<stage>.<measure>"`. */
+  readonly with?: Readonly<
+    Record<
+      string,
+      {
+        readonly where?: ComputeFilter;
+        readonly measures: Readonly<Record<string, ComputeMeasure>>;
+        readonly having?: ComputeFilter;
+      }
+    >
+  >;
+  /**
+   * One row per anchor: the first trade, in its token's sequence, of each
+   * group of `by` (with `token`) that passes `where`. Measures then read it
+   * (`anchor`) and its token's trades around it (`asOf`, `window`).
+   */
+  readonly anchors?: {
+    readonly by: readonly ComputeKey[];
+    readonly where?: ComputeFilter;
+    readonly pick?: "first";
+  };
+}
+
+/** A column of a result: addresses and names, numbers, or exact integers. */
+export type ComputeColumn =
+  | readonly (string | null)[]
+  | Float64Array
+  | readonly (bigint | null)[];
+
+export interface ComputeStats {
+  readonly hours: number;
+  readonly derivedHours: number;
+  readonly sealedHours: number;
+  readonly openHours: number;
+  readonly passes: number;
+  readonly trades: number;
+  readonly groups: number;
+  /** Server time of the call, every thread (the history reading; not your CPU). */
+  readonly cpuMs: number;
+  readonly wallMs: number;
+}
+
+interface ComputeSummary {
+  readonly length: number;
+  /** Key columns, in `groupBy` order. */
+  readonly keys: readonly string[];
+  /** Measure columns, in name order. */
+  readonly measures: readonly string[];
+  readonly coverage: Json;
+  /** Covered, and no rejected operation counted. */
+  readonly complete: boolean;
+  /** Operations of the tokens read that normalization rejects, in the range. */
+  readonly skipped: number;
+  readonly stats: ComputeStats;
+}
+
+export interface ComputeResult extends ComputeSummary {
+  /** One column per key and measure, `length` values each. */
+  readonly columns: Readonly<Record<string, ComputeColumn>>;
+}
+
+/** A result written to storage (`output`): JSON lines, one object per row. */
+export interface ComputeOutput extends ComputeSummary {
+  readonly output: {
+    readonly area: "short" | "long" | "durable";
+    readonly key: string;
+    readonly rows: number;
+    readonly bytes: number;
+    readonly etag: string;
+  };
+}
+
+/** The rows of a result as objects (keys and measures by name). */
+export function computeRows(
+  r: ComputeResult,
+): Record<string, string | number | bigint | null>[] {
+  const names = [...r.keys, ...r.measures];
+  const out: Record<string, string | number | bigint | null>[] = [];
+  for (let i = 0; i < r.length; i++) {
+    const row: Record<string, string | number | bigint | null> = {};
+    for (const n of names)
+      row[n] =
+        (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
+    out.push(row);
+  }
+  return out;
+}
+
 export interface Context {
   readonly execution: ExecutionInfo;
   readonly data: {
@@ -1023,14 +1407,27 @@ export interface Context {
     walletTrades(wallet: Address, query: TradeQuery): AsyncIterable<HourBatch>;
     /** Trades of a token, one hour per batch, oldest first. */
     tokenTrades(mint: Address, query: TradeQuery): AsyncIterable<HourBatch>;
-    /** Same JSON as `/v1/tokens/{mint}/totals` (with `metadata`). */
-    tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
     /**
-     * Same JSON as `/v1/tokens/{mint}/info`: latest known metadata and the
-     * creation, at most two blocks read (no volumes).
+     * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
+     * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its
+     * `creation` and `metadata`, as JSON. Amounts are in `quoteMint` at
+     * `quoteDecimals`; without `quote`: SOL; `quote: "auto"`: SOL unless the
+     * token trades in other quotes only (then its most traded one; `quotes`
+     * lists them all).
+     */
+    tokenTotals(
+      mint: Address,
+      options?: { quote?: Address | "auto" },
+    ): Promise<Json>;
+    /**
+     * Latest known metadata and the creation, at most two blocks read (no
+     * volumes).
      */
     tokenInfo(mint: Address): Promise<TokenInfo>;
-    /** Pages of `/v1/volume/search`, in its JSON shape. */
+    /**
+     * Tokens ranked by volume over a window, page by page (`items` of
+     * `{mint, volume, buyVolume, sellVolume, buys, sells, volumeRaw}`).
+     */
     volumeSearch(params: VolumeSearchParams): AsyncIterable<Json>;
   };
   /** Private JSON state of the program, kept between executions. */
@@ -1065,6 +1462,25 @@ export interface Context {
    * after the last write), `long` (500 MiB, 7 days after the last write) and
    * `durable` (50 MiB, never expires).
    */
+  /**
+   * Runs a plan (or up to 8 plans over one read) natively over the
+   * history: answers columns, or with `output` writes the rows to storage
+   * as JSON lines and answers a summary. Errors: `invalid_plan`,
+   * `invalid_window`, `partial_coverage`, `compute_result_limit`,
+   * `compute_memory_limit`, `compute_limit`, `compute_overflow`, and those of
+   * history reads.
+   */
+  compute(plan: ComputePlan): Promise<ComputeResult>;
+  compute(plans: readonly ComputePlan[]): Promise<ComputeResult[]>;
+  compute(
+    plan: ComputePlan,
+    options: {
+      readonly output: {
+        readonly area: "short" | "long" | "durable";
+        readonly key: string;
+      };
+    },
+  ): Promise<ComputeOutput>;
   readonly storage: {
     readonly short: StorageArea;
     readonly long: StorageArea;
@@ -1076,7 +1492,7 @@ export interface Context {
     remove(name: string): Promise<void>;
     /**
      * Replays history to a function of this program, in the live delivery
-     * format (see `docs/FUNCTIONS.md`, Replay). Refused inside a replay.
+     * format. Refused inside a replay.
      */
     replay(request: ReplayRequest): Promise<ReplayRecord>;
   };
@@ -1175,7 +1591,7 @@ export function compareTradeIds(a: string, b: string): number {
 
 /**
  * Id of a live-feed operation, in the {@link tradeId} format (`operation.id`
- * as delivered by funrun, else `order.ord`); `null` without order.
+ * as delivered to subscriptions, else `order.ord`); `null` without order.
  */
 export function operationTradeId(operation: MarketOperation): string | null {
   const id = (operation as { readonly id?: unknown }).id;
@@ -1361,12 +1777,12 @@ export type SdkErrorCode =
   | "subscription_limit"
   | "price_subscription_limit"
   | "output_limit"
-  // User storage (ctx.storage), Lakebed's codes then ours.
+  // User storage (ctx.storage).
   | StorageErrorCode
   // Anything newer: always compare to a string.
   | (string & {});
 
-/** Lakebed's `StorageErrorCode`, plus `already_exists`, `value_changed`, `io_limit`, `upload_limit`, `precondition_failed`. */
+/** Error codes of user storage (`ctx.storage` and the HTTP storage routes). */
 export type StorageErrorCode =
   | "quota_exceeded"
   | "too_large"
@@ -1381,7 +1797,7 @@ export type StorageErrorCode =
   | "upload_limit"
   | "precondition_failed";
 
-/** HTTP status of each storage code (Lakebed's for its seven). */
+/** HTTP status of each storage code. */
 export const STORAGE_STATUS_BY_CODE: Readonly<
   Record<StorageErrorCode, number>
 > = {

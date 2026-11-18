@@ -342,6 +342,29 @@ async fn sdk_examples_deploy_and_read_the_store_in_columns() {
     assert_eq!(r["complete"], true);
     assert_eq!(r["sources"], json!(["sealed"]));
     assert!(counted["usage"]["readBytes"].as_u64().unwrap() > 0);
+    // ctx.compute in the real sandbox: its share of the day is reserved at
+    // the call (none while a busy execution that never computes runs), and
+    // given back when it ends.
+    let busy = s.start_job("e2e", "busy", json!({"ms": 2_000})).await;
+    s.until("busy running", |s| {
+        s.job(&busy).status == JobStatus::Running
+    })
+    .await;
+    assert_eq!(s.engine.compute_held("alice"), 0);
+    let computed = s
+        .run(
+            "e2e",
+            "computeCount",
+            json!({"mint": mint, "sinceMs": SINCE, "untilMs": UNTIL}),
+        )
+        .await;
+    assert_eq!(computed["status"], "succeeded", "{computed}");
+    assert_eq!(computed["result"]["n"], n, "{computed}");
+    s.settle(&busy).await;
+    s.until("compute share released", |s| {
+        s.engine.compute_held("alice") == 0
+    })
+    .await;
     // The wallet example on the bot wallet (every 25th operation).
     let summary = s
         .run(

@@ -37,20 +37,189 @@ use token_history::{
         open::{LiveCoverage, LiveCurves, OpenHours, RowRef},
         query::{self, ApiError, MAX_WINDOW_MS},
     },
-    thp2::{Store, parse_entries},
+    thp2::Store,
 };
 
+mod ahead;
+mod allhours;
+mod b58;
 mod batch;
+pub mod compute;
+mod days;
+pub mod derived;
 pub mod export;
+mod flat;
+mod hint;
 #[doc(hidden)]
 pub mod profile;
 mod row;
 mod sealed;
+mod slim;
 pub mod snapshot;
 
+/// Test knobs.
+#[doc(hidden)]
+pub mod testing {
+    /// SHA-256 (hex) of what every sealed hour of the store gives the
+    /// derived files (`allhours`: every column of every trade, rejected
+    /// times, creations, addresses by text), hours in order: the reader's
+    /// output that `derived::RULES` versions (`tests/derived_rules.rs`).
+    pub fn derived_rules_digest(dir: &std::path::Path) -> anyhow::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut a = crate::allhours::AllHours::open(dir)?;
+        let mut hours: Vec<i64> = a.store.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut h = Sha256::new();
+        let none = crate::compute::hour::NONE;
+        for hour in hours {
+            let Some(files) = a.files(hour)? else {
+                continue;
+            };
+            let x = a.read(&files, &|| false)?.unwrap();
+            let k = |id: u32| {
+                if id == none {
+                    String::new()
+                } else {
+                    x.keys.list[id as usize].text()
+                }
+            };
+            h.update(hour.to_le_bytes());
+            for p in &x.pieces {
+                h.update(format!("piece {} {}\n", p.block, p.runs.len()));
+                let mut at = 0usize;
+                for r in &p.runs {
+                    h.update(format!("run {} {} {:?}\n", k(r.mint), r.n, r.skipped));
+                    for i in at..at + r.n as usize {
+                        h.update(format!(
+                            "{} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                            p.time[i],
+                            p.side[i],
+                            p.protocol[i],
+                            k(p.quote[i]),
+                            p.quote_raw[i],
+                            p.token_raw[i],
+                            p.token_decimals[i],
+                            p.quote_decimals[i],
+                            p.line[i],
+                            p.op[i],
+                            k(p.trader[i]),
+                            p.market_flags[i],
+                            p.pos[i],
+                            p.slot[i]
+                        ));
+                    }
+                    at += r.n as usize;
+                }
+            }
+            for c in &x.creates {
+                h.update(format!(
+                    "create {} {} {} {:?}\n",
+                    k(c.mint),
+                    c.time,
+                    c.line,
+                    c.creator.map(k)
+                ));
+            }
+        }
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Serves the per-day wallet indexes' hints (file probes, read-ahead of
+    /// their tables and chunks) on the reading thread instead of the read
+    /// queue's I/O threads: a read then uses an index whose bytes are cached
+    /// from its first hour, deterministically. For the calling thread.
+    pub fn inline_day_hints(on: bool) {
+        crate::days::inline_hints(on);
+    }
+
+    /// The per-day wallet indexes' hints served on the reading thread
+    /// without reading anything ahead: a probe still records the file, but
+    /// no hint ever brings its bytes into the page cache. A read then uses
+    /// an index only if its bytes were cached otherwise (never by a
+    /// blocking read of its own). For the calling thread.
+    pub fn day_hints_without_read_ahead(on: bool) {
+        crate::days::no_read_ahead(on);
+    }
+
+    /// `(jobs, bytes, refused)` of the per-day wallet index hints of the
+    /// calling thread so far: jobs taken by the read queue (or served
+    /// inline) and their bytes, one job per day's index; jobs refused.
+    pub fn day_hints() -> (u64, u64, u64) {
+        crate::days::hinted()
+    }
+}
+
+pub use ahead::ReadAhead;
 pub use batch::batch_bytes;
+pub use flat::{
+    DECODER_ENV, FrameCounts, batch_difference, decoder_choice, frame_counts, set_flat,
+};
+/// The process-wide read queue (`funrun-sandbox --probe` checks it starts
+/// under seccomp).
+#[doc(hidden)]
+pub use token_history::read_queue;
 
 pub const HOUR: i64 = 3_600_000;
+
+/// Tests only: a hook run by a sealed hour's read between its plan and the
+/// opening of its files (both ways: the window's plan and the per-hour
+/// plan), to change the index there. One relaxed load when unset.
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::{
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        },
+    };
+
+    /// Called with the store's directory and the hour about to be opened.
+    pub type Hook = Arc<dyn Fn(&Path, i64) + Send + Sync>;
+    static SET: AtomicBool = AtomicBool::new(false);
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Sets (or, `None`, removes) the hook, for the whole process: a hook
+    /// should act only on its test's own store directory.
+    pub fn set_before_open(hook: Option<Hook>) {
+        let mut h = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        SET.store(hook.is_some(), Relaxed);
+        *h = hook;
+    }
+
+    pub(crate) fn before_open(dir: &Path, hour: i64) {
+        if SET.load(Relaxed) {
+            let hook = HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(hook) = hook {
+                hook(dir, hour);
+            }
+        }
+    }
+
+    static BLOCKS_SET: AtomicBool = AtomicBool::new(false);
+    static BLOCKS_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Like [`set_before_open`], called on a wallet hour read the per-hour
+    /// way, between its `hours` row and its block locations (two read
+    /// transactions).
+    pub fn set_before_blocks(hook: Option<Hook>) {
+        let mut h = BLOCKS_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        BLOCKS_SET.store(hook.is_some(), Relaxed);
+        *h = hook;
+    }
+
+    pub(crate) fn before_blocks(dir: &Path, hour: i64) {
+        if BLOCKS_SET.load(Relaxed) {
+            let hook = BLOCKS_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(dir, hour);
+            }
+        }
+    }
+}
 
 /// Where the open live hours come from.
 pub enum Live {
@@ -99,16 +268,137 @@ impl Drop for Ticker {
 struct Conn {
     store: Store,
     version: Option<i64>,
+    /// A token's postings of the last plan, reused by the next `read_hour`
+    /// calls (and their hours' plans) while the index did not change.
+    postings: Option<sealed::TokenPostings>,
+    /// The block plan of the window last read ([`ReadOptions::window_plan`]).
+    window: Option<sealed::WindowPlan>,
+    /// Whether `window`'s block locations were read (`WindowPlan::locate`).
+    located: bool,
+    /// `index.sqlite` (the file of `store.db`), read to prefetch index pages
+    /// ([`ReadOptions::index_prefetch`]).
+    index: Option<std::fs::File>,
+    /// Root page and page size of table `blocks`, as of the plan's version.
+    tree: Option<sealed::Tree>,
+    /// What the last plan read of the index for its window, reused by the
+    /// next `read_hour` calls while the index did not change
+    /// ([`ReadOptions::window_plan`]).
+    cached: Cached,
+    /// Per-day wallet indexes read so far ([`ReadOptions::wallet_days`]).
+    days: days::Days,
+}
+
+/// Index reads kept by a connection, each as of index version `.0`.
+#[derive(Default)]
+struct Cached {
+    /// Dictionary id of a key.
+    key: Option<(i64, String, Option<u32>)>,
+    /// `query::stored_gaps` of a window `(since, until)`.
+    gaps: Option<(i64, (i64, i64), Vec<Value>)>,
+}
+
+/// What a reader does beyond reading each hour on its own. Every part can
+/// be turned off; [`ReadOptions::from_env`] reads the switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Plan the sealed hours of a window once (their `hours` rows, a
+    /// token's block locations: one query per table) and reuse it, with the
+    /// key's id and the window's stored gaps, while `PRAGMA data_version`
+    /// does not change. Off: each hour planned by its own queries.
+    /// `TOKEN_HISTORY_WINDOW_PLAN=off`.
+    pub window_plan: bool,
+    /// Before the index lookups of a window's blocks (or of a wallet's
+    /// blocks in an hour), read the `blocks` B-tree pages they will visit,
+    /// overlapped, instead of letting SQLite wait on them one by one.
+    /// A hint only (SQLite still reads them). `TOKEN_HISTORY_INDEX_PREFETCH=off`.
+    pub index_prefetch: bool,
+    /// Read-ahead of the next hours of a read, once a caller has read two
+    /// hours in a row (see `ahead.rs`): readahead hints only, sent by the
+    /// read queue's I/O threads. `None`: off (`TOKEN_HISTORY_READ_AHEAD=off`).
+    /// Needs `window_plan` for a token's blocks.
+    pub read_ahead: Option<ReadAhead>,
+    /// A wallet read skips, without opening them, the hours where the day's
+    /// wallet index (`days/<day>/wallets.idx`, `token_history::wallet_day_index`)
+    /// says the wallet has no entry, when it is current for the hour; any
+    /// other hour is read the per-hour way. `TOKEN_HISTORY_WALLET_DAYS=off`.
+    pub wallet_days: bool,
+    /// A token read with only pre-decoded columns (`ReadRequest::fast`)
+    /// reads each sealed hour from its derived file when current
+    /// (`crate::slim`), else from its blocks. `TOKEN_HISTORY_DERIVED_READS=off`.
+    pub derived_reads: bool,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            window_plan: true,
+            index_prefetch: true,
+            read_ahead: Some(ReadAhead::default()),
+            wallet_days: true,
+            derived_reads: true,
+        }
+    }
+}
+
+/// Positive integer switch `name`, if set.
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+/// Whether switch `name` is off (`off`, `0` or `false`).
+fn off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
+}
+
+impl ReadOptions {
+    /// The defaults, with the environment's switches applied.
+    pub fn from_env() -> Self {
+        let d = ReadAhead::default();
+        let read_ahead = ReadAhead {
+            hours: number("TOKEN_HISTORY_READ_AHEAD_HOURS").map_or(d.hours, |h| h as usize),
+            bytes: number("TOKEN_HISTORY_READ_AHEAD_MB").map_or(d.bytes, |mb| mb << 20),
+        };
+        ReadOptions {
+            window_plan: !off("TOKEN_HISTORY_WINDOW_PLAN"),
+            index_prefetch: !off("TOKEN_HISTORY_INDEX_PREFETCH"),
+            read_ahead: (!off("TOKEN_HISTORY_READ_AHEAD")
+                && read_ahead.hours > 0
+                && read_ahead.bytes > 0)
+                .then_some(read_ahead),
+            wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
+            derived_reads: !off("TOKEN_HISTORY_DERIVED_READS"),
+        }
+    }
 }
 
 pub struct ColumnsReader {
     dir: PathBuf,
     open: Option<Index>,
     pool: Mutex<Vec<Conn>>,
+    options: ReadOptions,
+    /// Each caller's read in progress ([`ReadOptions::read_ahead`]).
+    ahead: ahead::Callers,
+    /// Hint streams of the last batch of each caller ([`HistoryReader::hint_reads`]).
+    batches: hint::Batches,
+    /// Blocks planned per window at most (`sealed::PLANNED_BLOCKS`; lowered
+    /// by tests).
+    planned_blocks: usize,
+    /// CPU time a batch hint plans at most (`hint::CPU_BUDGET_NS`; changed
+    /// by tests).
+    hint_budget_ns: u64,
+    /// Window plans made so far (tests, measurements).
+    window_plans: std::sync::atomic::AtomicU64,
+    /// Derived files opened for reads of a few chunks, by hour.
+    derived: Mutex<HashMap<i64, Arc<derived::Partial>>>,
+    /// Hours read from derived files so far (tests, measurements).
+    derived_hours: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
 }
 
 const POOL: usize = 16;
+/// Derived files a reader keeps open for reads of a few chunks: well under
+/// a sandbox's open-file limit (256), whatever the window read.
+const DERIVED_OPEN: usize = 32;
 
 impl ColumnsReader {
     pub fn open(dir: &Path, live: Live) -> Result<Self> {
@@ -144,26 +434,122 @@ impl ColumnsReader {
             dir: dir.to_owned(),
             open,
             pool: Mutex::new(Vec::new()),
+            options: ReadOptions::from_env(),
+            ahead: ahead::Callers::default(),
+            batches: hint::Batches::default(),
+            planned_blocks: sealed::PLANNED_BLOCKS,
+            hint_budget_ns: hint::CPU_BUDGET_NS,
+            window_plans: Default::default(),
+            derived: Mutex::new(HashMap::new()),
+            derived_hours: Default::default(),
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
-        let c = reader.conn()?;
+        let c = reader.conn(None)?;
         reader.give(c);
         Ok(reader)
     }
 
-    fn conn(&self) -> Result<Conn> {
+    /// This reader with `options` instead of [`ReadOptions::from_env`].
+    pub fn with_options(mut self, options: ReadOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn options(&self) -> &ReadOptions {
+        &self.options
+    }
+
+    /// This reader with at most `n` blocks planned per window (tests).
+    #[doc(hidden)]
+    pub fn with_planned_blocks(mut self, n: usize) -> Self {
+        self.planned_blocks = n.max(1);
+        self
+    }
+
+    /// This reader with batch hints planning `ns` of CPU time at most
+    /// (tests, measurements).
+    #[doc(hidden)]
+    pub fn with_hint_budget_ns(mut self, ns: u64) -> Self {
+        self.hint_budget_ns = ns;
+        self
+    }
+
+    /// Hint streams the calling thread's last batch hint opened and its
+    /// reads have not closed yet (tests).
+    #[doc(hidden)]
+    pub fn open_hint_streams(&self) -> usize {
+        self.batches.open_here()
+    }
+
+    /// Window plans made so far (tests, measurements).
+    #[doc(hidden)]
+    pub fn window_plans(&self) -> u64 {
+        self.window_plans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Starts recording the hours read ahead (tests, measurements).
+    #[doc(hidden)]
+    pub fn record_read_ahead(&self) {
+        *self.ahead.log.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// The hours read ahead since [`Self::record_read_ahead`], and what.
+    #[doc(hidden)]
+    pub fn read_ahead_log(&self) -> Vec<(i64, &'static str)> {
+        self.read_ahead_log_by_scope()
+            .into_iter()
+            .map(|(_, h, w)| (h, w))
+            .collect()
+    }
+
+    /// [`Self::read_ahead_log`] with the scope (mint or wallet) of each entry.
+    #[doc(hidden)]
+    pub fn read_ahead_log_by_scope(&self) -> Vec<(String, i64, &'static str)> {
+        self.ahead.log.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    /// A pooled connection (a new one when none fits): preferably one whose
+    /// last read was of `key`, which keeps that read's plan.
+    fn conn(&self, key: Option<&str>) -> Result<Conn> {
         // A connection to an index replaced since (`history2 drop-wallet-tables`)
         // would never see new hours.
         let ino = Store::index_inode(&self.dir)?;
-        while let Some(c) = self.pool.lock().unwrap().pop() {
-            if c.store.index_ino == ino {
+        {
+            let mut pool = self.pool.lock().unwrap();
+            pool.retain(|c| c.store.index_ino == ino);
+            let same = key.and_then(|k| {
+                pool.iter()
+                    .rposition(|c| c.cached.key.as_ref().is_some_and(|(_, kk, _)| kk == k))
+            });
+            if let Some(i) = same {
+                return Ok(pool.remove(i));
+            }
+            if let Some(c) = pool.pop() {
                 return Ok(c);
             }
         }
+        #[allow(unused_mut)]
+        let mut store = Store::open(&self.dir)?;
+        #[cfg(feature = "profile")]
+        store.db.trace(Some(profile::sql));
+        // The same file as the connection's (the index can be replaced by a rename).
+        let index = std::fs::File::open(self.dir.join("index.sqlite"))
+            .ok()
+            .filter(|f| {
+                use std::os::unix::fs::MetadataExt;
+                f.metadata().is_ok_and(|m| m.ino() == store.index_ino)
+            });
         Ok(Conn {
-            store: Store::open(&self.dir)?,
+            store,
             version: None,
+            postings: None,
+            window: None,
+            located: true,
+            index,
+            tree: None,
+            cached: Cached::default(),
+            days: days::Days::default(),
         })
     }
     fn give(&self, c: Conn) {
@@ -174,7 +560,77 @@ impl ColumnsReader {
     }
 
     fn read(&self, r: &ReadRequest) -> ReadResult {
-        self.read_bounded(r, None).map(|o| o.batch)
+        // Hinted by the caller's last batch: done once read, whatever the outcome.
+        let hinted = self.batches.take(r);
+        let out = self.read_unhinted(r);
+        if let Some(stream) = hinted {
+            hint::end(stream);
+        }
+        out
+    }
+
+    /// Hours read from derived files so far.
+    pub fn derived_hours(&self) -> u64 {
+        self.derived_hours.load(Ordering::Relaxed)
+    }
+
+    /// Whether `r` is read from derived files when they are current.
+    pub(crate) fn reads_derived(&self, r: &ReadRequest) -> bool {
+        self.options.derived_reads && r.fast() && matches!(r.scope, Scope::Token(_))
+    }
+
+    /// The derived file of sealed `hour` (planned as `row`), current for it.
+    fn derived_hour(
+        &self,
+        db: &rusqlite::Connection,
+        hour: i64,
+        row: &token_history::thp2::HourRow,
+    ) -> Result<Arc<derived::Partial>, derived::Unusable> {
+        let corrupt = |e: anyhow::Error| derived::Unusable::Corrupt(format!("{e:#}"));
+        let seal = derived::content_hash(db, hour).map_err(corrupt)?;
+        let revision = row.revision();
+        if let Some(p) = self.derived.lock().unwrap().get(&hour)
+            && p.revision == revision
+            && p.seal == seal
+        {
+            return Ok(p.clone());
+        }
+        // The footer first: a missing or stale file costs no hour plan.
+        derived::Partial::probe(&self.dir, row, hour, seal)?;
+        let files = token_history::thp2::hour_files(db, &self.dir, hour)
+            .map_err(corrupt)?
+            .filter(|f| f.revision == revision)
+            .ok_or(derived::Unusable::Stale("revision"))?;
+        let p = Arc::new(derived::Partial::open(&self.dir, &files, seal)?);
+        let mut cache = self.derived.lock().unwrap();
+        // Bounded (each holds a file open): the oldest hour goes first.
+        while cache.len() >= DERIVED_OPEN {
+            let Some(&oldest) = cache.keys().min() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        cache.insert(hour, p.clone());
+        Ok(p)
+    }
+
+    fn read_unhinted(&self, r: &ReadRequest) -> ReadResult {
+        // Read-ahead reads blocks: not for reads of derived files.
+        if self.reads_derived(r) {
+            return self.read_bounded(r, None, None).map(|o| o.batch);
+        }
+        let Some(limits) = &self.options.read_ahead else {
+            return self.read_bounded(r, None, None).map(|o| o.batch);
+        };
+        let mut streak = self.ahead.take(r);
+        let out = self.read_bounded(r, None, streak.as_mut().map(|s| (limits, s)));
+        let hour = out
+            .as_ref()
+            .ok()
+            .and_then(|o| o.batch.as_ref())
+            .map(|b| b.hour);
+        self.ahead.put(r, streak, hour);
+        out.map(|o| o.batch)
     }
 
     /// One request of an export (`export::hour_response`): the next hour
@@ -189,13 +645,16 @@ impl ColumnsReader {
         max_hours: u32,
         deadline: std::time::Instant,
     ) -> Result<ExportRead, ReadError> {
-        self.read_bounded(r, Some((max_hours.max(1), deadline)))
+        self.read_bounded(r, Some((max_hours.max(1), deadline)), None)
     }
 
+    /// `ahead`: this read is the second hour in a row (or later) of its
+    /// caller, read ahead as far as these limits allow.
     fn read_bounded(
         &self,
         r: &ReadRequest,
         stop: Option<(u32, std::time::Instant)>,
+        ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let (key, wallet) = match &r.scope {
             Scope::Wallet(w) => (w.as_str(), true),
@@ -218,13 +677,16 @@ impl ColumnsReader {
             since,
             until,
             with_signatures: r.with_signatures,
-            market: r.with_market || r.with_events,
+            market: r.reads_market(),
             events: r.with_events,
             order: r.with_order,
             tx: r.with_tx,
+            signed_virtual: r
+                .columns
+                .is_some_and(|m| m & funrun_proto::columns::column::MARKET_SIGNED != 0),
         };
-        let mut c = self.conn().map_err(read_error)?;
-        let out = self.read_with(&mut c, &t, r, stop);
+        let mut c = self.conn(Some(key)).map_err(read_error)?;
+        let out = self.read_with(&mut c, &t, r, stop, ahead);
         // A connection whose read failed for a storage reason is not reused.
         if out.as_ref().is_ok()
             || out
@@ -242,9 +704,21 @@ impl ColumnsReader {
         t: &Target,
         r: &ReadRequest,
         stop: Option<(u32, std::time::Instant)>,
+        mut ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
-        let plan = self.plan(c, t).map_err(read_error)?;
+        c.days
+            .next_call(t.wallet && self.options.wallet_days, &self.dir, &c.store.db);
+        let (first, last) = (
+            t.since.div_euclid(HOUR) - 1,
+            (t.until - 1).div_euclid(HOUR) + 1,
+        );
+        let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
+        // A read ahead plans at least the hours it reads ahead.
+        let min_span = ahead.as_ref().map_or(1, |(l, _)| 1 + l.hours);
+        let plan = self
+            .plan(c, t, (first, last), min_span)
+            .map_err(read_error)?;
         let done = |batch, skipped_times, resume_after, coverage| ExportRead {
             batch,
             skipped_times,
@@ -253,10 +727,6 @@ impl ColumnsReader {
         };
         profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
-        let (first, last) = (
-            t.since.div_euclid(HOUR) - 1,
-            (t.until - 1).div_euclid(HOUR) + 1,
-        );
         // Sealed hours win over a journal still lingering after its seal.
         let mut sources: BTreeMap<i64, BatchSource> = BTreeMap::new();
         for h in &plan.sealed {
@@ -265,7 +735,6 @@ impl ColumnsReader {
         for h in &plan.live.hours {
             sources.entry(*h).or_insert(BatchSource::Live);
         }
-        let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
         if first > last {
             return Ok(done(None, Vec::new(), None, plan.coverage));
         }
@@ -281,11 +750,37 @@ impl ColumnsReader {
                 return Ok(done(None, Vec::new(), Some(hour - 1), plan.coverage));
             }
             let source = sources.get(&hour).copied();
+            let from_derived = |db: &rusqlite::Connection,
+                                row: &token_history::thp2::HourRow,
+                                ids: &[u32]|
+             -> Option<slim::Slim> {
+                let mask = r.columns.unwrap_or(0);
+                let read = self.derived_hour(db, hour, row).and_then(|p| {
+                    slim::token_hour(&p, t, mask, ids)
+                        .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
+                });
+                match read {
+                    Ok(Some(s)) => {
+                        self.derived_hours.fetch_add(1, Ordering::Relaxed);
+                        Some(s)
+                    }
+                    Ok(None) => None,
+                    Err(u) => {
+                        derived::report(&row.name, &u);
+                        None
+                    }
+                }
+            };
+            let derived: Option<sealed::FromDerived> =
+                self.reads_derived(r).then_some(&from_derived);
             let scan = match source {
                 Some(BatchSource::Sealed) => {
-                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext).map_err(read_error)?
+                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext, derived)
+                        .map_err(read_error)?
                 }
-                Some(BatchSource::Live) => Some(self.live_hour(t, hour).map_err(read_error)?),
+                Some(BatchSource::Live) => Some(slim::HourScan::Blocks(Box::new(
+                    self.live_hour(t, hour).map_err(read_error)?,
+                ))),
                 // Removed since the plan, or nothing stored for the scope.
                 None => None,
             };
@@ -297,7 +792,13 @@ impl ColumnsReader {
                     } else {
                         BatchSource::Live
                     });
-                    let batch = HourBatch::empty(hour, source, t.with_signatures);
+                    let mut batch = HourBatch::empty(hour, source, t.with_signatures);
+                    if let Some(mask) = r.batch_columns() {
+                        batch = batch.select(mask);
+                    }
+                    if let Some((limits, streak)) = ahead.as_mut() {
+                        ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
+                    }
                     return Ok(done(Some(batch), Vec::new(), None, plan.coverage));
                 }
                 continue;
@@ -320,27 +821,49 @@ impl ColumnsReader {
             } else {
                 Vec::new()
             };
-            let batch = scan.finish(hour, source, complete);
+            let mut batch = scan.finish(hour, source, complete);
+            if let Some(mask) = r.batch_columns() {
+                batch = batch.select(mask);
+            }
             profile::add(9, t0);
+            if let Some((limits, streak)) = ahead.as_mut() {
+                ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
+            }
             return Ok(done(Some(batch), skipped_times, None, plan.coverage));
         }
         Ok(done(None, Vec::new(), None, plan.coverage))
     }
 
-    /// One short read transaction: hour list, coverage, postings, table readiness.
-    fn plan(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+    /// One short read transaction: hour list, coverage, postings, table
+    /// readiness; and the window's block plan from hour `scan.0` to `scan.1`.
+    /// Then, outside that transaction, the locations of a token's planned
+    /// blocks (`WindowPlan::locate`: index pages prefetched without holding
+    /// the read lock, one query in a short transaction of its own).
+    fn plan(&self, c: &mut Conn, t: &Target, scan: (i64, i64), min_span: usize) -> Result<Plan> {
         c.store.db.execute_batch("BEGIN")?;
-        let plan = self.plan_in(c, t);
+        let t0 = std::time::Instant::now();
+        let plan = self.plan_in(c, t, scan, min_span);
         let end = c
             .store
             .db
             .execute_batch(if plan.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        profile::tx(t0);
         let plan = plan?;
         end?;
+        if !c.located {
+            c.located = true;
+            if let Some(w) = c.window.as_mut() {
+                let tree = c.index.as_ref().zip(c.tree.as_ref());
+                if !w.locate(&c.store.db, tree)? {
+                    // A commit since the plan: hours planned one by one.
+                    c.window = None;
+                }
+            }
+        }
         Ok(plan)
     }
 
-    fn plan_in(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+    fn plan_in(&self, c: &mut Conn, t: &Target, scan: (i64, i64), min_span: usize) -> Result<Plan> {
         let version: i64 = c
             .store
             .db
@@ -351,14 +874,39 @@ impl ColumnsReader {
             profile::add(1, t0);
             c.version = Some(version);
         }
+        let keep = self.options.window_plan;
+        if !keep {
+            c.cached = Cached::default();
+            c.window = None;
+        }
         let s = &c.store;
         let live = self
             .open
             .as_ref()
             .map(|o| o.curves().coverage(&s.hours))
             .unwrap_or_default();
-        let coverage = query::coverage_live(s, &live, t.since, t.until)?;
-        let id = s.id(t.key)?;
+        let window = (t.since, t.until);
+        let gaps = match &c.cached.gaps {
+            Some((v, w, g)) if (*v, *w) == (version, window) => g.clone(),
+            _ => {
+                let g = query::stored_gaps(s, t.since, t.until)?;
+                if keep {
+                    c.cached.gaps = Some((version, window, g.clone()));
+                }
+                g
+            }
+        };
+        let coverage = query::coverage_with_gaps(s, &live, t.since, t.until, gaps)?;
+        let id = match &c.cached.key {
+            Some((v, k, id)) if *v == version && k == t.key => *id,
+            _ => {
+                let id = s.id(t.key)?;
+                if keep {
+                    c.cached.key = Some((version, t.key.to_owned(), id));
+                }
+                id
+            }
+        };
         let mut sealed = BTreeSet::new();
         // Same days around the window as `query::page`: a token's hours from
         // its postings, a wallet's are every stored hour (probed in `wallets.t2`).
@@ -371,18 +919,62 @@ impl ColumnsReader {
                         .filter(|h| (first_day * 24..(last_day + 1) * 24).contains(*h)),
                 );
             } else {
-                let mut st = s.db.prepare_cached(
-                    "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
-                )?;
-                let mut q = st.query(rusqlite::params![id, first_day, last_day])?;
-                while let Some(row) = q.next()? {
-                    let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
-                    for e in parse_entries(&data, 4)? {
-                        sealed.insert(day * 24 + e[0] as i64);
-                    }
+                let days = (first_day, last_day);
+                if !c
+                    .postings
+                    .as_ref()
+                    .is_some_and(|p| p.matches(version, id, days))
+                {
+                    c.postings = Some(sealed::TokenPostings::read(&s.db, version, id, days)?);
                 }
+                sealed.extend(c.postings.as_ref().unwrap().hours.keys());
                 // Rows written ahead of their hour's publication.
                 sealed.retain(|h| s.hours.contains_key(h));
+            }
+            if self.options.index_prefetch {
+                if c.tree.as_ref().is_none_or(|tr| tr.version != version) {
+                    c.tree = sealed::Tree::read(&s.db, version)?;
+                }
+            } else {
+                c.tree = None;
+            }
+            // Nothing to scan (resumed after the window's end): nothing to
+            // plan. Planned again when the plan does not cover the hours to
+            // read (and to read ahead).
+            if keep
+                && scan.0 <= scan.1
+                && !c.window.as_ref().is_some_and(|w| {
+                    w.covers(version, id, t.wallet, scan.0) && w.reaches(scan.0, min_span, scan.1)
+                })
+            {
+                // A token's hours are planned a span at a time, doubling as the
+                // read goes on (a read of one hour plans one); a wallet's rows,
+                // one query whatever the span, at once.
+                let span = match &c.window {
+                    _ if t.wallet => usize::MAX,
+                    Some(w) if w.continued(version, id, t.wallet, scan.0) => w.span() * 2,
+                    _ => 1,
+                }
+                .max(min_span);
+                let all: Vec<i64> = sealed.range(scan.0..=scan.1).copied().collect();
+                let hours = &all[..all.len().min(span)];
+                // Up to the scan's end when every sealed hour of it is planned.
+                let end = match hours.last() {
+                    Some(&h) if hours.len() < all.len() => h,
+                    _ => scan.1,
+                };
+                c.window = sealed::WindowPlan::read(
+                    version,
+                    id,
+                    t.wallet,
+                    (scan.0, end),
+                    hours,
+                    c.postings.as_ref(),
+                    self.planned_blocks,
+                )?;
+                c.located = false;
+                self.window_plans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(Plan {
@@ -480,6 +1072,9 @@ pub(crate) struct Target<'a> {
     pub order: bool,
     /// `ReadRequest::with_tx`.
     pub tx: bool,
+    /// `ReadRequest::columns` names a `column::MARKET_SIGNED` column: the
+    /// batch's market holds the signed virtual reserves.
+    pub signed_virtual: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.
@@ -610,6 +1205,10 @@ impl HistoryReader for ColumnsReader {
         self.read(request)
     }
 
+    fn hint_reads(&self, requests: &[ReadRequest]) {
+        self.hint_batch(requests)
+    }
+
     fn token_totals(&self, mint: &str, quote: Option<&str>) -> Result<Value, ReadError> {
         // Statement-level reads (no snapshot transaction held for the request).
         let mut s = Store::open(&self.dir).map_err(read_error)?;
@@ -631,6 +1230,14 @@ impl HistoryReader for ColumnsReader {
             None => query::token_info(&mut s, mint),
         }
         .map_err(read_error)
+    }
+
+    fn compute(
+        &self,
+        plans: &[funrun_proto::compute::Plan],
+        control: &funrun_proto::compute::Control<'_>,
+    ) -> Result<Vec<funrun_proto::compute::ComputeResult>, ReadError> {
+        self.compute_plans(plans, control)
     }
 
     fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {

@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use token_history::order::{self as chain, OrderFile, OrderReader, RowOrder};
 use token_history::tx::{self as txs, RowTx, TxFile, TxReader};
 
+mod fast;
+pub(crate) use fast::Memo;
+
 /// One selected operation, its addresses already in the batch dictionary.
 struct Entry {
     line: u64,
@@ -46,7 +49,13 @@ struct Entry {
 /// [`MarketColumns`] of one entry.
 struct Market {
     reserves: Option<(u64, u64)>,
-    virtual_reserves: Option<(u64, u64)>,
+    /// Each side on its own: PumpSwap rows often carry only one of them.
+    virtual_token: Option<u64>,
+    virtual_quote: Option<u64>,
+    /// The same with their sign (PumpSwap sends negative ones, which the
+    /// two above leave out).
+    virtual_token_signed: Option<i64>,
+    virtual_quote_signed: Option<i64>,
     pool_fee_bps: f64,
     route_fee_bps: f64,
     holder_rewards_bps: f64,
@@ -69,6 +78,22 @@ fn pair(t: Option<&row::V<'_>>, q: Option<&row::V<'_>>, ctx: &RowCtx) -> Option<
         row::raw_units(t, ctx.decimals)? as u64,
         row::raw_units(q, ctx.quote_decimals)? as u64,
     ))
+}
+
+/// The virtual reserve bits of a row: one per side present, and
+/// [`mf::VIRTUAL_RESERVES`] when both are (as before the per-side bits).
+fn virtual_flags(token: bool, quote: bool) -> u16 {
+    let mut f = 0;
+    if token {
+        f |= mf::VIRTUAL_TOKEN_RESERVE;
+    }
+    if quote {
+        f |= mf::VIRTUAL_QUOTE_RESERVE;
+    }
+    if token && quote {
+        f |= mf::VIRTUAL_RESERVES;
+    }
+    f
 }
 
 fn is_true(v: Option<&row::V<'_>>) -> bool {
@@ -99,6 +124,8 @@ pub(crate) struct Scan {
     /// With `Target::tx`: the hour's `tx.t2` when it is current.
     tx: Option<TxReader>,
     with_tx: bool,
+    /// `Target::signed_virtual`.
+    signed_virtual: bool,
     /// The transaction of the next journal row (`Scan::live_tx`).
     live_tx: Option<RowTx>,
 }
@@ -120,6 +147,7 @@ impl Scan {
             with_order: t.order,
             tx: None,
             with_tx: t.tx,
+            signed_virtual: t.signed_virtual,
             live_tx: None,
         }
     }
@@ -419,17 +447,21 @@ impl Scan {
     fn market(&mut self, ctx: &RowCtx) -> Market {
         let x = |k: usize| ctx.x[k].as_ref();
         let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE), ctx);
-        let virtual_reserves = if ctx.protocol == 0 {
-            pair(x(row::X_V_TOKENS_CURVE), x(row::X_V_QUOTE_CURVE), ctx)
+        let (vt, vq) = if ctx.protocol == 0 {
+            (row::X_V_TOKENS_CURVE, row::X_V_QUOTE_CURVE)
         } else {
-            pair(x(row::X_V_TOKENS_POOL), x(row::X_V_QUOTE_POOL), ctx)
+            (row::X_V_TOKENS_POOL, row::X_V_QUOTE_POOL)
         };
-        let mut flags = 0;
+        // As `ops::row_market`: each side alone, a negative one absent from
+        // the unsigned values.
+        let virtual_token_signed = row::signed_raw_units(x(vt), ctx.decimals);
+        let virtual_quote_signed = row::signed_raw_units(x(vq), ctx.quote_decimals);
+        let unsigned = |v: Option<i64>| v.and_then(|r| u64::try_from(r).ok());
+        let virtual_token = unsigned(virtual_token_signed);
+        let virtual_quote = unsigned(virtual_quote_signed);
+        let mut flags = virtual_flags(virtual_token.is_some(), virtual_quote.is_some());
         if reserves.is_some() {
             flags |= mf::RESERVES;
-        }
-        if virtual_reserves.is_some() {
-            flags |= mf::VIRTUAL_RESERVES;
         }
         if ctx.ops_in_row > 1 {
             flags |= mf::MULTI_OP_ROW;
@@ -456,7 +488,10 @@ impl Scan {
         }
         Market {
             reserves,
-            virtual_reserves,
+            virtual_token,
+            virtual_quote,
+            virtual_token_signed,
+            virtual_quote_signed,
             pool_fee_bps: bps(x(row::X_POOL_FEE)),
             route_fee_bps: bps(x(row::X_ROUTE_FEE)),
             holder_rewards_bps: bps(x(row::X_HOLDER_REWARDS)),
@@ -536,7 +571,14 @@ impl Scan {
         let mut market = entries
             .first()
             .is_some_and(|e| e.market.is_some())
-            .then(|| MarketColumns::with_capacity(n));
+            .then(|| {
+                let mut m = MarketColumns::with_capacity(n);
+                if self.signed_virtual {
+                    m.virtual_token_reserve_signed.reserve_exact(n);
+                    m.virtual_quote_reserve_signed.reserve_exact(n);
+                }
+                m
+            });
         if market.is_some() {
             // After the sort above: with `with_order` the check follows the
             // on-chain order of the pool.
@@ -558,9 +600,8 @@ impl Scan {
                 let (t, q) = x.reserves.unwrap_or_default();
                 m.token_reserve.push(t);
                 m.quote_reserve.push(q);
-                let (t, q) = x.virtual_reserves.unwrap_or_default();
-                m.virtual_token_reserve.push(t);
-                m.virtual_quote_reserve.push(q);
+                m.virtual_token_reserve.push(x.virtual_token.unwrap_or(0));
+                m.virtual_quote_reserve.push(x.virtual_quote.unwrap_or(0));
                 m.pool_fee_bps.push(x.pool_fee_bps);
                 m.route_fee_bps.push(x.route_fee_bps);
                 m.holder_rewards_bps.push(x.holder_rewards_bps);
@@ -569,6 +610,12 @@ impl Scan {
                 m.priority_fee_raw.push(x.priority_fee_raw);
                 m.flags.push(x.flags);
                 m.event.push(x.event);
+                if self.signed_virtual {
+                    m.virtual_token_reserve_signed
+                        .push(x.virtual_token_signed.unwrap_or(0));
+                    m.virtual_quote_reserve_signed
+                        .push(x.virtual_quote_signed.unwrap_or(0));
+                }
             }
             b.line.push(u32::try_from(e.line).unwrap_or(u32::MAX));
             b.op.push(u16::try_from(e.op).unwrap_or(u16::MAX));
@@ -615,15 +662,56 @@ impl Scan {
     }
 }
 
-/// Sets [`mf::CHAIN_BREAK`] / [`mf::CHAIN_UNCHECKED`]: with reserves after
-/// each provider row, the token reserve of a row is the previous row's of
-/// the same pool, minus the tokens it bought, plus those it sold. Only a
-/// token read with every side sees every row of its pools.
+/// The state of a pool after its last provider row, for the next row's
+/// checks ([`chain`]).
+struct Prev {
+    /// Provider token reserve after the row.
+    token: u64,
+    /// The token fee the provider's reserve leaves out: that of the row's
+    /// last trade (inverted pools, `[0]` otherwise; [`token_fees`]). `None`
+    /// when unknown.
+    token_fee: Option<Vec<i128>>,
+    /// The quote side, `None` when it cannot be checked against.
+    quote: Option<QuotePrev>,
+}
+
+/// [`Prev`]'s quote side ([`quote_side`]).
+struct QuotePrev {
+    protocol: u8,
+    /// PumpSwap: effective quote reserve before the row. Pump.fun: quote
+    /// reserve after it.
+    effective: i128,
+    /// The row gave a virtual quote reserve (PumpSwap).
+    virtual_given: bool,
+    /// Quote flow of the row into the pool.
+    flow: i128,
+    /// What the row's fees may move the quote reserve by (PumpSwap; `None`
+    /// when a trade of the row has no fee rate), and those of its trades
+    /// but the last: a multi-operation row's virtual reserve may be the one
+    /// before its last trade.
+    fees: Option<i128>,
+    fees_but_last: Option<i128>,
+    reserve: u64,
+}
+
+/// Sets [`mf::CHAIN_BREAK`] / [`mf::CHAIN_UNCHECKED`] and
+/// [`mf::QUOTE_CHAIN_BREAK`] / [`mf::QUOTE_CHAIN_UNCHECKED`]. Only a token
+/// read with every side sees every row of its pools.
+///
+/// Token side: with reserves after each provider row, the token reserve of a
+/// row is the previous row's of the same pool, minus the tokens it bought,
+/// plus those it sold (and liquidity added or removed). On inverted PumpSwap
+/// pools the provider's reserve leaves out the token fee of the row's last
+/// trade only (`research/pumpswap-chain`, hour 2026-11-07 12h against the
+/// chain): the previous row's last fee and the fees of every trade of this
+/// row but its last are added.
+///
+/// Quote side ([`quote_side`]): PumpSwap's `quoteInPool` ignores the fees
+/// and its `virtualQuoteInPool` is the value before the trade, so the
+/// reserve that follows is the effective one before each row; pump.fun's
+/// `quoteInPool` follows exactly.
 fn chain(entries: &mut [Entry], checkable: bool) {
-    // Per pool: provider token reserve after its last row, and the token fee
-    // of that row the provider left out (inverted pools, else 0; `None` when
-    // unknown: an inverted pool without `poolFeeRate`).
-    let mut last: HashMap<u32, (u64, Option<i128>)> = HashMap::new();
+    let mut last: HashMap<u32, Prev> = HashMap::new();
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
@@ -641,14 +729,15 @@ fn chain(entries: &mut [Entry], checkable: bool) {
         }) {
             for e in &mut entries[i..j] {
                 if let Some(m) = &mut e.market {
-                    m.flags |= mf::CHAIN_UNCHECKED;
+                    m.flags |= mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
                 }
             }
             i = j;
             continue;
         }
-        let after = entries[i].market.as_ref().and_then(|m| m.reserves);
-        let delta: i128 = entries[i..j]
+        let row = &entries[i..j];
+        let after = row[0].market.as_ref().and_then(|m| m.reserves);
+        let delta: i128 = row
             .iter()
             .map(|e| {
                 let event = e.market.as_ref().map_or(mf::EVENT_NONE, |m| m.event);
@@ -659,35 +748,57 @@ fn chain(entries: &mut [Entry], checkable: bool) {
                 }
             })
             .sum();
-        let flag = match (checkable, last.get(&pool), after) {
-            (true, Some(&(prev, Some(adj))), Some((t, _))) => {
-                // Fee amounts are rounded per fee account: ±2 raw units.
-                let tolerance = if adj == 0 { 0 } else { 2 };
-                if (prev as i128 + delta + adj - t as i128).abs() <= tolerance {
-                    0
-                } else {
-                    mf::CHAIN_BREAK
+        let fees: Vec<Option<Vec<i128>>> = row.iter().map(token_fees).collect();
+        let prev = last.get(&pool);
+        let flag = match (checkable, prev, after) {
+            (true, Some(p), Some((t, _))) => {
+                // The previous row's last fee, then this row's but its last.
+                let terms = std::iter::once(p.token_fee.as_ref())
+                    .chain(fees[..fees.len() - 1].iter().map(Option::as_ref));
+                match fee_sums(terms) {
+                    Some(sums) => {
+                        let need = t as i128 - p.token as i128 - delta;
+                        let slack = float_slack(p.token) + float_slack(t);
+                        // Fee amounts are rounded per fee account: ±2 raw
+                        // units per fee.
+                        if sums
+                            .iter()
+                            .any(|&(sum, n)| (need - sum).abs() <= 2 * n + slack)
+                        {
+                            0
+                        } else {
+                            mf::CHAIN_BREAK
+                        }
+                    }
+                    None => mf::CHAIN_UNCHECKED,
                 }
             }
             _ => mf::CHAIN_UNCHECKED,
         };
-        // Every trade of the row pays its own fee.
-        let adj: Option<i128> = entries[i..j]
-            .iter()
-            .filter_map(|e| {
-                let m = e.market.as_ref()?;
-                (m.inverted && m.event == mf::EVENT_NONE)
-                    .then(|| inverted_fee_adjustment(e.side, e.token_raw, m.pool_fee_bps))
-            })
-            .sum();
+        let quote = quote_side(row);
+        let quote_flag = if flag == mf::CHAIN_UNCHECKED {
+            mf::QUOTE_CHAIN_UNCHECKED
+        } else {
+            match (prev.and_then(|p| p.quote.as_ref()), &quote) {
+                (Some(p), Some(q)) => quote_check(p, q),
+                _ => mf::QUOTE_CHAIN_UNCHECKED,
+            }
+        };
         for e in &mut entries[i..j] {
             if let Some(m) = &mut e.market {
-                m.flags |= flag;
+                m.flags |= flag | quote_flag;
             }
         }
         match after {
             Some((t, _)) => {
-                last.insert(pool, (t, adj));
+                last.insert(
+                    pool,
+                    Prev {
+                        token: t,
+                        token_fee: fees.last().cloned().flatten(),
+                        quote,
+                    },
+                );
             }
             None => {
                 last.remove(&pool);
@@ -697,12 +808,163 @@ fn chain(entries: &mut [Entry], checkable: bool) {
     }
 }
 
+/// The quote side of a provider row with reserves, `None` without them or
+/// on a protocol without quote check.
+fn quote_side(row: &[Entry]) -> Option<QuotePrev> {
+    let m = row[0].market.as_ref()?;
+    let (_, q) = m.reserves?;
+    let flow: i128 = row
+        .iter()
+        .map(|e| {
+            let event = e.market.as_ref().map_or(mf::EVENT_NONE, |m| m.event);
+            match (e.side, event) {
+                (0, _) | (_, mf::EVENT_ADD) => e.quote_raw as i128,
+                (1, _) | (_, mf::EVENT_REMOVE) => -(e.quote_raw as i128),
+                _ => 0,
+            }
+        })
+        .sum();
+    match row[0].protocol {
+        0 => Some(QuotePrev {
+            protocol: 0,
+            effective: i128::from(q),
+            virtual_given: false,
+            flow,
+            fees: Some(0),
+            fees_but_last: Some(0),
+            reserve: q,
+        }),
+        1 => {
+            let trade_fees: Vec<Option<i128>> = row
+                .iter()
+                .filter(|e| e.side <= 1)
+                .map(|e| {
+                    let m = e.market.as_ref()?;
+                    let bps = match (m.pool_fee_bps.is_finite(), m.route_fee_bps.is_finite()) {
+                        (true, true) => m.pool_fee_bps.max(m.route_fee_bps),
+                        (true, false) => m.pool_fee_bps,
+                        (false, true) => m.route_fee_bps,
+                        (false, false) => return None,
+                    };
+                    let bps = bps.round().max(0.0) as i128;
+                    Some((i128::from(e.quote_raw) * bps + 9_999) / 10_000)
+                })
+                .collect();
+            // The SOL side of an inverted pool takes no fee (fees are taken
+            // in tokens there): no fee tolerance, so that a small missing
+            // SOL flow still shows.
+            let inverted = row
+                .iter()
+                .any(|e| e.market.as_ref().is_some_and(|m| m.inverted));
+            let (fees, fees_but_last) = if inverted {
+                (Some(0), Some(0))
+            } else {
+                (
+                    trade_fees.iter().copied().sum::<Option<i128>>(),
+                    trade_fees
+                        .iter()
+                        .take(trade_fees.len().saturating_sub(1))
+                        .copied()
+                        .sum::<Option<i128>>(),
+                )
+            };
+            Some(QuotePrev {
+                protocol: 1,
+                effective: i128::from(q) - flow + i128::from(m.virtual_quote_signed.unwrap_or(0)),
+                virtual_given: m.virtual_quote_signed.is_some(),
+                flow,
+                fees,
+                fees_but_last,
+                reserve: q,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// [`mf::QUOTE_CHAIN_BREAK`], [`mf::QUOTE_CHAIN_UNCHECKED`] or 0 for a row
+/// (`q`) after the previous row of its pool (`p`).
+fn quote_check(p: &QuotePrev, q: &QuotePrev) -> u16 {
+    let slack = float_slack(p.reserve) + float_slack(q.reserve);
+    let ok = match (p.protocol, q.protocol) {
+        // The curve's real quote reserve moves by the row's quote flow.
+        (0, 0) => (q.effective - p.effective - q.flow).abs() <= slack,
+        // The effective reserve before this row is the one before the
+        // previous row plus its flow, less what its fees took out of the
+        // pool (or parked against the virtual reserve).
+        (1, 1) => {
+            let (Some(fees), Some(own)) = (p.fees, q.fees_but_last) else {
+                return mf::QUOTE_CHAIN_UNCHECKED;
+            };
+            if p.virtual_given != q.virtual_given {
+                return mf::QUOTE_CHAIN_UNCHECKED;
+            }
+            (q.effective - p.effective - p.flow).abs() <= fees + own + 2 + slack
+        }
+        _ => return mf::QUOTE_CHAIN_UNCHECKED,
+    };
+    if ok { 0 } else { mf::QUOTE_CHAIN_BREAK }
+}
+
+/// Raw units a reserve the provider wrote as a 64-bit float may be off by
+/// (half its spacing): 0 below 2^53.
+fn float_slack(v: u64) -> i128 {
+    let bits = 64 - v.leading_zeros();
+    if bits <= 53 { 0 } else { 1i128 << (bits - 54) }
+}
+
+/// The token fees one entry may leave out of the provider's token reserve:
+/// `[0]` but for a trade of an inverted pool ([`inverted_fee_adjustment`]),
+/// `None` when its fee is unknown.
+fn token_fees(e: &Entry) -> Option<Vec<i128>> {
+    match e.market.as_ref() {
+        Some(m) if m.inverted && m.event == mf::EVENT_NONE => {
+            inverted_fee_adjustment(e.side, e.token_raw, m.pool_fee_bps)
+        }
+        _ => Some(vec![0]),
+    }
+}
+
+/// Every sum of one value of each term, with its count of nonzero values;
+/// `None` when a term is unknown or there are too many sums to try.
+fn fee_sums<'a>(terms: impl Iterator<Item = Option<&'a Vec<i128>>>) -> Option<Vec<(i128, i128)>> {
+    let mut sums = vec![(0i128, 0i128)];
+    for t in terms {
+        let t = t?;
+        if t.len() == 1 && t[0] == 0 {
+            continue;
+        }
+        let mut next = Vec::with_capacity(sums.len() * t.len());
+        for &(s, n) in &sums {
+            for &v in t {
+                next.push((s + v, n + i128::from(v != 0)));
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        if next.len() > 256 {
+            return None;
+        }
+        sums = next;
+    }
+    Some(sums)
+}
+
 /// Tokens the provider's reserve of an inverted PumpSwap pool misses after
-/// one trade of a row (audits/custom-pools): a buy of `x` leaves the LP fee
-/// (25 bps) in the pool, a sell of `x` sends the protocol fee (pool fee − 25
-/// bps, on the amount before fees) out of it. `None` when the fee is
-/// unknown: the next row of the pool cannot be checked (`CHAIN_UNCHECKED`).
-fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> Option<i128> {
+/// one trade (audits/custom-pools, research/pumpswap-chain), each value the
+/// trade may give, as the provider tells neither the instruction nor where
+/// the protocol fee went:
+/// - a buy of `x` leaves the LP fee (25 bps of `x`) in the pool;
+/// - a sell of `x` either sends the protocol fee (pool fee − 25 bps, on the
+///   amount before fees) out of it (`x` is the total paid: on-chain
+///   `buy_exact_quote_in`), or leaves the LP fee of `x` in it (`x` is the
+///   amount before fees: on-chain `buy`);
+/// - when the pool has no protocol fee recipient, half the protocol fee
+///   (the buyback) stays in the pool in each case.
+///
+/// `None` when the fee is unknown: the next row of the pool cannot be
+/// checked (`CHAIN_UNCHECKED`).
+fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> Option<Vec<i128>> {
     const LP_BPS: i128 = 25;
     if !pool_fee_bps.is_finite() || pool_fee_bps.round() < LP_BPS as f64 {
         return None;
@@ -710,13 +972,17 @@ fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> Option<i128> 
     let total = pool_fee_bps.round() as i128;
     let x = i128::from(x);
     let ceil = |n: i128, bps: i128| (n * bps + 9_999) / 10_000;
+    let lp = ceil(x, LP_BPS);
+    // Protocol fee and buyback on an amount before fees.
+    let protocol = |n: i128| ceil(n, total - LP_BPS);
     Some(match side {
-        0 => ceil(x, LP_BPS),
+        0 => vec![lp, lp + protocol(x) / 2],
         1 => {
             let y = x * 10_000 / (10_000 + total);
-            -ceil(y, total - LP_BPS)
+            let (p_in, p_out) = (protocol(y), protocol(x));
+            vec![-p_in, -(p_in - p_in / 2), lp, lp + p_out / 2]
         }
-        _ => 0,
+        _ => vec![0],
     })
 }
 
@@ -727,9 +993,10 @@ pub fn batch_bytes(b: &HourBatch) -> usize {
     // token/quote raw u64, two decimals u8, seven f64 amounts and prices.
     let fixed = n * (4 + 2 + 3 * 8 + 2 + 4 * 4 + 2 * 8 + 2 + 7 * 8);
     let fixed = fixed
-        + b.market
-            .as_ref()
-            .map_or(0, |_| n * MarketColumns::ROW_BYTES)
+        + b.market.as_ref().map_or(0, |m| {
+            n * MarketColumns::ROW_BYTES
+                + 8 * (m.virtual_token_reserve_signed.len() + m.virtual_quote_reserve_signed.len())
+        })
         + b.order.as_ref().map_or(0, |_| n * OrderColumns::ROW_BYTES)
         + b.tx.as_ref().map_or(0, |_| n * TxColumns::ROW_BYTES);
     let text: usize = b.addresses.iter().map(String::len).sum::<usize>()
@@ -748,13 +1015,38 @@ mod tests {
         // audits/custom-pools/tx_samples.json, buy 54VRaF: the vault lost
         // 1 351 002 552 tokens less than the provider's `tokenAmount`.
         assert_eq!(
-            inverted_fee_adjustment(0, 540_401_020_456, 30.0),
-            Some(1_351_002_552)
+            inverted_fee_adjustment(0, 540_401_020_456, 30.0).unwrap()[0],
+            1_351_002_552
         );
         // A sell of X: the protocol fee (5 bps of the amount before fees)
-        // leaves the pool.
+        // leaves the pool, or (X before fees) its LP fee stays; half the
+        // protocol fee stays when the pool has no protocol fee recipient.
         let x = 1_003_000_000u64;
-        assert_eq!(inverted_fee_adjustment(1, x, 30.0), Some(-500_000));
+        assert_eq!(
+            inverted_fee_adjustment(1, x, 30.0),
+            Some(vec![-500_000, -250_000, 2_507_500, 2_507_500 + 250_750])
+        );
+        // On-chain events of 2026-11-07 12h (research/pumpswap-chain): what
+        // the pool's token vault moved by beyond the provider's amount.
+        // `buy_v2` (x before fees), no protocol fee recipient: LP + buyback.
+        assert!(
+            inverted_fee_adjustment(1, 3_758_546_534_428, 30.0)
+                .unwrap()
+                .contains(&10_336_002_971)
+        );
+        // `buy_exact_quote_in_v2` (x the total), no recipient: the buyback
+        // stays, the other half leaves (the chain rounds it 1 lower).
+        assert!(
+            inverted_fee_adjustment(1, 21_007_811_625, 30.0)
+                .unwrap()
+                .iter()
+                .any(|v| (v - -5_236_244).abs() <= 2)
+        );
+        // A provider buy (on-chain sell) of a pool without recipient.
+        assert_eq!(
+            inverted_fee_adjustment(0, 14_497_809, 30.0),
+            Some(vec![36_245, 36_245 + 3_624])
+        );
         // Unknown or too small a fee: unknown correction.
         assert_eq!(inverted_fee_adjustment(0, x, f64::NAN), None);
         assert_eq!(inverted_fee_adjustment(0, x, 20.0), None);

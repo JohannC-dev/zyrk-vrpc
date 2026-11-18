@@ -1,7 +1,6 @@
 /**
  * `ctx.storage` for local runs: the host side of the `Storage*` operations
- * of the user storage (crates/funrun/src/storage.rs, docs/FUNCTIONS.md,
- * "Stockage"), in memory or in a folder. Same areas (`short`, `long`,
+ * of the user storage, in memory or in a folder. Same areas (`short`, `long`,
  * `durable`), keys, quota cost, lifetimes, chunking, `ifAbsent` / `ifMatch`
  * and error codes as the service; the guest side is the sandbox bootstrap's
  * own `ctx.storage`.
@@ -31,9 +30,9 @@ export const localStorageLimits = {
   maxUploads: 4,
   /** Bytes read plus written by one execution (`io_limit`). */
   ioBytes: 1024 * MIB,
-  /** Quota cost floor of one object (`StorageOptions::min_object_bytes`). */
+  /** Quota cost floor of one object. */
   minObjectBytes: 4096,
-  /** Objects per area (`AreaOptions::max_objects`). */
+  /** Objects per area. */
   maxObjects: 100_000,
 } as const;
 
@@ -49,7 +48,7 @@ export const defaultAreas: Readonly<Record<string, AreaConfig>> = {
   durable: { quotaBytes: 50 * MIB, ttlMs: null },
 };
 
-/** Quota cost of an object, as `storage::charge` (empty objects are not free). */
+/** Quota cost of an object, as the service charges it (empty objects are not free). */
 const cost = (o: {
   key: string;
   size: number;

@@ -12,6 +12,9 @@ pub struct ExecLimits {
     /// CPU time of the isolate thread (not instructions), history reads
     /// excluded: they count in `read_ms`.
     pub cpu_ms: u64,
+    /// Wall-clock time, waits (`ctx.jobs.wait`, host operations, timers)
+    /// included and time spent waiting for history reads excluded, up to
+    /// `read_wait_ms`.
     pub wall_ms: u64,
     pub heap_bytes: u64,
     /// JSON arguments of a direct call or a job (`ctx.jobs.start`, launches).
@@ -32,6 +35,52 @@ pub struct ExecLimits {
     /// the orchestrator, which serves storage).
     #[serde(default = "default_storage_bytes")]
     pub storage_bytes: u64,
+    /// Server CPU time (every thread) of the `ctx.compute` calls of one
+    /// execution: the history reading done for the guest, not its own
+    /// computation (not in `cpu_ms` nor `read_ms`). The sandbox uses at
+    /// most this and what the orchestrator grants at the first call
+    /// (`ipc::HostOp::ComputeAllowance`: what is left of the account's daily
+    /// budget, less what its other executions hold).
+    #[serde(default = "default_compute_ms")]
+    pub compute_ms: u64,
+    /// Trades the `ctx.compute` calls of one execution read, every pass.
+    #[serde(default = "default_compute_trades")]
+    pub compute_trades: u64,
+    /// Wall time spent waiting for history reads (`HistoryReader` calls:
+    /// `ctx.data.*`, totals, info, volume search) given back to `wall_ms`,
+    /// at most: an execution never runs longer than `wall_ms +
+    /// read_wait_ms` (plus the forced-GC extension of the sandbox, under
+    /// the orchestrator's kill grace). 0: reads count in `wall_ms`.
+    #[serde(default = "default_read_wait_ms")]
+    pub read_wait_ms: u64,
+    /// Of one history read call, at most this much wall time is given back
+    /// (the rest counts in `wall_ms`): a read that hangs is stopped by the
+    /// wall limit long before `read_wait_ms` is used up.
+    #[serde(default = "default_read_call_wait_ms")]
+    pub read_call_wait_ms: u64,
+}
+
+fn default_compute_ms() -> u64 {
+    ExecLimits::default().compute_ms
+}
+fn default_compute_trades() -> u64 {
+    ExecLimits::default().compute_trades
+}
+
+/// Default of [`ExecLimits::read_call_wait_ms`]: two minutes, well above a
+/// cold read of the largest wallet under load.
+pub const READ_CALL_WAIT_MS: u64 = 120_000;
+
+fn default_read_call_wait_ms() -> u64 {
+    READ_CALL_WAIT_MS
+}
+
+/// Default of [`ExecLimits::read_wait_ms`]: with the 60 s wall limit, an
+/// execution lasts 15 minutes at most.
+pub const READ_WAIT_MS: u64 = 14 * 60_000;
+
+fn default_read_wait_ms() -> u64 {
+    ExecLimits::default().read_wait_ms
 }
 
 fn default_storage_bytes() -> u64 {
@@ -63,6 +112,12 @@ impl Default for ExecLimits {
             host_ops: 10_000,
             read_ms: 30_000,
             storage_bytes: 1024 * MIB,
+            // 5 minutes of server time: 30 days of every token in one call
+            // takes about 1.5 minutes with pre-decoded columns.
+            compute_ms: 300_000,
+            compute_trades: 4_000_000_000,
+            read_wait_ms: READ_WAIT_MS,
+            read_call_wait_ms: READ_CALL_WAIT_MS,
         }
     }
 }
@@ -94,6 +149,17 @@ pub struct AccountLimits {
     pub retry_backoff_ms: u64,
     /// Resident memory of one account sandbox process.
     pub sandbox_rss_bytes: u64,
+    /// Server CPU time of the `ctx.compute` calls of one account per UTC
+    /// day (every execution): at its first `ctx.compute` call, an attempt
+    /// reserves the smaller of `ExecLimits::compute_ms` and what is left of
+    /// it (less what the account's other executions hold). 0 (the
+    /// default): no daily cap, only `ExecLimits::compute_ms` per execution.
+    #[serde(default = "default_compute_daily_ms")]
+    pub compute_daily_ms: u64,
+}
+
+fn default_compute_daily_ms() -> u64 {
+    AccountLimits::default().compute_daily_ms
 }
 
 impl Default for AccountLimits {
@@ -118,6 +184,9 @@ impl Default for AccountLimits {
             retry_attempts: 3,
             retry_backoff_ms: 250,
             sandbox_rss_bytes: 2048 * MIB,
+            // One hour of server time a day: about 40 calls over 30 days of
+            // every token with pre-decoded columns.
+            compute_daily_ms: 0,
         }
     }
 }

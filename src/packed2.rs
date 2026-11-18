@@ -9,10 +9,11 @@ use std::{
     str::FromStr,
 };
 
-const MAGIC: &[u8; 4] = b"THP2";
-const MAX_ITEMS: usize = 4_000_000;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
-const MAX_DEPTH: usize = 64;
+// Public for decoders of the same format (`history-columns::flat`).
+pub const MAGIC: &[u8; 4] = b"THP2";
+pub const MAX_ITEMS: usize = 4_000_000;
+pub const MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_DEPTH: usize = 64;
 
 pub fn uint(out: &mut Vec<u8>, mut n: u128) {
     while n >= 128 {
@@ -561,6 +562,20 @@ pub fn decode_with(data: &[u8], external: &dyn Fn(u32) -> Result<String>) -> Res
         .collect::<Result<Vec<_>>>()?;
     ensure!(reader.data.is_empty(), "trailing packed bytes");
     Ok(rows)
+}
+
+/// Global dictionary ids of a frame (its header only), to resolve them in
+/// one batch ([`crate::pread::records`]) before [`decode_with`].
+pub fn external_ids(data: &[u8]) -> Result<Vec<u32>> {
+    let (reader, _) = reader(data, &|_| bail!("unused"), false)?;
+    Ok(reader
+        .dictionary
+        .iter()
+        .filter_map(|w| match w {
+            Word::External(e) => Some(*e),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Number of rows of a frame, from its header.

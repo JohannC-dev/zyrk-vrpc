@@ -84,6 +84,19 @@ pub struct HttpLimits {
     pub send_stall: Duration,
 }
 
+impl HttpLimits {
+    /// These limits with room for the held reads of executions: each
+    /// keeps a connection for up to 10 s, so the cap grows by
+    /// [`crate::exec_wait::WaitLimits::max_held`] and the other calls keep
+    /// their `max_connections` (64 by default, 80 in all with 16 held).
+    pub fn with_held_reads(self, wait: crate::exec_wait::WaitLimits) -> HttpLimits {
+        HttpLimits {
+            max_connections: self.max_connections.saturating_add(wait.max_held),
+            ..self
+        }
+    }
+}
+
 impl Default for HttpLimits {
     fn default() -> Self {
         HttpLimits {
@@ -205,6 +218,12 @@ struct InvokeBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ComputeBody {
+    plan: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PauseBody {
     paused: bool,
 }
@@ -236,6 +255,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         return Ok(reply(200, json!({"status": "alive"})));
     }
     if path == ["health", "ready"] {
+        // A write transaction on purpose: ready means the store takes writes.
         return Ok(match api.engine.db.tx(|s| s.programs(Some(""))) {
             Ok(_) => reply(200, json!({"status": "ready"})),
             Err(_) => reply(503, json!({"status": "unavailable"})),
@@ -296,7 +316,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                     })?);
                 }
             }
-            let stream = engine.db.tx(|s| s.stream(&account, cursor, 50))?;
+            let stream = engine.db.read(|s| s.stream(&account, cursor, 50))?;
             return Ok(reply(200, stream));
         }
         (Some("history"), 4) if method == Method::GET => {
@@ -311,8 +331,36 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 .handle(engine, &account, path[2], path[3], query, deadline)
                 .await);
         }
+        // `ctx.data.tokenTotals`, `tokenInfo`, `volumeSearch` for local runs.
+        (Some(kind @ ("totals" | "info" | "volume")), 3) if method == Method::GET => {
+            if let Some(call) = crate::export::DataCall::from_route(kind, path[2], query) {
+                let Some(export) = api.history.clone() else {
+                    return Ok(reply(
+                        503,
+                        json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                            "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                    ));
+                };
+                return Ok(match call {
+                    Ok(call) => export.data(engine, &account, call, deadline).await,
+                    Err(refused) => *refused,
+                });
+            }
+        }
+        // `ctx.compute` for local runs.
+        (Some("compute"), 2) if method == Method::POST => {
+            let Some(export) = api.history.clone() else {
+                return Ok(reply(
+                    503,
+                    json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                        "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                ));
+            };
+            let b: ComputeBody = body(api, request_body, deadline).await?;
+            return Ok(export.compute(engine, &account, b.plan, deadline).await);
+        }
         (Some("measurements"), 2) if method == Method::GET => {
-            return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
+            return Ok(reply(200, engine.db.read(|s| s.measurements(&account))?));
         }
         (Some("storage"), _) => {
             let deadline = Instant::now() + Duration::from_millis(engine.options.storage.upload_ms);
@@ -387,20 +435,61 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 None => reply(404, json!({"error": "replay_not_found"})),
             });
         }
+        (Some("executions"), 3) if path[2] == "wait" && method == Method::POST => {
+            let payload: WaitBody = body(api, request_body, deadline).await?;
+            let opted_in = parts.headers.contains_key(crate::exec_wait::OPT_IN_HEADER);
+            return wait_many(api, &account, payload, opted_in).await;
+        }
         (Some("executions"), 3 | 4) => {
             let id = path[2];
             if !is_execution_id(id) {
                 return Err(invalid("execution id", "expected ^[A-Za-z0-9:-]{1,100}$"));
             }
+            // A held read (`waitMs`, only through the gateway that opts in)
+            // registers before its first read, so no change is missed.
+            // `waitMs=0` holds nothing: it only says waiting is supported.
+            let wait = match crate::exec_wait::query_wait(query) {
+                Some(wait)
+                    if path.len() == 3
+                        && method == Method::GET
+                        && parts.headers.contains_key(crate::exec_wait::OPT_IN_HEADER) =>
+                {
+                    Some(wait)
+                }
+                _ => None,
+            };
+            let hold = match wait {
+                Some(wait) if !wait.is_zero() => engine
+                    .db
+                    .watchers()
+                    .hold(&account, &[id], engine.options.wait)
+                    .map(|hold| (hold, wait)),
+                _ => None,
+            };
             let job = engine.db.tx(|s| {
                 s.expire(now_ms())?;
                 s.job(&account, id)
             })?;
+            // Tests only (`Watchers::pause_after_first_read`).
+            #[cfg(feature = "test-hooks")]
+            if wait.is_some_and(|w| !w.is_zero()) {
+                engine.db.watchers().after_first_read().await;
+            }
             let Some(job) = job else {
                 return Ok(reply(404, json!({"error": "execution_not_found"})));
             };
             match (path.get(3).copied(), &method) {
-                (None, &Method::GET) => return Ok(reply(200, job.to_value())),
+                (None, &Method::GET) => {
+                    let Some((hold, wait)) = hold else {
+                        let signal = wait.is_some_and(|w| w.is_zero());
+                        return Ok(waited_reply(job.to_value(), signal));
+                    };
+                    let until = tokio::time::Instant::now() + wait;
+                    return Ok(match hold_one(engine, &hold, &account, job, until).await? {
+                        (Some(job), waited) => waited_reply(job.to_value(), waited),
+                        (None, _) => reply(404, json!({"error": "execution_not_found"})),
+                    });
+                }
                 (Some("cancel"), &Method::POST) => {
                     engine.cancel(&account, id)?;
                     return Ok(reply(200, json!({"ok": true})));
@@ -415,6 +504,177 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         _ => {}
     }
     Ok(reply(404, json!({"error": "not_found"})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WaitBody {
+    ids: Vec<String>,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+/// Settled: a state the waiting client must act on (final, or `continued`:
+/// it follows `nextExecutionId`).
+fn settled(job: &Job) -> bool {
+    !job.status.is_active()
+}
+
+/// [`reply`], with [`crate::exec_wait::WAITED_HEADER`] when the wait was honoured.
+fn waited_reply(value: Value, waited: bool) -> Response {
+    let mut response = reply(200, value);
+    if waited {
+        response.headers_mut().insert(
+            crate::exec_wait::WAITED_HEADER,
+            HeaderValue::from_static("1"),
+        );
+    }
+    response
+}
+
+/// The current record after a wake-up or at the end of a wait: one keyed
+/// read. Only a result past its TTL (never the case right after it ended)
+/// takes the write transaction of `expire`, as the first read did.
+fn reread(engine: &Engine, account: &str, ids: &[&str]) -> Result<Vec<Option<Job>>> {
+    let read = |s: &crate::store::Store| -> Result<Vec<Option<Job>>> {
+        ids.iter().map(|id| s.job(account, id)).collect()
+    };
+    let jobs = engine.db.read(read)?;
+    let now = now_ms();
+    let lapsed = |j: &Job| {
+        matches!(
+            j.status,
+            crate::model::JobStatus::Succeeded | crate::model::JobStatus::Failed
+        ) && j.expires_at.is_some_and(|at| at <= now)
+    };
+    if jobs.iter().flatten().any(lapsed) {
+        return engine.db.tx(|s| {
+            s.expire(now)?;
+            read(s)
+        });
+    }
+    Ok(jobs)
+}
+
+/// Holds `GET /v1/executions/{id}?waitMs=` until the execution settles or
+/// `until`; answers the current record and whether the wait was honoured
+/// (not when the service is stopping).
+async fn hold_one(
+    engine: &Engine,
+    hold: &crate::exec_wait::Hold,
+    account: &str,
+    mut job: Job,
+    until: tokio::time::Instant,
+) -> Result<(Option<Job>, bool)> {
+    use crate::exec_wait::Woken;
+    let id = job.id.clone();
+    while !settled(&job) {
+        let woken = hold.wait(until).await;
+        hold.watchers().count_reread();
+        match reread(engine, account, &[&id])?.pop().flatten() {
+            Some(current) => job = current,
+            None => return Ok((None, true)),
+        }
+        match woken {
+            Woken::Changed => {}
+            Woken::Elapsed => break,
+            Woken::Released => return Ok((Some(job), false)),
+        }
+    }
+    Ok((Some(job), true))
+}
+
+/// `POST /v1/executions/wait {ids, waitMs}`: the records of `ids` (in that
+/// order, duplicates included; `{id, error}` for an unknown one), answered
+/// as soon as one of those still queued or running settles, or when the
+/// wait elapses. Answered at once when one is already `continued` or
+/// unknown, when none is queued or running, without the gateway's opt-in,
+/// or over a cap.
+async fn wait_many(
+    api: &Api,
+    account: &str,
+    payload: WaitBody,
+    opted_in: bool,
+) -> Result<Response> {
+    use crate::exec_wait::{MAX_IDS, MAX_WAIT_MS, Woken};
+    let engine = &api.engine;
+    if payload.ids.is_empty() || payload.ids.len() > MAX_IDS {
+        return Err(invalid(
+            "ids",
+            format!("expected 1 to {MAX_IDS} execution ids"),
+        ));
+    }
+    if !payload.ids.iter().all(|id| is_execution_id(id)) {
+        return Err(invalid("ids", "expected ^[A-Za-z0-9:-]{1,100}$"));
+    }
+    let ids: Vec<&str> = payload.ids.iter().map(String::as_str).collect();
+    let wait = Duration::from_millis(payload.wait_ms.min(MAX_WAIT_MS));
+    let hold = if opted_in && !wait.is_zero() {
+        engine
+            .db
+            .watchers()
+            .hold(account, &ids, engine.options.wait)
+    } else {
+        None
+    };
+    let read_all = |s: &crate::store::Store| -> Result<Vec<Option<Job>>> {
+        ids.iter().map(|id| s.job(account, id)).collect()
+    };
+    let mut jobs = engine.db.tx(|s| {
+        s.expire(now_ms())?;
+        read_all(s)
+    })?;
+    // Tests only (`Watchers::pause_after_first_read`).
+    #[cfg(feature = "test-hooks")]
+    if opted_in && !wait.is_zero() {
+        engine.db.watchers().after_first_read().await;
+    }
+    let holds = |jobs: &[Option<Job>]| {
+        jobs.iter().all(|j| {
+            j.as_ref()
+                .is_some_and(|j| j.status != crate::model::JobStatus::Continued)
+        }) && jobs.iter().flatten().any(|j| !settled(j))
+    };
+    let mut waited = hold.is_some() || (opted_in && wait.is_zero());
+    if let Some(hold) = &hold {
+        let until = tokio::time::Instant::now() + wait;
+        // Held until one of those still running then settles: a wake-up
+        // that changed none of them (a write of this very read's `expire`,
+        // a rolled back one, a finished id acknowledged) keeps it held.
+        let pending: Vec<bool> = jobs
+            .iter()
+            .map(|j| j.as_ref().is_some_and(|j| !settled(j)))
+            .collect();
+        while holds(&jobs) {
+            let woken = hold.wait(until).await;
+            hold.watchers().count_reread();
+            jobs = reread(engine, account, &ids)?;
+            let moved = jobs
+                .iter()
+                .zip(&pending)
+                .any(|(j, was)| *was && j.as_ref().is_none_or(settled));
+            match woken {
+                Woken::Changed if !moved => {}
+                Woken::Released => {
+                    waited = false;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    let executions: Vec<Value> = ids
+        .iter()
+        .zip(&jobs)
+        .map(|(id, job)| match job {
+            Some(job) => job.to_value(),
+            None => json!({"id": id, "error": "execution_not_found"}),
+        })
+        .collect();
+    Ok(waited_reply(
+        json!({"executions": executions, "waited": waited}),
+        waited,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -487,7 +747,7 @@ async fn webhook(
     match (path.get(2).copied(), path.len(), method) {
         (None, 2, &Method::GET) => Ok(reply(
             200,
-            engine.db.tx(|s| s.webhook_config(account, now_ms()))?,
+            engine.db.read(|s| s.webhook_config(account, now_ms()))?,
         )),
         (None, 2, &Method::PUT) => {
             let payload: crate::webhooks::ConfigBody = body(api, request_body, deadline).await?;
@@ -550,7 +810,7 @@ async fn webhook(
             }
             Ok(reply(
                 200,
-                engine.db.tx(|s| s.webhook_deliveries(account, limit))?,
+                engine.db.read(|s| s.webhook_deliveries(account, limit))?,
             ))
         }
         _ => Ok(reply(404, json!({"error": "not_found"}))),
@@ -569,7 +829,7 @@ async fn programs(
     if path.len() == 2 && method == Method::GET {
         let list: Vec<Value> = engine
             .db
-            .tx(|s| s.programs(Some(account)))?
+            .read(|s| s.programs(Some(account)))?
             .into_iter()
             .map(|p| json!({"name": p.name, "version": p.version, "stateVersion": p.state_version, "paused": p.paused}))
             .collect();
@@ -603,12 +863,18 @@ async fn programs(
         .map_err(|_| Error::Fault(fault(Kind::Infrastructure, "deployment_timeout")))??;
         return Ok(reply(200, deployed));
     }
-    if engine.db.tx(|s| s.program(account, program))?.is_none() {
+    if path.len() == 3 && method == Method::DELETE {
+        return Ok(match engine.delete_program(account, program).await? {
+            Some(removed) => reply(200, removed),
+            None => reply(404, json!({"error": "program_not_found"})),
+        });
+    }
+    if engine.db.read(|s| s.program(account, program))?.is_none() {
         return Ok(reply(404, json!({"error": "program_not_found"})));
     }
     match (path.get(3).copied(), path.len(), method) {
         (None, 3, &Method::GET) => {
-            let detail = engine.db.tx(|s| {
+            let detail = engine.db.read(|s| {
                 let Some(current) = s.program(account, program)? else {
                     return Ok(None);
                 };
@@ -656,7 +922,7 @@ async fn programs(
         (Some("executions"), 4, &Method::GET) => {
             let jobs: Vec<Value> = engine
                 .db
-                .tx(|s| s.jobs(Some(account), Some(program), 100))?
+                .read(|s| s.jobs(Some(account), Some(program), 100))?
                 .iter()
                 .map(|j| j.summary())
                 .collect();

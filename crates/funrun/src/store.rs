@@ -1,14 +1,17 @@
 //! SQLite persistence (WAL). The orchestrator is the only writer. Every method
 //! is synchronous and runs inside [`Db::tx`]: a transaction never spans an
 //! `.await`, so nothing can slip between its checks and its writes.
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Kind, Result, fault};
+use crate::exec_wait::Watchers;
 use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
@@ -20,8 +23,8 @@ use crate::monitor::{
 /// (hash of what started a child). 3: `read_ms` (history read time) of
 /// workflows and measurements. 4: outcome counters of measurements (see
 /// [`Ending`]) and their `day` index. 5: user storage counters of
-/// measurements.
-const SCHEMA_VERSION: i64 = 5;
+/// measurements. 6: `ctx.compute` counters of measurements.
+const SCHEMA_VERSION: i64 = 6;
 /// Days summed in `measurement_recent` (today included).
 pub const RECENT_DAYS: i64 = 30;
 /// Daily measurements are kept this long (the API shows the last 31).
@@ -38,6 +41,10 @@ const OUTCOME_COLUMNS: &str = "ok INTEGER NOT NULL DEFAULT 0, program INTEGER NO
 const STORAGE_COLUMNS: &str = "storage_read INTEGER NOT NULL DEFAULT 0,
   storage_written INTEGER NOT NULL DEFAULT 0, storage_calls INTEGER NOT NULL DEFAULT 0,
   storage_ms REAL NOT NULL DEFAULT 0";
+
+/// The `measurements` columns added by schema 6 (`ctx.compute`).
+const COMPUTE_COLUMNS: &str = "compute_ms REAL NOT NULL DEFAULT 0,
+  compute_calls INTEGER NOT NULL DEFAULT 0, compute_trades INTEGER NOT NULL DEFAULT 0";
 
 /// Summed columns of `measurements` and `measurement_days`, in the order
 /// [`Store::day_usage_row`] reads them (usage, then [`Ending::ALL`]).
@@ -83,6 +90,46 @@ fn outcome_column(outcome: Ending) -> &'static str {
 /// Saved trend buckets, and entries with their kind (`Store::ops_load`).
 pub type SavedOps = (Vec<Bucket>, Vec<(String, Entry)>);
 
+/// What [`Store::delete_program`] removed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeletedProgram {
+    pub versions: u64,
+    pub state_keys: u64,
+    pub subscriptions: u64,
+    /// Execution records (every status).
+    pub executions: u64,
+    /// Of which queued or running ones.
+    pub cancelled_executions: u64,
+    /// Ids of the running ones (their attempts are stopped by the caller).
+    pub running_executions: Vec<String>,
+    /// Every replay of the program, and the unfinished ones.
+    pub replays: Vec<String>,
+    pub running_replays: Vec<String>,
+    pub workflows: Vec<String>,
+    /// Events of the account stream about its executions.
+    pub events: u64,
+}
+
+impl DeletedProgram {
+    /// The answer of `DELETE /v1/programs/{name}`.
+    pub fn to_json(&self, program: &str) -> Value {
+        json!({
+            "deleted": true,
+            "program": program,
+            "removed": {
+                "versions": self.versions,
+                "stateKeys": self.state_keys,
+                "subscriptions": self.subscriptions,
+                "executions": self.executions,
+                "cancelledExecutions": self.cancelled_executions,
+                "replays": self.replays.len(),
+                "cancelledReplays": self.running_replays.len(),
+                "streamEvents": self.events,
+            },
+        })
+    }
+}
+
 /// One day of [`Store::admin_account_days`] or [`Store::admin_days`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DayUsage {
@@ -104,6 +151,23 @@ pub struct AccountQueue {
     pub running: u64,
     /// Distinct workflows with a queued or running job.
     pub workflows: u64,
+    /// `available_at` of the oldest queued job that may run now (not a
+    /// retry or child that waits for later): how long the queue makes
+    /// work wait. `None`: nothing ready.
+    pub oldest_ready_at: Option<i64>,
+}
+
+/// Queued jobs whose time has come and whose subscription batch is not
+/// behind another one (what [`Store::due_jobs`] offers the scheduler), per
+/// account, program and kind ([`Store::admin_ready`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadyGroup {
+    pub account: String,
+    pub program: String,
+    /// Replay jobs (they also need one of the account's replay slots).
+    pub replay: bool,
+    pub jobs: u64,
+    pub oldest_ready_at: i64,
 }
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
@@ -159,20 +223,49 @@ pub struct Store {
     pub(crate) conn: Connection,
     /// Last run of the webhook expiry (`crate::webhooks`).
     pub(crate) webhook_expired_at: std::cell::Cell<i64>,
+    /// Output bytes running attempts reserved on their workflow and did not
+    /// use yet (`policy::charge_output`), per job: (workflow, bytes). Part
+    /// of `workflows.outputs` until the attempt's record gives them back.
+    output_holds: RefCell<HashMap<String, (String, u64)>>,
+    /// Changes of `output_holds` made by the open transaction: applied when
+    /// it commits, dropped when it rolls back.
+    pending_holds: RefCell<Vec<(String, String, u64)>>,
+    /// Held reads of executions ([`crate::exec_wait`]).
+    pub(crate) watchers: Arc<Watchers>,
+    /// Jobs that became settled in the open transaction: their waiters are
+    /// woken once it commits (forgotten if it rolls back).
+    settled: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
 pub struct Db {
     store: Mutex<Store>,
     path: std::path::PathBuf,
+    /// [`Db::tx`] transactions committed (tests count them).
+    commits: AtomicU64,
+    watchers: Arc<Watchers>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
+        let store = Store::open(path)?;
+        let watchers = store.watchers.clone();
         Ok(Db {
-            store: Mutex::new(Store::open(path)?),
+            store: Mutex::new(store),
             path: path.to_owned(),
+            commits: AtomicU64::new(0),
+            watchers,
         })
+    }
+
+    /// Number of [`Db::tx`] transactions committed so far.
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
+    /// The held reads of executions waiting on this store (no lock taken).
+    pub fn watchers(&self) -> &Arc<Watchers> {
+        &self.watchers
     }
 
     /// Size on disk of the database and its WAL (no lock, no query).
@@ -191,8 +284,24 @@ impl Db {
 
     /// Runs `run` as one `BEGIN IMMEDIATE` transaction; any error rolls it back.
     pub fn tx<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let store = self.lock();
-        store.transaction(run)
+        let (result, settled) = {
+            let store = self.lock();
+            let result = store.transaction(run);
+            (result, store.take_settled())
+        };
+        if result.is_ok() {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+        // Outside the lock: a woken waiter's read does not queue behind it.
+        self.watchers.wake(&settled);
+        result
+    }
+
+    /// Runs `run` under the store's lock, outside any transaction: for
+    /// bookkeeping in memory and single reads (each statement is its own
+    /// snapshot). Never write here.
+    pub fn with<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        run(&self.lock())
     }
 
     /// Runs `run` in a deferred (`BEGIN`) transaction: one consistent
@@ -200,8 +309,13 @@ impl Db {
     /// such as `ctx.jobs.wait`); a write inside fails nothing but would
     /// take the lock late.
     pub fn read<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let store = self.lock();
-        store.begin_with("BEGIN DEFERRED", run)
+        let (result, settled) = {
+            let store = self.lock();
+            let result = store.begin_with("BEGIN DEFERRED", run);
+            (result, store.take_settled())
+        };
+        self.watchers.wake(&settled);
+        result
     }
 
     /// Raw SQL for tests (triggers that simulate storage failures).
@@ -280,6 +394,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            -- Output bytes a running attempt reserved on its workflow and had
+            -- not used at its last commit (`policy::charge_output`); given
+            -- back by its record, or at restart (Store::refund_output_holds).
+            CREATE TABLE IF NOT EXISTS output_holds(job TEXT PRIMARY KEY, account TEXT NOT NULL,
+              workflow TEXT NOT NULL, bytes INTEGER NOT NULL, at_output INTEGER NOT NULL,
+              attempt INTEGER NOT NULL DEFAULT 0);
             -- Sum of every account's measurements per day (schema 4).
             CREATE TABLE IF NOT EXISTS measurement_days(day TEXT PRIMARY KEY,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
@@ -394,10 +514,33 @@ impl Store {
             step.push_str("PRAGMA user_version=5; COMMIT;");
             conn.execute_batch(&step)?;
         }
-        conn.execute_batch("PRAGMA user_version=5;")?;
+        if version < 6 {
+            // ctx.compute counters (also on a new database), idempotent as above.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in COMPUTE_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str("PRAGMA user_version=6; COMMIT;");
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),
+            output_holds: RefCell::new(HashMap::new()),
+            pending_holds: RefCell::new(Vec::new()),
+            watchers: Arc::new(Watchers::default()),
+            settled: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -410,7 +553,7 @@ impl Store {
             return run(self);
         }
         self.conn.execute_batch(begin)?;
-        match run(self) {
+        let done = match run(self) {
             Ok(value) => match self.conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(value),
                 Err(error) => {
@@ -422,7 +565,173 @@ impl Store {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             }
+        };
+        let pending = std::mem::take(&mut *self.pending_holds.borrow_mut());
+        if done.is_ok() {
+            let mut holds = self.output_holds.borrow_mut();
+            for (job, workflow, bytes) in pending {
+                if bytes == 0 {
+                    holds.remove(&job);
+                } else {
+                    holds.insert(job, (workflow, bytes));
+                }
+            }
+        } else {
+            self.settled.borrow_mut().clear();
         }
+        done
+    }
+
+    /// The jobs settled by the transaction that just committed.
+    fn take_settled(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.settled.borrow_mut())
+    }
+
+    /// A job became settled (final or `continued`): its held reads are
+    /// woken when the write commits, at once outside a transaction.
+    fn note_settled(&self, job: &Job) {
+        let key = (job.account.clone(), job.id.clone());
+        if self.conn.is_autocommit() {
+            self.watchers.wake(&[key]);
+        } else {
+            self.settled.borrow_mut().push(key);
+        }
+    }
+
+    // ---- output reservations (policy::charge_output) --------------------
+
+    /// What `job` holds of its workflow's output, as this transaction sees it.
+    pub fn output_hold(&self, job: &str) -> u64 {
+        if let Some((_, _, bytes)) = self
+            .pending_holds
+            .borrow()
+            .iter()
+            .rev()
+            .find(|p| p.0 == job)
+        {
+            return *bytes;
+        }
+        self.output_holds.borrow().get(job).map_or(0, |h| h.1)
+    }
+
+    /// Sum of what running attempts hold of a workflow's output.
+    pub fn workflow_holds(&self, workflow: &str) -> u64 {
+        let mut holds: HashMap<String, u64> = self
+            .output_holds
+            .borrow()
+            .iter()
+            .filter(|(_, (w, _))| w == workflow)
+            .map(|(job, (_, bytes))| (job.clone(), *bytes))
+            .collect();
+        for (job, w, bytes) in self.pending_holds.borrow().iter() {
+            if w == workflow {
+                holds.insert(job.clone(), *bytes);
+            }
+        }
+        holds.values().sum()
+    }
+
+    /// Sets what `job` holds, in memory only: with the open transaction, or
+    /// at once outside of one (nothing in the database changes: the bytes
+    /// stay in `workflows.outputs`, used instead of unused; the entry stays,
+    /// even at 0, as long as the job's `output_holds` row does).
+    pub fn stage_output_hold(&self, job: &str, workflow: &str, bytes: u64) {
+        if self.conn.is_autocommit() {
+            self.output_holds
+                .borrow_mut()
+                .insert(job.to_owned(), (workflow.to_owned(), bytes));
+        } else {
+            self.pending_holds
+                .borrow_mut()
+                .push((job.to_owned(), workflow.to_owned(), bytes));
+        }
+    }
+
+    /// Records what `job` holds after this transaction's charge, in memory
+    /// and in `output_holds` (`at_output`: the attempt's output bytes then,
+    /// see [`Store::refund_output_holds`]).
+    pub fn put_output_hold(&self, job: &Job, bytes: u64, at_output: u64) -> Result<()> {
+        if bytes == 0 {
+            self.conn
+                .execute("DELETE FROM output_holds WHERE job=?", params![job.id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO output_holds(job,account,workflow,bytes,at_output,attempt) VALUES(?,?,?,?,?,?)
+                 ON CONFLICT(job) DO UPDATE SET workflow=excluded.workflow, bytes=excluded.bytes,
+                   at_output=excluded.at_output, attempt=excluded.attempt",
+                params![
+                    job.id,
+                    job.account,
+                    job.workflow,
+                    bytes as i64,
+                    at_output as i64,
+                    job.attempt
+                ],
+            )?;
+        }
+        self.stage_output_hold(&job.id, &job.workflow, bytes);
+        Ok(())
+    }
+
+    /// Gives back to the workflow what `job` holds and did not use (the
+    /// attempt's record): `workflows.outputs` is then exact.
+    pub fn release_output_hold(&self, job: &Job) -> Result<()> {
+        let held = self.output_hold(&job.id);
+        if held > 0 {
+            self.conn.execute(
+                "UPDATE workflows SET outputs=outputs-? WHERE id=?",
+                params![held as i64, job.workflow],
+            )?;
+        }
+        self.put_output_hold(job, 0, 0)
+    }
+
+    /// At restart: gives back what the interrupted attempts held. A row is
+    /// what the attempt held at its last reservation; output it charged
+    /// since then and saved with its usage (`ctx.emit`, webhooks) is kept.
+    /// Logs since then died with the process, and so is their charge.
+    /// Reservations of this process' own running attempts stay.
+    ///
+    /// The saved usage only tells what the attempt that reserved used: when
+    /// the job has moved on to another attempt since (a binary that does not
+    /// know this table ran in between and retried it), its usage is the
+    /// retry's, already charged in full, and the whole reservation goes back.
+    pub fn refund_output_holds(&self) -> Result<()> {
+        let rows: Vec<(String, String, String, i64, i64, u32)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT job,account,workflow,bytes,at_output,attempt FROM output_holds")?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, account, workflow, bytes, at_output, attempt) in rows {
+            if self.output_holds.borrow().contains_key(&id) {
+                continue;
+            }
+            let used = match self.job(&account, &id)? {
+                Some(job) if job.attempt == attempt => {
+                    job.usage.output_bytes.saturating_sub(at_output as u64)
+                }
+                _ => 0,
+            };
+            let refund = (bytes as u64).saturating_sub(used);
+            self.conn.execute(
+                "UPDATE workflows SET outputs=MAX(outputs-?,0) WHERE id=?",
+                params![refund as i64, workflow],
+            )?;
+            self.conn
+                .execute("DELETE FROM output_holds WHERE job=?", params![id])?;
+        }
+        Ok(())
     }
 
     // ---- programs and versions ------------------------------------------
@@ -685,6 +994,100 @@ impl Store {
         Ok(())
     }
 
+    // ---- program deletion -------------------------------------------------
+
+    /// Transaction body of `DELETE /v1/programs/{name}`: removes the program
+    /// and everything bound to it (versions, state, the state of its
+    /// replays, subscriptions, executions and their workflows, replays and
+    /// their emits, request ids, its events on the account stream). `None`
+    /// when it does not exist. Kept: the account's measurements, user
+    /// storage and webhook messages already queued. Running attempts are
+    /// stopped by the caller; their writes are refused from now on (their
+    /// job rows are gone: every write checks that the job still runs).
+    pub fn delete_program(&self, account: &str, program: &str) -> Result<Option<DeletedProgram>> {
+        if self.program(account, program)?.is_none() {
+            return Ok(None);
+        }
+        let mut deleted = DeletedProgram::default();
+        let active = self.program_active_jobs(account, program)?;
+        deleted.cancelled_executions = active.len() as u64;
+        deleted.running_executions = active
+            .iter()
+            .filter(|j| j.status == JobStatus::Running)
+            .map(|j| j.id.clone())
+            .collect();
+        // Held reads of these executions answer at once (not found).
+        for job in &active {
+            self.note_settled(job);
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, status FROM replays WHERE account=? AND program=? ORDER BY created",
+            )?;
+            let rows = stmt.query_map(params![account, program], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, status) = row?;
+                if matches!(status.as_str(), "queued" | "running" | "cancelling") {
+                    deleted.running_replays.push(id.clone());
+                }
+                deleted.replays.push(id);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT workflow FROM jobs WHERE account=? AND program=?")?;
+            let rows = stmt.query_map(params![account, program], |r| r.get::<_, String>(0))?;
+            deleted.workflows = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        let count = |sql: &str| -> Result<u64> {
+            Ok(self.conn.execute(sql, params![account, program])? as u64)
+        };
+        deleted.events =
+            count("DELETE FROM events WHERE account=?1 AND json_extract(body,'$.program')=?2")?;
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1 AND program<>?3)",
+                params![workflow, account, program],
+            )?;
+        }
+        deleted.executions = count("DELETE FROM jobs WHERE account=?1 AND program=?2")?;
+        for id in &deleted.replays {
+            self.conn
+                .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+        }
+        count("DELETE FROM replays WHERE account=?1 AND program=?2")?;
+        // The program's state and its replays' (`replay::state_owner`:
+        // "{program}#replay:{id}"; ';' follows ':').
+        deleted.state_keys = count(
+            "DELETE FROM state WHERE account=?1 AND (program=?2
+               OR (program>=?2||'#replay:' AND program<?2||'#replay;'))",
+        )?;
+        deleted.subscriptions = count("DELETE FROM subscriptions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM idempotency WHERE account=?1 AND program=?2")?;
+        deleted.versions = count("DELETE FROM versions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM programs WHERE account=?1 AND name=?2")?;
+        Ok(Some(deleted))
+    }
+
+    /// After the attempts of a deleted program stopped: the workflow rows
+    /// they charged before seeing their job gone (a settlement, an output
+    /// charge) go too. Their output reservations (`output_holds`) are given back
+    /// when each attempt ends (`release_output_hold`), or at the next start.
+    pub fn sweep_deleted_program(&self, account: &str, deleted: &DeletedProgram) -> Result<()> {
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1)",
+                params![workflow, account],
+            )?;
+        }
+        Ok(())
+    }
+
     // ---- jobs -----------------------------------------------------------
 
     fn jobs_where(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
@@ -924,6 +1327,9 @@ impl Store {
             None => true,
         };
         if changed {
+            if job.status.is_final() || job.status == JobStatus::Continued {
+                self.note_settled(&job);
+            }
             if matches!(
                 job.status,
                 JobStatus::Acknowledged | JobStatus::Expired | JobStatus::Cancelled
@@ -1037,6 +1443,15 @@ impl Store {
     }
 
     // ---- workflows ------------------------------------------------------
+
+    /// Attempts of workflow `id` running now, job `except` left out.
+    pub fn running_in_workflow(&self, id: &str, except: &str) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE workflow=?1 AND id<>?2 AND status='running'",
+            params![id, except],
+            |r| r.get::<_, u32>(0),
+        )?)
+    }
 
     pub fn workflow_usage(&self, id: &str) -> Result<WorkflowUsage> {
         Ok(self
@@ -1227,7 +1642,46 @@ impl Store {
                 ],
             )?;
         }
+        if usage.compute_calls > 0 {
+            self.conn.execute(
+                "UPDATE measurements SET compute_ms=compute_ms+?3,
+                   compute_calls=compute_calls+?4, compute_trades=compute_trades+?5
+                 WHERE account=?1 AND day=?2",
+                params![
+                    account,
+                    day,
+                    usage.compute_ms,
+                    usage.compute_calls as i64,
+                    usage.compute_trades as i64
+                ],
+            )?;
+        }
         self.add_recent(account, &day, 1, usage.cpu_ms)
+    }
+
+    /// A `ctx.compute` call made outside an execution (`POST /v1/compute`).
+    pub fn measure_compute(&self, account: &str, now: i64, ms: f64, trades: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,compute_ms,compute_calls,compute_trades)
+               VALUES(?1,?2,?3,1,?4) ON CONFLICT(account,day) DO UPDATE SET
+               compute_ms=compute_ms+excluded.compute_ms, compute_calls=compute_calls+1,
+               compute_trades=compute_trades+excluded.compute_trades",
+            params![account, utc_day(now), ms, trades as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `ctx.compute` server time of the account today (UTC), ms.
+    pub fn compute_ms_today(&self, account: &str) -> Result<f64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT compute_ms FROM measurements WHERE account=?1 AND day=?2",
+                params![account, utc_day(now_ms())],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0))
     }
 
     fn add_recent(&self, account: &str, day: &str, attempts: i64, cpu: f64) -> Result<()> {
@@ -1438,18 +1892,45 @@ impl Store {
     }
 
     /// Queued and running jobs per account (`jobs_queue` index: only
-    /// active rows are read).
-    pub fn admin_queues(&self) -> Result<Vec<AccountQueue>> {
+    /// active rows are read; the oldest ready job comes from the same rows).
+    pub fn admin_queues(&self, now: i64) -> Result<Vec<AccountQueue>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow)
+            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow),
+                    MIN(CASE WHEN status='queued' AND available_at<=?1 THEN available_at END)
              FROM jobs WHERE status IN ('queued','running') GROUP BY account",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([now], |r| {
             Ok(AccountQueue {
                 account: r.get(0)?,
                 queued: r.get::<_, i64>(1)? as u64,
                 running: r.get::<_, i64>(2)? as u64,
                 workflows: r.get::<_, i64>(3)? as u64,
+                oldest_ready_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The due jobs grouped by (account, program, replay or not): the admin
+    /// snapshot tells, from memory, which of them could start now (the
+    /// scheduler leaves the others queued on purpose). Same rows and index
+    /// as [`Store::due_jobs`]; the replay flag comes from the queued job's
+    /// body.
+    pub fn admin_ready(&self, now: i64) -> Result<Vec<ReadyGroup>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT j.account, j.program, json_extract(j.body,'$.replay') IS NOT NULL,
+                    COUNT(*), MIN(j.available_at)
+             FROM jobs j WHERE j.status='queued' AND j.available_at<=?1
+               AND NOT ({SUBSCRIPTION_WAITS})
+             GROUP BY 1, 2, 3"
+        ))?;
+        let rows = stmt.query_map([now], |r| {
+            Ok(ReadyGroup {
+                account: r.get(0)?,
+                program: r.get(1)?,
+                replay: r.get(2)?,
+                jobs: r.get::<_, i64>(3)? as u64,
+                oldest_ready_at: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1480,8 +1961,9 @@ impl Store {
         let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
-                 storage_calls,storage_ms FROM measurements
-               WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
+                 storage_calls,storage_ms,compute_ms,compute_calls FROM measurements
+               WHERE account=? AND (attempts>0 OR storage_calls>0 OR compute_calls>0)
+               ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok((
@@ -1498,6 +1980,8 @@ impl Store {
                     "storageWrittenBytes": r.get::<_, i64>(8)?,
                     "storageCalls": r.get::<_, i64>(9)?,
                     "storageMs": r.get::<_, f64>(10)?,
+                    "computeMs": r.get::<_, f64>(11)?,
+                    "computeCalls": r.get::<_, i64>(12)?,
                 }),
             ))
         })?;
@@ -1969,6 +2453,60 @@ mod tests {
     }
 
     #[test]
+    fn the_writes_of_an_attempt_of_a_deleted_program_are_refused() {
+        let (_dir, db) = db();
+        let program = Program {
+            account: "alice".into(),
+            name: "p".into(),
+            version: "v".into(),
+            state_version: 0,
+            paused: false,
+            state_rev: 0,
+        };
+        let mut running = job("running");
+        running.status = JobStatus::Running;
+        db.tx(|s| {
+            s.put_program(&program)?;
+            s.put_program(&Program {
+                name: "pp".into(),
+                ..program.clone()
+            })?;
+            s.put_job(&running)?;
+            s.state_apply(
+                "alice",
+                "p",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            s.state_apply(
+                "alice",
+                "p#replay:r1",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            // A program whose name starts the same keeps its state.
+            s.state_apply(
+                "alice",
+                "pp",
+                &BTreeMap::from([("k".into(), Some(json!(2)))]),
+            )?;
+            s.remember("alice", "p", "token", "running", now_ms())
+        })
+        .unwrap();
+        let deleted = db.tx(|s| s.delete_program("alice", "p")).unwrap().unwrap();
+        assert_eq!(deleted.running_executions, vec!["running".to_string()]);
+        assert_eq!(deleted.state_keys, 2);
+        db.tx(|s| {
+            // Every write path of an attempt checks that its job still runs.
+            assert!(!s.update_running_usage("alice", "running", &Default::default())?);
+            assert!(s.job("alice", "running")?.is_none());
+            assert!(s.request("alice", "p", "token")?.is_none());
+            assert_eq!(s.state_get("alice", "pp", "k")?, Some(json!(2)));
+            assert!(s.delete_program("alice", "p")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn utc_days() {
         assert_eq!(utc_day(0), "1970-01-01");
         assert_eq!(utc_day(1_762_560_000_000), "2025-11-08");
@@ -2354,9 +2892,17 @@ mod tests {
             db.read(|s| s.admin_top_recent("0000-00-00", 5)).unwrap().1,
             0
         );
-        let queues = db.read(|s| s.admin_queues()).unwrap();
+        let queues = db.read(|s| s.admin_queues(now_ms())).unwrap();
         assert_eq!(queues.len(), 1);
         assert_eq!((queues[0].queued, queues[0].running), (2, 0));
+        // Both are ready now: the oldest's time is reported.
+        assert!(queues[0].oldest_ready_at.is_some_and(|t| t <= now_ms()));
+        let earlier = db.read(|s| s.admin_queues(0)).unwrap();
+        assert_eq!(earlier[0].oldest_ready_at, None, "not ready yet at t=0");
+        let ready = db.read(|s| s.admin_ready(now_ms())).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].jobs, ready[0].replay), (2, false));
+        assert!(db.read(|s| s.admin_ready(0)).unwrap().is_empty());
         assert!(db.file_bytes() > 0);
     }
 

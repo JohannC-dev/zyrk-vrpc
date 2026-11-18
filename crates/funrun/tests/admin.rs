@@ -37,6 +37,15 @@ async fn only_the_service_token_without_an_account_reads_the_snapshot() {
     assert_eq!(status, 200);
     assert_eq!(snapshot["schema"], 1);
     assert_eq!(snapshot["config"]["maxSandboxes"], 8);
+    // The fields added for the reworked admin page, always present.
+    assert_eq!(snapshot["config"]["heldReadsMax"], 16);
+    assert!(snapshot["config"]["sandboxSwitches"].is_object());
+    assert_eq!(snapshot["heldReads"]["held"], 0);
+    assert_eq!(snapshot["latency"].as_array().map(Vec::len), Some(2));
+    assert!(snapshot["capacity"]["sandboxesStarted"].is_u64());
+    assert!(snapshot["capacity"].get("oldestReadyAt").is_some());
+    // A test double of the data service tracks nothing.
+    assert!(snapshot["health"]["upstream"].is_null());
     // What the gateway's user proxy can send: always an account, always /v1/.
     for path in [
         "/admin/snapshot",
@@ -105,6 +114,9 @@ async fn outcomes_refusals_and_incidents_are_counted_without_guest_content() {
     assert_eq!(outcomes["refused"], 3, "{outcomes}");
     assert_eq!(alice["today"]["attempts"], 5);
     assert_eq!(alice["month"]["attempts"], 5);
+    let daily = alice["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 1, "{daily:?}");
+    assert_eq!(daily[0]["outcomes"]["sandbox"], 3);
     assert!(alice["sandbox"]["rssBytes"].as_u64().is_some());
     assert_eq!(snapshot["days"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["totals"]["sandbox"], 3);
@@ -128,6 +140,11 @@ async fn outcomes_refusals_and_incidents_are_counted_without_guest_content() {
     let last = trend.last().unwrap();
     assert!(last["attempts"].as_u64().unwrap() >= 5, "{last}");
     assert!(last["serviceFailed"].as_u64().unwrap() >= 3, "{last}");
+    // Attempts that ran have a duration: the 15-minute latency window sees them.
+    let window = &snapshot["latency"][0];
+    assert_eq!(window["windowMs"], 15 * 60_000);
+    assert!(window["samples"].as_u64().unwrap() >= 1, "{window}");
+    assert!(window["wallP95Ms"].as_f64().unwrap() >= window["wallP50Ms"].as_f64().unwrap());
     // The public API keeps its shape.
     let public = h.db.read(|s| s.measurements("alice")).unwrap();
     assert_eq!(public[0]["attempts"], 5);
@@ -362,9 +379,49 @@ async fn the_snapshot_counts_storage_webhooks_replays_and_exports() {
     assert_eq!(e["enabled"], true);
     assert_eq!(e["bytes"], 2048);
     assert_eq!(e["top"][0]["account"], "bob");
-    assert_eq!(e["limits"]["dailyBytes"], limits.daily_bytes);
-    // Without the export route, its budgets are absent.
+    assert_eq!(e["limits"]["maxBytes"], limits.max_bytes);
+    assert_eq!(e["limits"]["maxHours"], limits.max_hours);
+    assert_eq!(e["limits"]["dailyBytes"], Value::Null);
+    // Without the export route, its limits are absent.
     let plain = funrun::admin::snapshot(&h.engine).unwrap();
     assert_eq!(plain["exports"]["enabled"], false);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn jobs_held_back_by_their_account_are_not_runnable() {
+    // One account runs its single slot and queues more: the service has
+    // free slots, so nothing waits because of the service.
+    let h = Harness::with(|o| o.account.parallel_executions = 1);
+    h.deploy_ok(
+        "alice",
+        "analysis",
+        &program(json!({"main": [{"spin": true}]})),
+    )
+    .await;
+    let running = h.launch("alice", "analysis", "main", json!(null), "spin");
+    h.until_running("alice", &running.id).await;
+    for i in 0..5 {
+        h.launch("alice", "analysis", "main", json!(null), &format!("q{i}"));
+    }
+    let snapshot = funrun::admin::snapshot(&h.engine).unwrap();
+    let capacity = &snapshot["capacity"];
+    assert_eq!(capacity["queued"], 5, "{capacity}");
+    // The old signal sees them; the runnable one does not.
+    assert!(capacity["oldestReadyAt"].is_i64());
+    assert_eq!(capacity["runnable"]["jobs"], 0, "{capacity}");
+    assert!(capacity["runnable"]["oldestAt"].is_null());
+    assert_eq!(capacity["heldBack"]["accountParallel"], 5);
+    let alice = snapshot["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account"] == "alice")
+        .unwrap();
+    assert_eq!(
+        (alice["ready"].as_u64(), alice["heldBy"].as_str()),
+        (Some(5), Some("accountParallel"))
+    );
+    assert!(alice["oldestReadyAt"].is_i64());
     h.close().await;
 }

@@ -263,7 +263,7 @@ mod tests {
         // A day's hour rows merged in hour order, as readers do.
         let mut curves = Curves::default();
         for raw in db
-            .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+            .prepare("SELECT curves FROM token_curves ORDER BY day, hod")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
         {
             curves.merge(Curves::decode(&raw?)?);
@@ -559,6 +559,7 @@ mod tests {
             with_events: true,
             with_order: false,
             with_tx: false,
+            columns: None,
         };
         let mut out = Vec::new();
         while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {
@@ -1026,6 +1027,7 @@ mod tests {
             with_events: false,
             with_order: true,
             with_tx: false,
+            columns: None,
         };
         let mut seen = Vec::new();
         while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {

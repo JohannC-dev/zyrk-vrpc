@@ -177,6 +177,7 @@ fn context_has_the_sdk_shape() {
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function", "replay": "function" },
             "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
+            "compute": "function",
             "invoke": "function", "log": "function", "emit": "function",
             "webhook": { "send": "function" }
         })
@@ -452,13 +453,47 @@ fn market_columns_only_when_asked() {
     assert_eq!(out[3]["fee"], 125.0);
     assert_eq!(out[3]["signer"], WALLET);
     assert_eq!(out[3]["priority"], "21004");
-    assert_eq!(out[3]["flags"], 35);
+    assert_eq!(out[3]["flags"], 35 | 1024 | 2048);
     assert_eq!(out[3]["event"], 0);
     assert_eq!(out[3]["len"], true);
     assert_eq!(
         out[3]["kinds"],
         json!(["BigUint64Array", "Uint16Array", "Uint8Array", "Int32Array"])
     );
+}
+
+#[test]
+fn signed_virtual_reserves_only_when_named() {
+    let mut fake = sandbox(&format!(
+        r#"read: async (ctx) => {{
+            const w = {w};
+            const out = [];
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true, columns: ["line"] }}))
+                out.push({{ signed: b.market.virtualQuoteReserveSigned === undefined, plain: b.market.virtualQuoteReserve.constructor.name }});
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true, columns: ["line", "market.virtualQuoteReserveSigned"] }})) {{
+                const m = b.market;
+                out.push({{
+                    kind: m.virtualQuoteReserveSigned.constructor.name, first: String(m.virtualQuoteReserveSigned[0]),
+                    token: m.virtualTokenReserveSigned === undefined, flags: m.flags[0],
+                    len: m.virtualQuoteReserveSigned.length === b.length,
+                }});
+            }}
+            return out;
+        }}"#,
+        w = window(4)
+    ));
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert!(
+        out[..3]
+            .iter()
+            .all(|b| b["signed"] == true && b["plain"] == "BigUint64Array"),
+        "{out:?}"
+    );
+    assert_eq!(out[3]["kind"], "BigInt64Array");
+    assert_eq!(out[3]["first"], "30000000000");
+    assert_eq!(out[3]["token"], true, "only the column named");
+    assert_eq!(out[3]["len"], true);
 }
 
 #[test]

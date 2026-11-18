@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BUCKET_MS, STALE_MS, budgetShare, downtimes, failed, gaps, refreshBanner, trendSlots, type Bucket, type Outcomes } from "../lib/funrun.ts";
+import { BUCKET_MS, STALE_MS, dailySeries, downtimes, failed, gaps, mainCause, refreshBanner, trendSlots, type Bucket, type Outcomes } from "../lib/funrun.ts";
 import { fetchFunrunSnapshot } from "../convex/funrunFetch.ts";
 
 const secret = "s".repeat(32);
@@ -60,8 +60,21 @@ test("l'action distingue gateway injoignable, funrun injoignable et secret refus
   assert.equal(garbage.ok ? null : garbage.error, "invalid_snapshot");
 });
 
-test("budgetShare: part of a daily budget, capped, null without a budget", () => {
-  assert.equal(budgetShare(512, 1024), 0.5);
-  assert.equal(budgetShare(4096, 1024), 1);
-  assert.equal(budgetShare(10, null), null);
+
+const none: Outcomes = { ok: 0, program: 0, cpu: 0, read: 0, wall: 0, memory: 0, sandbox: 0, cancelled: 0, budget: 0, limit: 0, infra: 0, refused: 0 };
+
+test("cause principale : celle du service passe avant, sinon la plus fréquente ; refus et annulations ne comptent pas", () => {
+  assert.deepEqual(mainCause({ ...none, ok: 9, cpu: 2, program: 7, refused: 50 }), { kind: "program", n: 7, service: false });
+  assert.deepEqual(mainCause({ ...none, program: 70, memory: 3 }), { kind: "memory", n: 3, service: true });
+  assert.equal(mainCause({ ...none, ok: 3, cancelled: 2, refused: 4 }), null);
+});
+
+test("30 jours d'un compte : jours manquants à zéro, refus hors exécutions", () => {
+  const now = Date.UTC(2026, 10, 17, 12);
+  const series = dailySeries([{ day: "2026-11-17", outcomes: { ...none, ok: 4, memory: 1, refused: 7 } }, { day: "2026-10-01", outcomes: { ...none, ok: 1 } }], now);
+  assert.equal(series.length, 30);
+  assert.equal(series[0].day, "2026-10-19");
+  assert.deepEqual(series.at(-1), { day: "2026-11-17", attempts: 5, failed: 1, service: 1 });
+  assert.equal(series.reduce((n, d) => n + d.attempts, 0), 5, "le 1er octobre est hors fenêtre");
+  assert.equal(dailySeries(undefined, now).length, 30);
 });

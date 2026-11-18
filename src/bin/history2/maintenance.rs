@@ -3,12 +3,19 @@
 //! wallet tables, and leftovers in `tmp/`. None of it holds a SQLite write
 //! lock for more than one short transaction.
 use super::*;
-use token_history::thp2::{BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row};
+use token_history::thp2::{
+    BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row, set_token_blocks,
+};
+use token_history::wallet_day_index as wallet_days;
 
-/// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`].
-pub const COLD_PREFIX: &str = "blocks-z19";
+/// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`] with
+/// its addresses inline ("i": no global dictionary id in its frames).
+/// Hours of the older cold prefix `blocks-z19` name addresses by id into
+/// `addrs.bin`: the background recompression rewrites them like any hour
+/// not cold yet (oldest first), which is the whole migration.
+pub const COLD_PREFIX: &str = "blocks-i19";
 
-/// A new blocks file name for a rewrite of an hour (`blocks-z19-<n>.t2` or
+/// A new blocks file name for a rewrite of an hour (`blocks-i19-<n>.t2` or
 /// `blocks-z9-<n>.t2`): unique, so that two rewrites of the same hour (the
 /// collector's recompression and `upgrade-hours`) never write or rename onto
 /// the file the index names, whichever commits first.
@@ -48,14 +55,23 @@ pub fn lower_priority() {
 /// collector: index reads in short transactions, one short commit per cut
 /// hour, files written then renamed, lowered CPU and I/O priority. Resumable:
 /// an hour already cut with a current wallet file is skipped (`--force`
-/// rebuilds wallet files). An hour that fails is logged and left; the run
+/// rebuilds wallet files). A cold hour not inline yet (blocks file not
+/// [`COLD_PREFIX`], or `wallets.t2` not inline at [`COLD_LEVEL`]) is
+/// pending too: converted by [`recompress_hour`], the collector's own
+/// crash-safe rewrite, so `--workers N` runs the migration of old hours N at
+/// a time instead of the collector's one at a time. The collector's
+/// [`recompress_step`] takes the same lock, so the two never rewrite at once
+/// (this run waits, `--wait-lock-secs`, default 600, for a step in flight).
+/// An hour that fails is logged and left; the run
 /// goes on and reports it in `failed` (and `hours_remaining`). One run at a
 /// time (`live/build-wallet-files.lock`): two would write the same temporary
 /// files.
 pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
     let started = Instant::now();
-    let lock = try_upgrade_lock(dir)?
-        .context("another upgrade-hours is running, or the collector is sweeping at its start")?;
+    let wait_s: u64 = a.num("--wait-lock-secs", 600)?;
+    let lock = wait_upgrade_lock(dir, wait_s)?.context(
+        "another upgrade-hours is running, or the collector is sweeping or recompressing an hour",
+    )?;
     let workers: usize = a.num("--workers", 2)?;
     ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
     let max: usize = a.num("--max-hours", usize::MAX)?;
@@ -75,16 +91,34 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         Ok(token_history::thp2::hour_row(&store.db, h)?
             .is_some_and(|r| token_history::tx::needs_derive(dir, &r)))
     };
-    let pending = |store: &Store, h: i64| -> Result<bool> {
-        Ok(needs_upgrade(store, h)? || needs_tx(store, h)?)
-    };
     let store = Store::open(dir)?;
+    // As [`recompress_step`]: not before `drop-wallet-tables` (the store may
+    // still go back to the previous binary).
+    let convert_cold = !old_tables_present(&store.db)?;
+    let needs_cold = |store: &Store, h: i64| -> Result<bool> {
+        if !convert_cold || (h + 1) * HOUR_MS + COLD_AFTER_MS > now_ms() {
+            return Ok(false);
+        }
+        Ok(match store.hour_files(h)? {
+            Some(files) => {
+                !files.row.blocks_file.starts_with(COLD_PREFIX)
+                    || wallet_file::current(&files, dir)?
+                        .is_some_and(|w| !w.inline || w.level < COLD_LEVEL)
+            }
+            None => false,
+        })
+    };
+    let pending = |store: &Store, h: i64| -> Result<bool> {
+        Ok(needs_upgrade(store, h)? || needs_tx(store, h)? || needs_cold(store, h)?)
+    };
     // A run killed before a commit left its new blocks file under its final
     // name: removed once stale (a recompression of the collector renames its
     // file just before committing, so a fresh one may be in flight).
+    // Temporary files too: the collector's startup sweep skips everything
+    // while this lock is held.
     let stale = remove_stale_blocks_files(&store)?;
     if stale > 0 {
-        eprintln!("{}", json!({"stale_blocks_files_removed": stale}));
+        eprintln!("{}", json!({"stale_files_removed": stale}));
     }
     let mut hours: Vec<i64> = store.hours.keys().copied().collect();
     hours.sort_unstable_by(|x, y| y.cmp(x));
@@ -107,6 +141,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         blocks: (u64, u64),
         bytes: (u64, u64),
         changed: u64,
+        recompressed: u64,
         failed: Vec<String>,
     }
     let next = AtomicUsize::new(0);
@@ -151,6 +186,20 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                             }
                             d => Ok(d),
                         });
+                        // Cut and wallet file current: a cold hour not inline
+                        // yet is rewritten inline at COLD_LEVEL.
+                        let done = done.and_then(|d| match d {
+                            Some(mut u) if needs_cold(&store, h)? => {
+                                match recompress_hour(dir, &db, h, COLD_LEVEL)? {
+                                    Some(r) => {
+                                        u.recompressed = Some(r);
+                                        Ok(Some(u))
+                                    }
+                                    None => Ok(None),
+                                }
+                            }
+                            d => Ok(d),
+                        });
                         let mut t = totals.lock().unwrap();
                         match done {
                             Err(e) => {
@@ -173,6 +222,9 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                                     t.bytes.0 += u.bytes_before;
                                     t.bytes.1 += u.bytes_after;
                                 }
+                                if u.recompressed.is_some() {
+                                    t.recompressed += 1;
+                                }
                                 eprintln!(
                                     "{}",
                                     json!({"upgraded": hour_name(h * HOUR_MS), "cut": u.cut,
@@ -180,6 +232,9 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                                     "blocks_bytes": [u.bytes_before, u.bytes_after],
                                     "wallet_file_bytes": u.wallet_file.as_ref().map(|w| w.bytes),
                                     "tx": u.tx,
+                                    "recompressed": u.recompressed.as_ref().map(|r| json!({
+                                        "blocks_bytes": [r.blocks_before, r.blocks_after],
+                                        "wallets_bytes": [r.wallets_before, r.wallets_after]})),
                                     "level": level, "seconds": t0.elapsed().as_secs_f64(),
                                     "done": i + 1, "todo": todo.len()})
                                 );
@@ -207,7 +262,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         "{}",
         json!({"built": t.wallet_files, "bytes": t.wallet_bytes, "hours_cut": t.cut,
         "blocks_before_after": [t.blocks.0, t.blocks.1], "blocks_bytes_before_after": [t.bytes.0, t.bytes.1],
-        "already_current": current, "hours_changed_during_read": t.changed, "failed": t.failed,
+        "already_current": current, "hours_changed_during_read": t.changed, "hours_recompressed": t.recompressed, "failed": t.failed,
         "hours_remaining": remaining, "seconds": started.elapsed().as_secs_f64()})
     );
     drop(lock);
@@ -247,14 +302,42 @@ impl Failures {
     }
 }
 
+/// Global dictionary ids of older frames, read from `addrs.bin` (cached:
+/// an hour names the same addresses again and again).
+pub struct Addrs {
+    file: File,
+    cache: std::cell::RefCell<HashMap<u32, String>>,
+}
+impl Addrs {
+    pub fn open(dir: &Path) -> Result<Addrs> {
+        Ok(Addrs {
+            file: File::open(dir.join("addrs.bin"))?,
+            cache: Default::default(),
+        })
+    }
+    pub fn get(&self, id: u32) -> Result<String> {
+        if let Some(s) = self.cache.borrow().get(&id) {
+            return Ok(s.clone());
+        }
+        let mut b = [0u8; 32];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut b, id as u64 * 32)
+            .context("address id beyond addrs.bin")?;
+        let s = bs58::encode(b).into_string();
+        self.cache.borrow_mut().insert(id, s.clone());
+        Ok(s)
+    }
+}
+
 /// CPU part of a recompression, outside any transaction: every block of the
-/// planned hour recompressed (checked to decompress to the same bytes) into a
-/// new file `name`, written through a durable rename. Returns the new locations.
+/// planned hour decoded, re-encoded with its addresses inline and recompressed
+/// (checked to decode to the same rows) into a new file `name`, written
+/// through a durable rename. Returns the new locations.
 fn recompress_blocks(
     dir: &Path,
     files: &HourFiles,
     name: &str,
     level: i32,
+    addrs: &Addrs,
 ) -> Result<(Vec<BlockLoc>, u64)> {
     let hdir = dir.join("hours").join(&files.name);
     let tmp = hdir.join(format!("{name}.tmp"));
@@ -264,9 +347,12 @@ fn recompress_blocks(
     let mut locs = Vec::with_capacity(files.blocks.len());
     for b in &files.blocks {
         let raw = files.raw_block(b)?;
-        let c = zc.compress(&raw)?;
+        let rows = packed2::decode_with(&raw, &|e| addrs.get(e))?;
+        ensure!(rows.len() == b.rows as usize, "block rows");
+        let frame = packed2::encode(&rows)?;
+        let c = zc.compress(&frame)?;
         ensure!(
-            zstd::bulk::decompress(&c, raw.len())? == raw,
+            packed2::decode(&zstd::bulk::decompress(&c, frame.len())?)? == rows,
             "recompressed block differs"
         );
         out.write_all(&c)?;
@@ -283,7 +369,7 @@ fn recompress_blocks(
     Ok((locs, offset))
 }
 
-/// A hour's new blocks: file, locations (any id order), `token_days`
+/// A hour's new blocks: file, locations (any id order), token row
 /// entries to rewrite (`old block → [(new block, first row in the old
 /// block, rows)]`, cut blocks only).
 struct NewBlocks<'a> {
@@ -330,7 +416,7 @@ fn cut_ranges(rows: &[Value], max_rows: usize) -> Vec<(usize, usize)> {
 
 /// Points the hour at its new blocks in one short transaction, if its row is
 /// still `before`: `blocks` rows, `hours` (blocks, data_bytes, blocks_file)
-/// and the `token_days` entries of cut blocks. The old file is deleted by
+/// and the token row entries of cut blocks. The old file is deleted by
 /// the caller afterwards. A reader that planned the old row either opened
 /// the old file already (it keeps reading it) or fails to open it and plans
 /// again.
@@ -352,8 +438,12 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
     )?;
     if !new.splits.is_empty() {
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
+        let layout = TokenLayout::of(&t)?;
         let rows: Vec<(u32, i64, Vec<u8>)> = t
-            .prepare("SELECT mint,hod,blocks FROM token_days WHERE day=?1 AND hod IN (-1, ?2)")?
+            .prepare(&format!(
+                "SELECT mint,hod,blocks FROM {} WHERE day=?1 AND hod IN (-1, ?2)",
+                layout.blocks()
+            ))?
             .query_map(params![day, hod], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut seen = 0usize;
@@ -397,10 +487,7 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
                     }
                 }
             }
-            t.execute(
-                "UPDATE token_days SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3",
-                params![mint, day, h, out],
-            )?;
+            set_token_blocks(&t, layout, (mint, day, h), &out)?;
         }
         ensure!(
             seen >= new.splits.len(),
@@ -412,7 +499,7 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
     Ok(true)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Recompressed {
     pub blocks_before: u64,
     pub blocks_after: u64,
@@ -441,11 +528,15 @@ pub fn recompress_hour(
     let work = std::thread::scope(|s| {
         s.spawn(|| -> Result<_> {
             lower_priority();
-            let blocks = recompress_blocks(dir, &files, &name, level)?;
+            let addrs = Addrs::open(dir)?;
+            let blocks = recompress_blocks(dir, &files, &name, level, &addrs)?;
             let wf = match wallet_file::current(&files, dir)? {
-                Some(f) if f.level < level => {
-                    Some(wallet_file::recompress(&wallets, &wallets_new, level)?)
-                }
+                Some(f) if f.level < level || !f.inline => Some(wallet_file::recompress(
+                    &wallets,
+                    &wallets_new,
+                    level,
+                    &|e| addrs.get(e),
+                )?),
                 _ => None,
             };
             Ok((blocks, wf))
@@ -505,6 +596,8 @@ pub struct Upgraded {
     pub wallet_file: Option<wallet_file::Written>,
     /// `tx.t2` derived (from `sigs.bin` or `order.t2`).
     pub tx: Option<token_history::tx::TxStats>,
+    /// Cold hour rewritten inline at [`COLD_LEVEL`] ([`recompress_hour`]).
+    pub recompressed: Option<Recompressed>,
 }
 
 /// Whether an hour still has a block above `max_rows` rows.
@@ -525,7 +618,7 @@ pub fn needs_cut(db: &Connection, hour: i64, max_rows: usize) -> Result<bool> {
 /// - its `wallets.t2`, for the new positions.
 ///
 /// One short commit swaps the hour's `blocks` rows, `hours` (blocks,
-/// data_bytes, a new blocks file name) and the `token_days` entries of the
+/// data_bytes, a new blocks file name) and the token row entries of the
 /// cut blocks. The new blocks file is durable before it; `wallets.t2`
 /// (revision of the new layout) is installed right after, then the old
 /// blocks file is deleted. An hour already cut only gets its wallet file,
@@ -591,7 +684,6 @@ pub fn upgrade_hour_with(
         let mut builder = wallet_file::Builder::new(&hdir.join("wallets.upgrade.spill.tmp"), hour)?;
         let names: std::cell::RefCell<HashMap<u32, String>> = Default::default();
         let mut ids: HashMap<String, u32> = HashMap::new();
-        let mut keys: HashMap<[u8; 32], u32> = HashMap::new();
         let resolve = |e: u32| -> Result<String> {
             if let Some(s) = names.borrow().get(&e) {
                 return Ok(s.clone());
@@ -609,9 +701,6 @@ pub fn upgrade_hour_with(
             let rows = packed2::decode_with(&raw, &resolve)?;
             ensure!(rows.len() == blk.rows as usize, "block rows");
             for (id, name) in names.borrow_mut().drain() {
-                if let Ok(k) = <[u8; 32]>::try_from(address_key(&name).as_slice()) {
-                    keys.insert(k, id);
-                }
                 ids.insert(name, id);
             }
             let cut = rows.len() > max_rows;
@@ -628,16 +717,10 @@ pub fn upgrade_hour_with(
                     next_id += 1;
                     next_id - 1
                 };
-                let frame = if cut {
-                    let f = packed2::encode_with(piece, &mut |key| keys.get(key).copied())?;
-                    ensure!(
-                        packed2::decode_with(&f, &resolve)? == piece,
-                        "cut block differs"
-                    );
-                    f
-                } else {
-                    raw.clone()
-                };
+                // Every block re-encoded with its addresses inline (the new
+                // name marks the hour inline, see `COLD_PREFIX`).
+                let frame = packed2::encode(piece)?;
+                ensure!(packed2::decode(&frame)? == piece, "rewritten block differs");
                 let c = zc.compress(&frame)?;
                 out.write_all(&c)?;
                 locs.push(BlockLoc {
@@ -677,7 +760,7 @@ pub fn upgrade_hour_with(
             locs.len() as u64,
             &plan.row.receipt,
         );
-        let w = builder.finish(&wtmp, &revision, level, &mut |k| keys.get(k).copied())?;
+        let w = builder.finish(&wtmp, &revision, level)?;
         let new = NewBlocks {
             name: &name,
             locs: &locs,
@@ -704,6 +787,7 @@ pub fn upgrade_hour_with(
             bytes_after: offset,
             wallet_file: Some(w),
             tx: None,
+            recompressed: None,
         }))
     })();
     if !matches!(result, Ok(Some(_))) {
@@ -773,16 +857,317 @@ impl Background {
     }
 }
 
+/// Whether the collector builds the per-day wallet indexes in the background
+/// (`TOKEN_HISTORY_BUILD_WALLET_DAYS=off` turns it off; readers then use
+/// the indexes already there while they stay current, the per-hour path
+/// otherwise).
+pub fn wallet_days_enabled() -> bool {
+    !std::env::var("TOKEN_HISTORY_BUILD_WALLET_DAYS")
+        .is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
+}
+
+/// Days whose 24 hours are stored, newest first.
+fn complete_days(db: &Connection) -> Result<Vec<i64>> {
+    let mut st = db.prepare(
+        "SELECT hour/24 AS d FROM hours WHERE hour >= 0 GROUP BY d HAVING count(*) = 24 ORDER BY d DESC",
+    )?;
+    let days = st
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    Ok(days)
+}
+
+/// What [`wallet_days_step`] last saw of each day: the revisions of its
+/// hours, the inode of its index then (`None`: none written), and when.
+#[derive(Default)]
+pub struct DaysSeen(HashMap<i64, ([u8; 32], Option<u64>, i64)>);
+
+/// A build that wrote nothing is tried again after this long (a
+/// `wallets.t2` rebuilt meanwhile does not change the hours' revisions).
+const DAY_RETRY_MS: i64 = 10 * 60_000;
+
+fn revisions_key(rows: &[(usize, HourRow)]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for (hod, r) in rows {
+        h.update([*hod as u8]);
+        h.update(r.revision());
+    }
+    h.finalize().into()
+}
+
+fn index_ino(dir: &Path, day: i64) -> Option<u64> {
+    fs::metadata(wallet_days::path(dir, day))
+        .ok()
+        .map(|m| std::os::unix::fs::MetadataExt::ino(&m))
+}
+
+/// One step of the per-day wallet indexes (materializer, when caught up):
+/// the newest complete day (24 hours stored) whose index is missing or not
+/// current is built, from its hours' `wallets.t2` directories. Returns
+/// whether one was built or tried. A day already checked for the same
+/// revisions, with the same index file, is not opened again.
+///
+/// The locked step of a build (last check and rename, under the days lock a
+/// seal may wait for) runs on `publisher`, at normal priority.
+pub fn wallet_days_step(
+    dir: &Path,
+    db: &Connection,
+    seen: &mut DaysSeen,
+    publisher: &wallet_days::Publisher,
+) -> Result<bool> {
+    let now = now_ms();
+    for day in complete_days(db)? {
+        let rows = wallet_days::day_rows(db, day)?;
+        if rows.len() < 24 {
+            continue;
+        }
+        let key = revisions_key(&rows);
+        let ino = index_ino(dir, day);
+        if let Some((k, i, at)) = seen.0.get(&day)
+            && *k == key
+            && (ino.is_some() && *i == ino || i.is_none() && now < at + DAY_RETRY_MS)
+        {
+            continue;
+        }
+        if wallet_days::is_current(dir, db, day, &rows) {
+            seen.0.insert(day, (key, ino, now));
+            continue;
+        }
+        let t0 = Instant::now();
+        let built = wallet_days::build_on(dir, db, day, false, publisher);
+        let ino = index_ino(dir, day);
+        match built {
+            Ok(Ok(b)) => {
+                seen.0.insert(day, (key, ino, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_built": wallet_days::day_name(day), "wallets": b.wallets,
+                    "bytes": b.bytes, "seconds": t0.elapsed().as_secs_f64()})
+                );
+            }
+            Ok(Err(why)) => {
+                seen.0.insert(day, (key, None, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_skipped": wallet_days::day_name(day), "why": format!("{why:?}")})
+                );
+            }
+            Err(error) => {
+                seen.0.insert(day, (key, None, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_error": wallet_days::day_name(day), "error": format!("{error:#}")})
+                );
+            }
+        }
+        return Ok(true);
+    }
+    // Days gone from the store.
+    let first = db
+        .query_row("SELECT min(hour) FROM hours", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?
+        .map(|h| h.div_euclid(24));
+    seen.0.retain(|d, _| first.is_some_and(|f| *d >= f));
+    Ok(false)
+}
+
+/// The collector's per-day wallet indexes, one [`wallet_days_step`] at a
+/// time on a thread of its own (lowered CPU and I/O priority, own index
+/// connection), like [`Background`]: started when none runs, never waited for.
+/// The lowered thread never holds the days lock: its locked step runs on a
+/// [`wallet_days::Publisher`] spawned before the priority is lowered
+/// (an unprivileged thread cannot raise its priority back).
+#[derive(Default)]
+pub struct WalletDays {
+    running: Option<std::thread::JoinHandle<DaysSeen>>,
+    seen: DaysSeen,
+}
+impl WalletDays {
+    /// Starts the next step unless one still runs or building is off.
+    pub fn start(&mut self, dir: &Path) -> bool {
+        if !wallet_days_enabled() {
+            return false;
+        }
+        if let Some(h) = self.running.take() {
+            if !h.is_finished() {
+                self.running = Some(h);
+                return false;
+            }
+            self.seen = h.join().unwrap_or_default();
+        }
+        let mut seen = std::mem::take(&mut self.seen);
+        let dir = dir.to_owned();
+        self.running = Some(std::thread::spawn(move || {
+            // At the collector's priority, before this thread lowers its own.
+            let publisher = wallet_days::Publisher::spawn();
+            lower_priority();
+            let step = (|| -> Result<bool> {
+                let publisher = publisher?;
+                let db = Connection::open_with_flags(
+                    dir.join("index.sqlite"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                db.busy_timeout(std::time::Duration::from_secs(60))?;
+                wallet_days_step(&dir, &db, &mut seen, &publisher)
+            })();
+            if let Err(error) = step {
+                eprintln!("{}", json!({"wallet_days_error":format!("{error:#}")}));
+            }
+            seen
+        }));
+        true
+    }
+    /// Waits for the running step, if any (tests).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.seen = h.join().unwrap_or_default();
+        }
+    }
+}
+
+/// `history2 build-wallet-days OUT [--workers N] [--force] [--partial]`: the
+/// per-day wallet indexes of the stored days, beside the collector or not
+/// (index read only, lowered CPU and I/O priority). Newest day first. A day
+/// with a current index is skipped unless `--force`. Without `--partial`,
+/// only days whose 24 hours are stored, each with a current `wallets.t2`;
+/// `--partial` (measurements only) also indexes the hours of an incomplete
+/// day, flagged as partial in the file.
+///
+/// Run as the store's owner (the collector's user) or as root (what it
+/// creates under `days/` is then given to that owner); any other user is
+/// refused ([`wallet_days::check_user`]): the collector must be able to
+/// remove and replace every index.
+pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
+    let started = Instant::now();
+    wallet_days::check_user(dir)?;
+    let workers: usize = a.num("--workers", 2)?;
+    ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
+    let force = a.0.iter().any(|x| x == "--force");
+    let partial = a.0.iter().any(|x| x == "--partial");
+    let db =
+        Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if token_history::thp2::store_id(&db).is_none() || wallet_days::epoch(&db).is_none() {
+        // A store made before store ids or day index epochs (or whose epoch
+        // row was removed): given them (one short write).
+        let rw = Connection::open(dir.join("index.sqlite"))?;
+        rw.busy_timeout(std::time::Duration::from_secs(60))?;
+        rw.execute_batch(token_history::thp2::STORE_ID)?;
+        rw.execute_batch(wallet_days::EPOCH_INIT)?;
+    }
+    let mut days: Vec<i64> = db
+        .prepare("SELECT DISTINCT hour/24 FROM hours WHERE hour >= 0 ORDER BY 1 DESC")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(db);
+    days.reverse();
+    let queue = std::sync::Mutex::new(days);
+    let results = std::sync::Mutex::new(Vec::new());
+    let cpu0 = cpu_seconds();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let publisher = match wallet_days::Publisher::spawn() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        results.lock().unwrap().push((0, Err(anyhow::Error::from(e))));
+                        return;
+                    }
+                };
+                lower_priority();
+                let db = match Connection::open_with_flags(
+                    dir.join("index.sqlite"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        results.lock().unwrap().push((0, Err(anyhow::Error::from(e))));
+                        return;
+                    }
+                };
+                let _ = db.busy_timeout(std::time::Duration::from_secs(60));
+                while let Some(day) = queue.lock().unwrap().pop() {
+                    let t0 = Instant::now();
+                    let r = (|| -> Result<Option<std::result::Result<wallet_days::Built, wallet_days::Skipped>>> {
+                        if !force {
+                            let rows = wallet_days::day_rows(&db, day)?;
+                            if wallet_days::is_current(dir, &db, day, &rows) {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(wallet_days::build_on(dir, &db, day, partial, &publisher)?))
+                    })();
+                    if let Ok(Some(Ok(b))) = &r {
+                        eprintln!(
+                            "{}",
+                            json!({"wallet_day_built": wallet_days::day_name(day), "hours": b.hours,
+                            "partial": b.partial, "uncovered_hours": b.uncovered, "wallets": b.wallets,
+                            "chunks": b.chunks, "bytes": b.bytes, "seconds": t0.elapsed().as_secs_f64()})
+                        );
+                    }
+                    results.lock().unwrap().push((day, r));
+                }
+            });
+        }
+    });
+    let (mut built, mut bytes, mut current, mut skipped, mut failed) =
+        (0, 0u64, 0, Vec::new(), Vec::new());
+    for (day, r) in results.into_inner().unwrap() {
+        match r {
+            Ok(None) => current += 1,
+            Ok(Some(Ok(b))) => {
+                built += 1;
+                bytes += b.bytes;
+            }
+            Ok(Some(Err(why))) => {
+                skipped.push(json!([wallet_days::day_name(day), format!("{why:?}")]))
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_error": wallet_days::day_name(day), "error": format!("{e:#}")})
+                );
+                failed.push(wallet_days::day_name(day));
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({"built": built, "bytes": bytes, "already_current": current, "skipped": skipped,
+        "failed": failed, "seconds": started.elapsed().as_secs_f64(), "cpu_seconds": cpu_seconds() - cpu0})
+    );
+    ensure!(failed.is_empty(), "{} day(s) failed", failed.len());
+    Ok(())
+}
+
+/// CPU time of the process (user + system), seconds.
+fn cpu_seconds() -> f64 {
+    // SAFETY: valid out pointer.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+    t(u.ru_utime) + t(u.ru_stime)
+}
+
 /// One step of the background recompression (materializer, when caught up):
 /// the oldest cold hour not recompressed yet and not failed recently. Returns
 /// whether one was tried. An hour that fails is logged, then skipped for a
 /// while (`failures`), so it neither burns CPU every pass nor holds back the
 /// later hours. Waits for `drop-wallet-tables`: until then the store can go
 /// back to the previous binary, and the disk is busy with `build-wallet-files`.
+///
+/// Holds the `upgrade-hours` lock for the step: while an `upgrade-hours`
+/// runs (it converts cold hours itself, in parallel), the step does nothing,
+/// and an `upgrade-hours` starting meanwhile waits for the step's end. Never
+/// two rewrites of one hour at once.
 pub fn recompress_step(dir: &Path, db: &Connection, failures: &mut Failures) -> Result<bool> {
     if old_tables_present(db)? {
         return Ok(false);
     }
+    let Some(_lock) = try_upgrade_lock(dir)? else {
+        return Ok(false);
+    };
     let now = now_ms();
     let Some(hour) = next_cold_hour(db, now, &|h| failures.skip(h, now))? else {
         return Ok(false);
@@ -837,6 +1222,84 @@ fn writer_locks(dir: &Path) -> Result<Vec<File>> {
         locks.push(f);
     }
     Ok(locks)
+}
+
+/// `history2 split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]`:
+/// the token rows split of a version 1 index
+/// ([`token_history::thp2::split_step`]), run by hand (to its end, or for
+/// `--max-batches` transactions); the materializer otherwise runs it between
+/// seals.
+/// Safe beside the collector and readers (short transactions, each a
+/// readable state). Reports the batches and the longest transaction.
+pub fn split_token_rows(dir: &Path, a: &Args) -> Result<()> {
+    let started = Instant::now();
+    let (max_rows, max_bytes, max_batches) = (
+        a.num("--max-rows", token_history::thp2::SPLIT_ROWS_PER_COMMIT)?,
+        a.num("--max-bytes", token_history::thp2::SPLIT_BYTES_PER_COMMIT)?,
+        a.num("--max-batches", u64::MAX)?,
+    );
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    db.execute_batch("PRAGMA cache_size=-262144")?;
+    let pages = |db: &Connection| -> Result<(i64, i64)> {
+        Ok((
+            db.query_row("PRAGMA page_count", [], |r| r.get(0))?,
+            db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?,
+        ))
+    };
+    let before = pages(&db)?;
+    let t = Instant::now();
+    migrate_index(&db)?;
+    let migrate_seconds = t.elapsed().as_secs_f64();
+    let (mut batches, mut rows, mut bytes, mut longest, mut peak) =
+        (0u64, 0u64, 0u64, 0f64, before.0);
+    // (seconds, rows, bytes, bytes written, last) of the longest transactions.
+    let mut slowest: Vec<(f64, usize, u64, u64, bool)> = Vec::new();
+    // Bytes this process wrote (index and journal): a measure of a
+    // transaction's length that does not depend on the disk's load.
+    let written = || -> u64 {
+        fs::read_to_string("/proc/self/io")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("wchar: ")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+            })
+            .unwrap_or(0)
+    };
+    let (mut most_written, mut total_written) = (0u64, 0u64);
+    while batches < max_batches {
+        let (t, w) = (Instant::now(), written());
+        let b = token_history::thp2::split_step(&db, max_rows, max_bytes)?;
+        let took = t.elapsed().as_secs_f64();
+        let wrote = written() - w;
+        longest = longest.max(took);
+        most_written = most_written.max(wrote);
+        total_written += wrote;
+        slowest.push((took, b.rows, b.bytes, wrote, b.done));
+        slowest.sort_by(|x, y| y.0.total_cmp(&x.0));
+        slowest.truncate(5);
+        if b.done {
+            break;
+        }
+        batches += 1;
+        rows += b.rows as u64;
+        bytes += b.bytes;
+        peak = peak.max(pages(&db)?.0);
+        // Leaves the index to the readers and the collector between two
+        // transactions (see `split_pause`).
+        std::thread::sleep(token_history::thp2::split_pause(t.elapsed()));
+    }
+    let after = pages(&db)?;
+    println!(
+        "{}",
+        json!({"batches": batches, "rows": rows, "bytes": bytes, "migrate_index_seconds": migrate_seconds,
+        "longest_transaction_seconds": longest, "most_bytes_written_by_a_transaction": most_written, "bytes_written": total_written, "pages_before": before.0, "free_pages_before": before.1,
+        "peak_pages": peak, "pages_after": after.0, "free_pages_after": after.1, "slowest": slowest,
+        "seconds": started.elapsed().as_secs_f64()})
+    );
+    Ok(())
 }
 
 /// `history2 recompress OUT [--max-hours N]`: the background recompression
@@ -913,9 +1376,17 @@ pub struct Swept {
     pub deferred: bool,
 }
 
-/// Removes, in every stored hour, the blocks files the index does not name
-/// and older than [`STALE_AFTER_MS`] (left by a rewrite killed before its
-/// commit), when the named one exists. Caller holds the `upgrade-hours` lock.
+/// Removes, in every stored hour, the leftovers of a killed run older than
+/// [`STALE_AFTER_MS`]: temporary files ([`is_temp`]), and the blocks files
+/// the index does not name (left by a rewrite killed before its commit) when
+/// the named one exists. Caller holds the `upgrade-hours` lock, so this also
+/// covers a collector startup sweep deferred by it ([`sweep_hours`]).
+///
+/// The age guard stays for both: `order-hours` and a sealing collector write
+/// temporary files without this lock, and only rewrites (recompression,
+/// `recompress`, `drop-wallet-tables`) are known to take it before writing a
+/// blocks file; a seal or repair of an hour is not shown to, so a fresh
+/// unnamed blocks file is not provably a leftover.
 fn remove_stale_blocks_files(store: &Store) -> Result<u64> {
     let mut removed = 0;
     let hours: Vec<(String, String)> = store
@@ -924,25 +1395,32 @@ fn remove_stale_blocks_files(store: &Store) -> Result<u64> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (name, file) in hours {
-        let hdir = store.directory().join("hours").join(&name);
-        if !hdir.join(&file).exists() {
-            continue; // left to the collector's sweep (relocation)
-        }
-        let Ok(rd) = fs::read_dir(&hdir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if is_blocks_file(&n)
-                && n != file
-                && age_ms(&e.path()) >= STALE_AFTER_MS
-                && fs::remove_file(e.path()).is_ok()
-            {
-                removed += 1;
-            }
-        }
+        removed += remove_stale_in(&store.directory().join("hours").join(&name), &file);
     }
     Ok(removed)
+}
+
+/// [`remove_stale_blocks_files`] for one hour directory whose index row names
+/// `named`.
+fn remove_stale_in(hdir: &Path, named: &str) -> u64 {
+    let named_exists = hdir.join(named).exists();
+    let Ok(rd) = fs::read_dir(hdir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let leftover = if is_temp(&n) {
+            e.file_type().is_ok_and(|t| t.is_file())
+        } else {
+            // Named one missing: left to the collector's sweep (relocation).
+            is_blocks_file(&n) && n != named && named_exists
+        };
+        if leftover && age_ms(&e.path()) >= STALE_AFTER_MS && fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// The lock `upgrade-hours` holds for its whole run.
@@ -957,6 +1435,26 @@ pub fn try_upgrade_lock(dir: &Path) -> Result<Option<File>> {
         .write(true)
         .open(dir.join(UPGRADE_LOCK))?;
     Ok(f.try_lock().is_ok().then_some(f))
+}
+
+/// [`try_upgrade_lock`], retried every second for up to `secs` (a step of
+/// the collector's recompression takes a few minutes at most).
+fn wait_upgrade_lock(dir: &Path, secs: u64) -> Result<Option<File>> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(secs);
+    let mut said = false;
+    loop {
+        if let Some(f) = try_upgrade_lock(dir)? {
+            return Ok(Some(f));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if !said {
+            eprintln!("{}", json!({"waiting_for": UPGRADE_LOCK}));
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Removes what an interruption can leave behind (writer, at startup): the
@@ -1083,6 +1581,32 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
             }
         }
     }
+    // `derived/<hour>/` (written by thp2-derived, which runs beside: only
+    // once stale): the directories of hours gone, and a build left over
+    // (`cols.build.t2` or `summary.t2.building` of a fill stopped while writing).
+    if let Ok(rd) = fs::read_dir(dir.join(token_history::thp2::DERIVED_DIR)) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if hour_id(&n).is_err() || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if !names.contains(n.as_str()) {
+                if age_ms(&e.path()) >= STALE_AFTER_MS && fs::remove_dir_all(e.path()).is_ok() {
+                    out.orphan_dirs += 1;
+                }
+                continue;
+            }
+            for b in [
+                token_history::thp2::DERIVED_BUILDING,
+                token_history::derived_summary::BUILDING,
+            ] {
+                let building = e.path().join(b);
+                if age_ms(&building) >= STALE_AFTER_MS && fs::remove_file(&building).is_ok() {
+                    out.files += 1;
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1142,8 +1666,173 @@ pub fn relocate_blocks(dir: &Path, db: &Connection, hour: i64, file: &str) -> Re
         "UPDATE hours SET data_bytes=?2, blocks_file=?3 WHERE hour=?1",
         params![hour, data.len() as u64, file],
     )?;
+    // The file found has the hour's block sizes, which does not prove it
+    // has its rows: the row stats are unknown again (`fill-hour-bounds`
+    // reads them from this file).
+    if token_history::hour_bounds::has_columns(&t)? {
+        t.execute(
+            "UPDATE hours SET ts_min=NULL, ts_max=NULL, norm_skips=NULL WHERE hour=?1",
+            [hour],
+        )?;
+    }
     t.commit()?;
+    // The file found need not hold the rows the derived columns were read
+    // from: thp2-derived derives them again from it.
+    token_history::thp2::remove_derived(dir, &row.name);
     Ok(true)
+}
+
+/// `history2 fill-hour-bounds OUT [--workers N] [--max-hours N]`: the row
+/// stats (`ts_min`, `ts_max`, `norm_skips`) of the hours that lack them
+/// (sealed before they existed, or by an older writer), newest first, as the
+/// collector's background thread does ([`BoundsFill`]). Beside the collector
+/// and readers: blocks read outside any transaction, at lowered CPU and I/O
+/// priority, one short write per hour (written only if the hour did not
+/// change while read), a pause after each. Reports the longest transaction.
+pub fn fill_hour_bounds(dir: &Path, a: &Args) -> Result<()> {
+    use token_history::hour_bounds::{self, Fill};
+    let started = Instant::now();
+    let workers: usize = a.num("--workers", 1)?;
+    ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
+    let max: usize = a.num("--max-hours", usize::MAX)?;
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    hour_bounds::ensure_columns(&db)?;
+    let mut todo = hour_bounds::pending(&db)?;
+    drop(db);
+    todo.truncate(max);
+    let next_i = AtomicUsize::new(0);
+    let next = || todo.get(next_i.fetch_add(1, Ordering::SeqCst)).copied();
+    let log = |h: i64, r: &Result<Fill>, s: f64, commit: f64| match r {
+        Ok(Fill::Written(st)) => eprintln!(
+            "{}",
+            json!({"hour_bounds": hour_name(h * HOUR_MS), "ts_min": st.bounds.map(|b| b.0),
+            "ts_max": st.bounds.map(|b| b.1), "norm_skips": st.norm_skips, "seconds": s,
+            "transaction_seconds": commit})
+        ),
+        Ok(other) => eprintln!(
+            "{}",
+            json!({"hour_bounds": hour_name(h * HOUR_MS), "skipped": format!("{other:?}")})
+        ),
+        Err(e) => eprintln!(
+            "{}",
+            json!({"hour_bounds_error": hour_name(h * HOUR_MS), "error": format!("{e:#}")})
+        ),
+    };
+    let runs = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    lower_priority();
+                    hour_bounds::fill_hours(dir, &next, &log)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| anyhow::anyhow!("worker panicked"))?)
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut total = hour_bounds::FillRun::default();
+    for r in runs {
+        total.written += r.written;
+        total.known += r.known;
+        total.changed += r.changed;
+        total.without_bounds += r.without_bounds;
+        total.failed.extend(r.failed);
+        total.longest_commit_s = total.longest_commit_s.max(r.longest_commit_s);
+    }
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    println!(
+        "{}",
+        json!({"hours": todo.len(), "written": total.written, "already_known": total.known,
+        "changed_during_read": total.changed, "without_bounds": total.without_bounds,
+        "failed": total.failed, "longest_transaction_seconds": total.longest_commit_s,
+        "hours_remaining": hour_bounds::pending(&db)?.len(),
+        "seconds": started.elapsed().as_secs_f64()})
+    );
+    Ok(())
+}
+
+/// The collector's fill of the hours' row stats ([`fill_hour_bounds`]), on a
+/// thread of its own (lowered priority, own connections), started by the
+/// sealing loop when it has nothing to seal and never waited for. Off with
+/// `HISTORY2_FILL_HOUR_BOUNDS=0`. An hour that fails waits as a failed
+/// recompression does ([`Failures`]).
+#[derive(Default)]
+pub struct BoundsFill {
+    running: Option<std::thread::JoinHandle<Failures>>,
+    failures: Failures,
+}
+impl BoundsFill {
+    pub fn enabled() -> bool {
+        std::env::var("HISTORY2_FILL_HOUR_BOUNDS").map_or(true, |v| v != "0")
+    }
+    /// Starts a pass over the hours without stats unless one still runs;
+    /// returns whether it did.
+    pub fn start(&mut self, dir: &Path) -> bool {
+        if let Some(h) = self.running.take() {
+            if !h.is_finished() {
+                self.running = Some(h);
+                return false;
+            }
+            self.failures = h.join().unwrap_or_default();
+        }
+        let mut failures = std::mem::take(&mut self.failures);
+        let dir = dir.to_owned();
+        self.running = Some(std::thread::spawn(move || {
+            lower_priority();
+            let pass = (|| -> Result<()> {
+                let db = Connection::open(dir.join("index.sqlite"))?;
+                db.busy_timeout(std::time::Duration::from_secs(60))?;
+                let now = now_ms();
+                let todo: Vec<i64> = token_history::hour_bounds::pending(&db)?
+                    .into_iter()
+                    .filter(|h| !failures.skip(*h, now))
+                    .collect();
+                drop(db);
+                if todo.is_empty() {
+                    return Ok(());
+                }
+                let i = AtomicUsize::new(0);
+                let failed = Mutex::new(Vec::new());
+                let run = token_history::hour_bounds::fill_hours(
+                    &dir,
+                    &|| todo.get(i.fetch_add(1, Ordering::SeqCst)).copied(),
+                    &|h, r, s, _| {
+                        if let Err(e) = r {
+                            failed.lock().unwrap().push(h);
+                            eprintln!(
+                                "{}",
+                                json!({"hour_bounds_error": hour_name(h * HOUR_MS), "error": format!("{e:#}"), "seconds": s})
+                            );
+                        }
+                    },
+                )?;
+                for h in failed.into_inner().unwrap() {
+                    failures.record(h, now_ms());
+                }
+                eprintln!(
+                    "{}",
+                    json!({"hour_bounds_filled": run.written, "changed_during_read": run.changed,
+                    "failed": run.failed.len(), "longest_transaction_seconds": run.longest_commit_s})
+                );
+                Ok(())
+            })();
+            if let Err(error) = pass {
+                eprintln!("{}", json!({"hour_bounds_error": format!("{error:#}")}));
+            }
+            failures
+        }));
+        true
+    }
+    /// Waits for the running pass, if any (tests).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.failures = h.join().unwrap_or_default();
+        }
+    }
 }
 
 /// Work directory of `names-from-archives` under `tmp/` (its default).
@@ -1406,5 +2095,48 @@ pub fn drop_wallet_tables_with(
             cleanup();
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_stale_in_takes_old_leftovers_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let h = dir.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let mk = |n: &str, aged: bool| -> Result<()> {
+            fs::write(h.join(n), b"x")?;
+            if aged {
+                File::options()
+                    .write(true)
+                    .open(h.join(n))?
+                    .set_modified(old)?;
+            }
+            Ok(())
+        };
+        mk("blocks.t2", true)?; // named by the index
+        mk("wallets.recompress.t2", true)?;
+        mk("order.t2.tmp", true)?;
+        mk("tx.t2.tmp", false)?; // fresh: may be in flight
+        mk("wallets.t2", true)?; // live
+        mk("blocks.cold.t2", true)?; // old rewrite, not named
+        mk("blocks.new.t2", false)?; // fresh, not named
+        assert_eq!(remove_stale_in(h, "blocks.t2"), 3);
+        let mut left: Vec<String> = fs::read_dir(h)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            ["blocks.new.t2", "blocks.t2", "tx.t2.tmp", "wallets.t2"]
+        );
+        // Named file missing: unnamed blocks files stay for relocation.
+        fs::remove_file(h.join("blocks.t2"))?;
+        mk("blocks.cold.t2", true)?;
+        assert_eq!(remove_stale_in(h, "blocks.t2"), 0);
+        Ok(())
     }
 }

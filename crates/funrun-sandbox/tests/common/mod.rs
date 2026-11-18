@@ -30,6 +30,8 @@ pub struct Fake {
     thread: Option<JoinHandle<std::io::Result<()>>>,
     child: Option<Child>,
     next: u64,
+    /// `ReadWait` frames received, in order (skipped by [`Self::recv`]).
+    pub read_waits: Vec<(String, u64)>,
 }
 
 pub struct Ran {
@@ -68,6 +70,8 @@ pub fn default_answer(op: &HostOp) -> Result<Value, OpError> {
             code: "state_missing".into(),
             message: "no such key".into(),
         }),
+        // All of the execution's cap (`ExecLimits::compute_ms`).
+        HostOp::ComputeAllowance => Ok(serde_json::json!({"ms": u64::MAX})),
         _ => Ok(Value::Null),
     }
 }
@@ -78,22 +82,41 @@ impl Fake {
     }
 
     pub fn with_reader(history: Arc<dyn HistoryReader>, workers: usize) -> Self {
+        Self::with_config(
+            history,
+            SandboxConfig {
+                workers,
+                ..SandboxConfig::default()
+            },
+        )
+    }
+
+    pub fn with_config(history: Arc<dyn HistoryReader>, config: SandboxConfig) -> Self {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let config = SandboxConfig {
-            workers,
-            ..SandboxConfig::default()
-        };
         let thread = std::thread::spawn(move || funrun_sandbox::serve(theirs, history, config));
         Self::ready(ours, Some(thread), None)
     }
 
     /// Spawns the real binary on one end of a socket pair (fd 3).
     pub fn process(args: &[&str]) -> Self {
+        Self::process_with(args, None)
+    }
+
+    /// [`Self::process`] with only `env` for environment (as funrun spawns
+    /// its sandboxes: cleared, then its forwarded variables).
+    pub fn process_env(args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::process_with(args, Some(env))
+    }
+
+    fn process_with(args: &[&str], env: Option<&[(&str, &str)]>) -> Self {
         use std::os::unix::process::CommandExt;
         let (ours, theirs) = UnixStream::pair().unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
         let mut command = Command::new(env!("CARGO_BIN_EXE_funrun-sandbox"));
         command.arg("--fd").arg("3").args(args);
+        if let Some(env) = env {
+            command.env_clear().envs(env.iter().copied());
+        }
         // SAFETY: dup2 is async-signal-safe.
         unsafe {
             command.pre_exec(move || {
@@ -123,6 +146,7 @@ impl Fake {
             thread,
             child,
             next: 0,
+            read_waits: Vec::new(),
         };
         match fake.recv() {
             Some(FromSandbox::Ready { pid, isolation }) => {
@@ -138,8 +162,16 @@ impl Fake {
         write_frame(&mut self.stream, message).unwrap();
     }
 
+    /// The next frame but `ReadWait`s (kept in `read_waits`).
     pub fn recv(&mut self) -> Option<FromSandbox> {
-        read_frame(&mut self.stream).unwrap()
+        loop {
+            match read_frame(&mut self.stream).unwrap() {
+                Some(FromSandbox::ReadWait { exec, wait_ms, .. }) => {
+                    self.read_waits.push((exec, wait_ms))
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn load(&mut self, hash: &str, code: &str) -> Result<Manifest, Failure> {
@@ -181,7 +213,7 @@ impl Fake {
 
     pub fn start(&mut self, request: RunRequest) -> String {
         let id = request.execution.id.clone();
-        self.send(&ToSandbox::Run(request));
+        self.send(&ToSandbox::Run(Box::new(request)));
         id
     }
 
@@ -217,6 +249,8 @@ impl Fake {
                         ops,
                     };
                 }
+                // A long ctx.compute call reports its usage as it goes.
+                Some(FromSandbox::Progress { exec: e, .. }) => assert_eq!(e, exec),
                 other => panic!("unexpected frame {other:?}"),
             }
         }

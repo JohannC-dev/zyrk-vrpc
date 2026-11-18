@@ -146,6 +146,8 @@ fn run(args: Args) -> std::io::Result<()> {
         )),
         None => None,
     };
+    // Before Landlock, which refuses to open `/proc/self` afterwards.
+    funrun_sandbox::headroom::open_probe();
     let mut report = if args.isolation {
         Some(isolation::before_threads(&Isolation {
             history_dir: args.history_dir.clone(),
@@ -153,7 +155,12 @@ fn run(args: Args) -> std::io::Result<()> {
             netns: args.netns,
             address_space_bytes: args.address_space,
             open_files: args.open_files,
-            keep_fds: stream.iter().map(|s| s.as_raw_fd()).collect(),
+            // The memory probe is kept open like the socket.
+            keep_fds: stream
+                .iter()
+                .map(|s| s.as_raw_fd())
+                .chain(funrun_sandbox::headroom::probe_fd())
+                .collect(),
         })?)
     } else {
         None

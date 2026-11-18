@@ -7,7 +7,7 @@ use super::{
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
     order::{self, OrderFile, RowOrder},
-    thp2::{Store, parse_entries},
+    thp2::{Store, TokenCol, TokenLayout, TokenPlace, in_read_tx, parse_entries},
     token_meta, wallet_trades,
 };
 use anyhow::{Context, Result, bail};
@@ -64,8 +64,10 @@ fn limit(p: &Params) -> Result<usize> {
     }
     Ok(n as usize)
 }
+/// Wall time a bounded read may take ([`check_work`]).
+const WORK_TIME: Duration = Duration::from_secs(5);
 pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
-    if start.elapsed() > Duration::from_secs(5) || blocks > 4096 {
+    if start.elapsed() > WORK_TIME || blocks > 4096 {
         bail!(api_err(
             429,
             "query_work_limit",
@@ -74,6 +76,87 @@ pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
     }
     Ok(())
 }
+/// Read-ahead a volume search may do at most (pages of 4 KiB: 1 GiB).
+const SEARCH_AHEAD_PAGES: usize = 262_144;
+/// Wall time a volume search may take at most, read-ahead waits included.
+/// Kept near [`WORK_TIME`]: the index is in `journal_mode=DELETE`, so the
+/// read transaction held this long stalls the collector's commit, and new
+/// readers behind it.
+const SEARCH_WALL_TIME: Duration = Duration::from_secs(6);
+
+/// The work limit of a volume search. The [`WORK_TIME`] of [`check_work`]
+/// counts the search's own work (SQLite, decoding, summing; cache misses
+/// SQLite still waits for included) but not the time it waits for its
+/// read-ahead ([`crate::btree`]), whose reads are bounded instead: at most
+/// [`SEARCH_AHEAD_PAGES`] pages, through the process-wide read queue (its
+/// depth shared fairly with the other readers). [`SEARCH_WALL_TIME`] bounds
+/// the whole request (the read transaction it holds) all the same. A cold
+/// disk then costs the server bounded, overlapped reads instead of failing
+/// the request: the same window answers cold or warm.
+struct SearchBudget {
+    start: Instant,
+    /// Time spent waiting for read-ahead, in nanoseconds.
+    waited: std::sync::atomic::AtomicU64,
+    /// When the wait under way began (nanoseconds after `start`, plus 1;
+    /// 0: none), so that a wait counts while it lasts.
+    waiting: std::sync::atomic::AtomicU64,
+    /// Pages read ahead.
+    pages: std::sync::atomic::AtomicUsize,
+}
+impl SearchBudget {
+    fn new() -> SearchBudget {
+        SearchBudget {
+            start: Instant::now(),
+            waited: 0.into(),
+            waiting: 0.into(),
+            pages: 0.into(),
+        }
+    }
+    fn waited(&self, now: Duration) -> Duration {
+        let since = self.waiting.load(std::sync::atomic::Ordering::Relaxed);
+        let current = if since == 0 {
+            Duration::ZERO
+        } else {
+            now.saturating_sub(Duration::from_nanos(since - 1))
+        };
+        Duration::from_nanos(self.waited.load(std::sync::atomic::Ordering::Relaxed)) + current
+    }
+    /// 429 `query_work_limit` once over either limit.
+    fn check(&self) -> Result<()> {
+        let all = self.start.elapsed();
+        if all.saturating_sub(self.waited(all)) > WORK_TIME || all > SEARCH_WALL_TIME {
+            bail!(api_err(
+                429,
+                "query_work_limit",
+                json!({"hint":"narrow the window"})
+            ));
+        }
+        Ok(())
+    }
+    /// Whether read-ahead must stop: its pages spent, or the request over.
+    fn ahead_over(&self) -> bool {
+        self.pages.load(std::sync::atomic::Ordering::Relaxed) >= SEARCH_AHEAD_PAGES
+            || self.check().is_err()
+    }
+    /// Runs read-ahead `f` (the pages it read) as time waited.
+    fn wait_ahead(&self, f: impl FnOnce() -> usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = self.start.elapsed();
+        self.waiting.store(t.as_nanos() as u64 + 1, Relaxed);
+        self.ahead(f);
+        let took = self.start.elapsed().saturating_sub(t);
+        self.waited.fetch_add(took.as_nanos() as u64, Relaxed);
+        self.waiting.store(0, Relaxed);
+    }
+    /// Counts the pages of read-ahead `f`.
+    fn ahead(&self, f: impl FnOnce() -> usize) {
+        if !self.ahead_over() {
+            self.pages
+                .fetch_add(f(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn bounds(s: &Store) -> (i64, i64) {
     (
         s.hours.keys().min().map_or(0, |h| h * HOUR),
@@ -112,6 +195,31 @@ pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
 /// Sealed hours plus the indexed open hours. `sealedUntilMs` keeps its meaning;
 /// `liveUntilMs` is the reception time up to which open hours are indexed.
 pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> Result<Value> {
+    coverage_with_gaps(s, live, since, until, stored_gaps(s, since, until)?)
+}
+/// The collection gaps of the index that intersect `[since, until)` (table
+/// `gaps`, when it exists), as `coverage_live` reports them: a function of
+/// the index alone, which a reader may keep while the index does not change.
+pub fn stored_gaps(s: &Store, since: i64, until: i64) -> Result<Vec<Value>> {
+    let has: bool = s.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        return Ok(Vec::new());
+    }
+    Ok(s.db.prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms<?2 AND to_ms>?1 ORDER BY from_ms")?
+        .query_map([since,until],|r|Ok(json!({"fromMs":r.get::<_,i64>(0)?,"toMs":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?)
+}
+/// [`coverage_live`] with the window's [`stored_gaps`] already read.
+pub fn coverage_with_gaps(
+    s: &Store,
+    live: &LiveCoverage,
+    since: i64,
+    until: i64,
+    stored: Vec<Value>,
+) -> Result<Value> {
     let (mut available_from, end) = bounds(s);
     if s.hours.is_empty()
         && let Some(h) = live.hours.first()
@@ -126,16 +234,7 @@ pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> 
     } else {
         available_from
     };
-    let mut gaps = Vec::new();
-    let has: bool = s.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has {
-        gaps=s.db.prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms<?2 AND to_ms>?1 ORDER BY from_ms")?
-            .query_map([since,until],|r|Ok(json!({"fromMs":r.get::<_,i64>(0)?,"toMs":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
-    }
+    let mut gaps = stored;
     // Absence of an hour is not evidence of zero trades.
     let mut h = since.max(horizon).div_euclid(HOUR);
     let expected_end = if managed { now_ms() } else { end };
@@ -212,6 +311,11 @@ fn parse_cursor(p: &Params) -> Result<Option<Value>> {
 pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
+}
+/// [`generation`] of a content revision (`thp2::content_revision`).
+pub(super) fn generation_of(revision: &[u8; 32]) -> String {
+    let raw: String = revision.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{:x}", Sha256::digest(raw))[..16].into()
 }
 /// What else than its rows a prepared replay hour depends on: its current
 /// `order.t2` (chain or provider order) and `tx.t2`, each as its size and
@@ -392,7 +496,7 @@ enum Source {
 }
 
 /// Sealed hours a page reads, around the window (rows can sit in a provider
-/// hour file next to their timestamp's hour): a token's from `token_days`,
+/// hour file next to their timestamp's hour): a token's from its token rows,
 /// a wallet's are every stored hour of those days, probed in `wallets.t2`.
 fn sealed_sources(
     s: &Store,
@@ -412,7 +516,7 @@ fn sealed_sources(
         return Ok(out);
     }
     if let Some(id) = s.id(key)? {
-        for (day, data) in s.token_days(id, "blocks", first_day, last_day)? {
+        for (day, data) in s.token_days(id, TokenCol::Blocks, first_day, last_day)? {
             for e in parse_entries(&data, 4)? {
                 // Only stored hours (a whole-day row lists every hour of it).
                 if !s.hours.contains_key(&(day * 24 + e[0] as i64)) {
@@ -989,19 +1093,10 @@ fn page(
         "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
-/// Every operation and pool event of one sealed hour file for a replay, of
-/// the listed tokens (`None`: every token), whatever its timestamp (the
-/// replay filters its window when merging), handed to `sink` with its page
-/// key, block by block (unsorted). Returns whether the hour has a current
-/// `order.t2` (keys in chain order; provider order otherwise) and the
-/// operations rejected by normalization.
-pub(super) fn replay_hour(
-    s: &mut Store,
-    hour: i64,
-    mints: Option<&HashSet<String>>,
-    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
-) -> Result<(bool, u64)> {
-    let blocks: BTreeSet<u32> = match mints {
+/// Blocks of one sealed hour a replay reads: the postings of the listed
+/// tokens (`None`: every block).
+fn replay_blocks(s: &Store, hour: i64, mints: Option<&HashSet<String>>) -> Result<BTreeSet<u32>> {
+    Ok(match mints {
         Some(set) => {
             // The postings of this hour (its own day range).
             let mut b = BTreeSet::new();
@@ -1021,16 +1116,18 @@ pub(super) fn replay_hour(
                 })?;
             (0..n).collect()
         }
-    };
-    let (since, until) = (i64::MIN, i64::MAX);
+    })
+}
+
+fn replay_scan<'a>(s: &Store, hour: i64, mints: Option<&'a HashSet<String>>) -> Result<Scan<'a>> {
     let order = HourOrder::open(s, hour)?;
     let ordered = order.is_some();
-    let mut scan = Scan {
+    Ok(Scan {
         key: "",
         wallet: false,
         buys: false,
-        since,
-        until,
+        since: i64::MIN,
+        until: i64::MAX,
         after: None,
         order,
         tx: HourTx::open(s, hour)?,
@@ -1041,7 +1138,61 @@ pub(super) fn replay_hour(
         trades: Vec::new(),
         replay: true,
         mints,
+    })
+}
+
+/// Every operation and pool event of one sealed hour file for a replay, of
+/// the listed tokens (`None`: every token), whatever its timestamp (the
+/// replay filters its window when merging), handed to `sink` with its page
+/// key, block by block (unsorted). Returns whether the hour has a current
+/// `order.t2` (keys in chain order; provider order otherwise) and the
+/// operations rejected by normalization.
+///
+/// The hour is planned first (postings, `order.t2`, `tx.t2`, block
+/// locations in one query, files opened), then `s`'s read snapshot ends:
+/// what is read after is the planned files, whatever the index becomes.
+/// Blocks are read in bounded groups ([`Store::read_blocks`]).
+pub(super) fn replay_hour(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks: Vec<u32> = replay_blocks(s, hour, mints)?.into_iter().collect();
+    let files = match blocks.is_empty() {
+        true => None,
+        false => Some(s.hour_blocks(hour)?),
     };
+    let mut scan = replay_scan(s, hour, mints)?;
+    s.end_snapshot()?;
+    let ordered = scan.order.is_some();
+    let mut selected = BTreeMap::new();
+    if let Some(files) = &files {
+        s.read_blocks(files, &blocks, &mut |block, rows| {
+            for (pos, row) in rows.iter().enumerate() {
+                scan.row(row, hour, (block, pos as u32), &mut selected)?;
+            }
+            for (k, v) in std::mem::take(&mut selected) {
+                sink(k, v)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok((ordered, scan.skipped))
+}
+
+/// [`replay_hour`] reading as before: one query and one read per block, the
+/// snapshot held. Kept to check the grouped reads against (tests,
+/// `replay_prep` and `replay_cost` examples).
+pub(super) fn replay_hour_legacy(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks = replay_blocks(s, hour, mints)?;
+    let mut scan = replay_scan(s, hour, mints)?;
+    let ordered = scan.order.is_some();
     let mut selected = BTreeMap::new();
     for block in blocks {
         for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
@@ -1081,6 +1232,52 @@ pub fn wallet_operations_live(
     p: &Params,
 ) -> Result<Value> {
     page(s, Some(o), OperationScope::WalletOperations(wallet), p)
+}
+
+/// `(quote mint, buys, sells)` of a token's curves (sealed ones in
+/// `[since, until)`, open ones whole), most trades first, then by mint.
+fn quote_trades(
+    sealed: &[Curves],
+    open: &[Curves],
+    since: i64,
+    until: i64,
+) -> Vec<(String, u64, u64)> {
+    let mut by: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let windows = sealed
+        .iter()
+        .map(|c| (c, since, until))
+        .chain(open.iter().map(|c| (c, i64::MIN, i64::MAX)));
+    for (c, since, until) in windows {
+        for ((_, q), series) in &c.series {
+            let e = by.entry(q.as_str()).or_default();
+            for (&m, k) in &series.minutes {
+                // Minutes `Volume::add` rejects are not counted here either.
+                if k.buy_quote < 0 || k.sell_quote < 0 {
+                    continue;
+                }
+                if (since..until).contains(&((m as i64) * 60_000)) {
+                    e.0 += k.buys;
+                    e.1 += k.sells;
+                }
+            }
+        }
+    }
+    let mut v: Vec<(String, u64, u64)> = by
+        .into_iter()
+        .filter(|(_, (b, s))| b + s > 0)
+        .map(|(q, (b, s))| (q.to_owned(), b, s))
+        .collect();
+    v.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// `quote=auto` of `/totals`: SOL when the token has SOL trades (or none at
+/// all), else its quote with the most trades.
+fn auto_quote(quotes: &[(String, u64, u64)]) -> String {
+    match quotes.first() {
+        Some((q, _, _)) if !quotes.iter().any(|x| x.0 == SOL_MINT) => q.clone(),
+        _ => SOL_MINT.to_owned(),
+    }
 }
 
 #[derive(Default)]
@@ -1124,6 +1321,275 @@ impl Volume {
         self.buy.checked_add(self.sell).context("volume overflow")
     }
 }
+/// Token rows a batch of lookups reads at once.
+const ROWS_PER_BATCH: usize = 2048;
+/// Pages one read-ahead of a batch (or of a day's keys) reads at most.
+const PREFETCH_PAGES: usize = 16_384;
+
+/// The token rows of a volume search, in one read transaction: the keys of
+/// a day read from a day index, then the rows looked up by key a batch at a
+/// time, in key order. Before SQLite reads them, the pages of each step are
+/// read overlapped ([`crate::btree`], through the process-wide read queue):
+/// on a cold disk the lookups then wait on the disk once per batch level
+/// instead of once per page. Only a read-ahead: SQLite reads every row.
+struct RowReader<'a> {
+    s: &'a Store,
+    budget: &'a SearchBudget,
+    /// `index.sqlite`, when it is the file the connection reads.
+    file: Option<std::fs::File>,
+    /// Root page of each token table and day index.
+    roots: HashMap<String, u32>,
+    keys: Vec<crate::thp2::TokenKey>,
+}
+impl<'a> RowReader<'a> {
+    fn new(s: &'a Store, budget: &'a SearchBudget) -> Result<RowReader<'a>> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open(s.directory().join("index.sqlite"))
+            .ok()
+            .filter(|f| f.metadata().is_ok_and(|m| m.ino() == s.index_ino));
+        let roots = s
+            .db
+            .prepare_cached("SELECT name,rootpage FROM sqlite_schema WHERE name IN ('token_days','token_days_day','token_days_v1','token_blocks','token_blocks_day','token_curves')")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(RowReader {
+            s,
+            budget,
+            file,
+            roots,
+            keys: Vec::new(),
+        })
+    }
+    fn tree(&self, name: &str) -> Option<(&std::fs::File, u32)> {
+        Some((self.file.as_ref()?, *self.roots.get(name)?))
+    }
+    /// `(mint, hod)` of the rows of `day` in `place` of an hour in `lo..=hi`
+    /// or of the whole day (`hod = -1`), in key order: the day index alone
+    /// (it holds the whole key), no row read.
+    fn keys(&self, place: &TokenPlace, day: i64, lo: i64, hi: i64) -> Result<Vec<(u32, i64)>> {
+        if let Some((f, root)) = self.tree(place.day_index) {
+            self.budget.wait_ahead(|| {
+                crate::btree::prefetch_range(
+                    f,
+                    root,
+                    (day, i64::MIN),
+                    (day, i64::MAX),
+                    PREFETCH_PAGES,
+                    &|| self.budget.ahead_over(),
+                )
+                .unwrap_or(0)
+            });
+        }
+        Ok(self
+            .s
+            .db
+            .prepare_cached(&format!(
+                "SELECT mint,hod FROM {} WHERE day=?1 AND (hod BETWEEN ?2 AND ?3 OR hod=-1) ORDER BY mint,hod",
+                place.blocks
+            ))?
+            .query_map(params![day, lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+    fn push(&mut self, key: crate::thp2::TokenKey) {
+        self.keys.push(key);
+    }
+    /// Reads the rows pushed (of `place`) and gives `add` the curves of
+    /// each: with `hours`, of the rows with entries in those hours (their
+    /// blocks read first); without, of every row (a missing curves row is
+    /// no row, as a join of the two tables reads it).
+    fn flush(
+        &mut self,
+        place: &TokenPlace,
+        hours: Option<std::ops::Range<i64>>,
+        add: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let keys = std::mem::take(&mut self.keys);
+        let mut blocks = self.s.db.prepare_cached(&format!(
+            "SELECT blocks FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+            place.blocks
+        ))?;
+        let mut curves = self.s.db.prepare_cached(&format!(
+            "SELECT curves FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+            place.curves
+        ))?;
+        let mut tables = vec![place.curves];
+        if hours.is_some() && place.blocks != place.curves {
+            tables.push(place.blocks);
+        }
+        let roots: Vec<u32> = tables
+            .iter()
+            .filter_map(|t| self.roots.get(*t).copied())
+            .collect();
+        let (file, budget) = (self.file.as_ref(), self.budget);
+        // The pages of a batch, read ahead (a hint: errors ignored): how many.
+        let ahead = |batch: &[crate::thp2::TokenKey]| -> usize {
+            let Some(f) = file else { return 0 };
+            let wide: Vec<(i64, i64, i64)> =
+                batch.iter().map(|&(m, d, h)| (m as i64, d, h)).collect();
+            roots
+                .iter()
+                .map(|&root| {
+                    crate::btree::prefetch_lookups(f, root, &wide, PREFETCH_PAGES, &|| {
+                        budget.ahead_over()
+                    })
+                    .unwrap_or(0)
+                })
+                .sum()
+        };
+        let batches: Vec<&[crate::thp2::TokenKey]> = keys.chunks(ROWS_PER_BATCH).collect();
+        if let Some(b) = batches.first() {
+            budget.wait_ahead(|| ahead(b));
+        }
+        // Each batch is read while the next one's pages are read ahead on
+        // a thread of this search (inline when none can start).
+        std::thread::scope(|scope| -> Result<()> {
+            for (i, batch) in batches.iter().enumerate() {
+                budget.check()?;
+                let next = batches.get(i + 1).copied();
+                let running = next.and_then(|b| {
+                    std::thread::Builder::new()
+                        .name("volume-ahead".into())
+                        .spawn_scoped(scope, move || budget.ahead(|| ahead(b)))
+                        .ok()
+                });
+                for &(mint, day, hod) in *batch {
+                    budget.check()?;
+                    if let Some(hours) = &hours {
+                        let b: Vec<u8> = blocks.query_row(params![mint, day, hod], |r| r.get(0))?;
+                        let active = parse_entries(&b, 4)?
+                            .iter()
+                            .any(|e| hours.contains(&(day * 24 + e[0] as i64)));
+                        if active {
+                            let data: Vec<u8> =
+                                curves.query_row(params![mint, day, hod], |r| r.get(0))?;
+                            add(mint, &data)?;
+                        }
+                    } else if let Some(data) = curves
+                        .query_row(params![mint, day, hod], |r| r.get::<_, Vec<u8>>(0))
+                        .optional()?
+                    {
+                        add(mint, &data)?;
+                    }
+                }
+                // What the next batch's read-ahead still has to read is
+                // waited for.
+                match (running, next) {
+                    (Some(h), _) => budget.wait_ahead(|| {
+                        let _ = h.join();
+                        0
+                    }),
+                    (None, Some(b)) => budget.wait_ahead(|| ahead(b)),
+                    (None, None) => {}
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A token of a search not named yet: its id in the index, or its
+/// address's key (`history::address_key`, from an hour's summary).
+#[derive(Debug)]
+enum Unnamed {
+    Id(u32),
+    Key(Vec<u8>),
+}
+type Name = Result<String, Unnamed>;
+
+/// Reads, in one overlapped batch, the addresses of the tokens of `kept`
+/// whose amount passes `which`.
+fn resolve(
+    s: &Store,
+    kept: &mut [(i128, Name, Volume)],
+    which: impl Fn(i128) -> bool,
+) -> Result<()> {
+    let ids: Vec<u32> = kept
+        .iter()
+        .filter(|k| which(k.0))
+        .filter_map(|k| match &k.1 {
+            Err(Unnamed::Id(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let names: HashMap<u32, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        s.addresses(&ids)?.into_iter().collect()
+    };
+    for k in kept.iter_mut().filter(|k| which(k.0)) {
+        match &k.1 {
+            Err(Unnamed::Id(id)) => k.1 = Ok(names.get(id).context("token address")?.clone()),
+            Err(Unnamed::Key(key)) => k.1 = Ok(key_text(key)?),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The address of a key (`history::address_key`).
+fn key_text(key: &[u8]) -> Result<String> {
+    Ok(if key.len() == 32 {
+        bs58::encode(key).into_string()
+    } else {
+        String::from_utf8(key.to_vec())?
+    })
+}
+
+impl Volume {
+    /// The minutes of `[since, until)` of an hour's summary of a token in
+    /// `quote` (its key), and its rejected operations, as [`Volume::add`]
+    /// adds them from the token's row.
+    fn add_summary(
+        &mut self,
+        t: &crate::derived_summary::Token,
+        quote: &[u8],
+        since: i64,
+        until: i64,
+    ) -> Result<()> {
+        self.skipped += t.skipped;
+        for (q, minutes) in &t.quotes {
+            if q.as_slice() != quote {
+                continue;
+            }
+            for m in minutes {
+                let at = (m.minute as i64) * 60_000;
+                if at < since || at >= until {
+                    continue;
+                }
+                self.buy = self
+                    .buy
+                    .checked_add(m.buy_quote)
+                    .context("volume overflow")?;
+                self.sell = self
+                    .sell
+                    .checked_add(m.sell_quote)
+                    .context("volume overflow")?;
+                self.buys += m.buys;
+                self.sells += m.sells;
+            }
+        }
+        Ok(())
+    }
+    fn merge(&mut self, v: Volume) -> Result<()> {
+        self.buy = self.buy.checked_add(v.buy).context("volume overflow")?;
+        self.sell = self.sell.checked_add(v.sell).context("volume overflow")?;
+        self.buys += v.buys;
+        self.sells += v.sells;
+        self.skipped += v.skipped;
+        Ok(())
+    }
+}
+
+/// Hours of a search read from their summaries (`derived_summary`) so far
+/// (measurement and tests).
+pub static SUMMARY_HOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `TOKEN_HISTORY_DERIVED_READS=off`: searches and `/totals` read the
+/// index and blocks only.
+fn summaries_on() -> bool {
+    !std::env::var("TOKEN_HISTORY_DERIVED_READS")
+        .is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
+}
+
 fn scaled(s: &str) -> Result<i128> {
     let bad = || api_err(400, "invalid_amount", json!({"value":s}));
     let (v, scale) = dec(&Value::String(s.into())).ok_or_else(bad)?;
@@ -1132,6 +1598,28 @@ fn scaled(s: &str) -> Result<i128> {
     }
     v.checked_mul(10i128.pow(AGG_SCALE - scale)).ok_or_else(bad)
 }
+/// Work of the last volume search of the calling thread (measurement only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchWork {
+    /// Token rows the scan returned (before the visibility check).
+    pub rows_scanned: u64,
+    /// Curves decoded.
+    pub rows_decoded: u64,
+}
+thread_local! {
+    static SEARCH_WORK: std::cell::Cell<SearchWork> = const { std::cell::Cell::new(SearchWork { rows_scanned: 0, rows_decoded: 0 }) };
+}
+/// [`SearchWork`] of this thread's last [`volume_search`] (or `_live`).
+pub fn last_search_work() -> SearchWork {
+    SEARCH_WORK.with(|w| w.get())
+}
+fn count_work(f: impl FnOnce(&mut SearchWork)) {
+    SEARCH_WORK.with(|w| {
+        let mut v = w.get();
+        f(&mut v);
+        w.set(v);
+    });
+}
 pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
     search(s, None, p)
 }
@@ -1139,7 +1627,8 @@ pub fn volume_search_live(s: &Store, o: &dyn LiveCurves, p: &Params) -> Result<V
     search(s, Some(o), p)
 }
 fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value> {
-    let start = Instant::now();
+    let budget = SearchBudget::new();
+    SEARCH_WORK.with(|w| w.set(SearchWork::default()));
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let since = integer(p, "since", -1)?;
     let until = integer(p, "until", -1)?;
@@ -1158,11 +1647,22 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         bail!(api_err(
             400,
             "usd_volume_unavailable",
-            json!({"reason":"THP2 candles do not contain USD valuations"})
+            json!({"reason":"Candles do not contain USD valuations"})
         ));
     }
+    // Same convention as `/totals`: SOL without `quote`, the response names
+    // the quote counted (`quoteMint`, `quoteDecimals`). A ranking compares
+    // tokens in one quote: `auto` (each token its own quote) has no meaning.
     let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
-    let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
+    if quote == "auto" {
+        bail!(api_err(
+            400,
+            "invalid_quote",
+            json!({"reason":"quote=auto chooses a quote per token; a volume ranking needs one quote: pass quote=<mint> (SOL by default)"})
+        ));
+    }
+    let quote_decimals = ops::known_quote_decimals(quote);
+    let scale = quote_decimals.unwrap_or(18) as u32;
     let min = p.get("min").map(|v| scaled(v)).transpose()?.unwrap_or(0);
     let max = p
         .get("max")
@@ -1174,6 +1674,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     let mut by_mint: HashMap<u32, Volume> = HashMap::new();
     let days = [since / 86400, (until - 1) / 86400];
     let mut add = |mint: u32, data: &[u8]| -> Result<()> {
+        count_work(|w| w.rows_decoded += 1);
         by_mint.entry(mint).or_default().add(
             &Curves::decode(data)?,
             quote,
@@ -1181,49 +1682,89 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             until * 1000,
         )
     };
-    if until - since >= 86400 {
-        // Nearly every token of the day is active: one scan beats a second lookup per token.
-        let mut st =
-            s.db.prepare("SELECT mint,day,hod,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
-        let mut rows = st.query(days)?;
-        while let Some(row) = rows.next()? {
-            check_work(start, 0)?;
-            if s.published(row.get(1)?, row.get(2)?) {
-                add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
+    // Rows of an hour around the window only: their curves can hold an event
+    // of the window. One hour of margin each side: the live handoff and hour
+    // merges can store an event in a neighbouring hour's file. A window of a
+    // day or more reads every row of its days (`whole`).
+    let whole = until - since >= 86400;
+    let first_hour = since / 3600 - 1;
+    let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
+    // Tokens of the hours read from their summaries, by address key.
+    let mut by_key: HashMap<Vec<u8>, Volume> = HashMap::new();
+    let quote_key = crate::history::address_key(quote);
+    in_read_tx(&s.db, || {
+        let layout = TokenLayout::of(&s.db)?;
+        // The hours whose token rows (`hod >= 0`) are read: from their
+        // summary when current (the rows' curves, copied), in the same read
+        // transaction as the rows.
+        // Within the days read, as the rows below (`lo`/`hi`): the margin
+        // hour of a neighbouring day is not read, so its summary must not
+        // be either (its skipped operations would mark the window partial).
+        let hours = if whole {
+            days[0] * 24..(days[1] + 1) * 24
+        } else {
+            first_hour.max(days[0] * 24)..end_hour.min((days[1] + 1) * 24)
+        };
+        let mut summarized: HashSet<i64> = HashSet::new();
+        if summaries_on() {
+            for h in hours.filter(|h| s.hours.contains_key(h)) {
+                budget.check()?;
+                let Some(sm) = crate::derived_summary::current(s.directory(), &s.db, h) else {
+                    continue;
+                };
+                for t in &sm.tokens {
+                    by_key.entry(t.key.clone()).or_default().add_summary(
+                        t,
+                        &quote_key,
+                        since * 1000,
+                        until * 1000,
+                    )?;
+                }
+                summarized.insert(h);
             }
         }
-    } else {
-        // Curves hold a whole day; decode only those of tokens with rows in an hour around the
-        // window. One hour of margin each side: the live handoff and hour merges can store an
-        // event in a neighbouring hour's file.
-        let first_hour = since / 3600 - 1;
-        let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
-        let mut st =
-            s.db.prepare("SELECT mint,day,hod,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
-        let mut curves =
-            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2 AND hod=?3")?;
-        let mut rows = st.query(days)?;
-        while let Some(row) = rows.next()? {
-            check_work(start, 0)?;
-            let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            if !s.published(day, hod) {
-                continue;
-            }
-            let active = parse_entries(&row.get::<_, Vec<u8>>(3)?, 4)?
-                .iter()
-                .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
-            if active {
-                let data: Vec<u8> = curves.query_row(params![mint, day, hod], |r| r.get(0))?;
-                add(mint, &data)?;
+        SUMMARY_HOURS.fetch_add(
+            summarized.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut reader = RowReader::new(s, &budget)?;
+        for place in layout.places() {
+            for day in days[0]..=days[1] {
+                // A row of an hour (`hod >= 0`) holds that hour's entries
+                // only: outside `first_hour..end_hour` it has none in the
+                // window, and is not read. Whole days (`hod = -1`, index
+                // version 0) are.
+                let (lo, hi) = if whole {
+                    (-1, 23)
+                } else {
+                    (
+                        (first_hour - day * 24).max(0),
+                        (end_hour - 1 - day * 24).min(23),
+                    )
+                };
+                for (mint, hod) in reader.keys(place, day, lo, hi)? {
+                    budget.check()?;
+                    count_work(|w| w.rows_scanned += 1);
+                    // A whole-day row (`hod` -1) is never covered by an hour's summary.
+                    if !s.published(day, hod)
+                        || (hod >= 0 && summarized.contains(&(day * 24 + hod)))
+                    {
+                        continue;
+                    }
+                    reader.push((mint, day, hod));
+                }
+                let hours = (!whole).then_some(first_hour..end_hour);
+                reader.flush(place, hours, &mut add)?;
             }
         }
-    }
+        Ok(())
+    })?;
     // Open hours add in-memory curves (no SQLite work). Mints active there are
     // merged by address; sealed ids are resolved only when an open hour applies.
     let mut by_address: HashMap<String, Volume> = HashMap::new();
     if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
         o.each_curves(&live.hours, &mut |mint, c| {
-            check_work(start, 0)?;
+            budget.check()?;
             by_address
                 .entry(mint.to_owned())
                 .or_default()
@@ -1231,19 +1772,51 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         })?;
         by_address.retain(|_, v| v.buys + v.sells + v.skipped > 0);
     }
-    let merged: Vec<(Result<String, u32>, Volume)> = if by_address.is_empty() {
-        by_mint.into_iter().map(|(id, v)| (Err(id), v)).collect()
-    } else {
+    let merged: Vec<(Name, Volume)> = if by_address.is_empty() && by_key.is_empty() {
+        by_mint
+            .into_iter()
+            .map(|(id, v)| (Err(Unnamed::Id(id)), v))
+            .collect()
+    } else if by_key.is_empty() {
+        let ids: Vec<u32> = by_mint.keys().copied().collect();
+        let names: HashMap<u32, String> = s.addresses(&ids)?.into_iter().collect();
         for (id, v) in by_mint {
-            check_work(start, 0)?;
-            let e = by_address.entry(s.address(id)?).or_default();
-            e.buy = e.buy.checked_add(v.buy).context("volume overflow")?;
-            e.sell = e.sell.checked_add(v.sell).context("volume overflow")?;
-            e.buys += v.buys;
-            e.sells += v.sells;
-            e.skipped += v.skipped;
+            budget.check()?;
+            by_address
+                .entry(names.get(&id).context("token address")?.clone())
+                .or_default()
+                .merge(v)?;
         }
         by_address.into_iter().map(|(m, v)| (Ok(m), v)).collect()
+    } else {
+        // Summaries name tokens by key: the rows' ids and the open hours'
+        // addresses are merged by key too.
+        let ids: Vec<u32> = by_mint.keys().copied().collect();
+        let keys: HashMap<u32, [u8; 32]> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            crate::pread::records::<32>(&s.addrs, &ids)?
+                .into_iter()
+                .collect()
+        };
+        for (id, v) in by_mint {
+            budget.check()?;
+            by_key
+                .entry(keys.get(&id).context("token address")?.to_vec())
+                .or_default()
+                .merge(v)?;
+        }
+        for (m, v) in by_address {
+            budget.check()?;
+            by_key
+                .entry(crate::history::address_key(&m))
+                .or_default()
+                .merge(v)?;
+        }
+        by_key
+            .into_iter()
+            .map(|(k, v)| (Err(Unnamed::Key(k)), v))
+            .collect()
     };
     let mut cov = coverage_live(s, &live, since * 1000, until * 1000)?;
     let skipped: u64 = merged.iter().map(|v| v.1.skipped).sum();
@@ -1272,24 +1845,38 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             ))
         })
         .transpose()?;
-    let mut sorted = Vec::new();
+    // Items in (amount desc, mint asc) order after the cursor. Addresses
+    // are read only for the tokens that can be in this page: those of the
+    // cursor's amount (ordered by mint against it), then those of an amount
+    // at least the `lim + 1`-th largest left (one overlapped batch each).
+    let mut kept: Vec<(i128, Name, Volume)> = Vec::new();
     for (key, v) in merged {
         let amount = v.total()?;
         if v.buys + v.sells == 0 || amount < min || amount > max {
             continue;
         }
-        let mint = match key {
-            Ok(mint) => mint,
-            Err(id) => s.address(id)?,
-        };
-        if after
-            .as_ref()
-            .is_some_and(|(a, m)| amount > *a || (amount == *a && mint <= *m))
-        {
+        if after.as_ref().is_some_and(|(a, _)| amount > *a) {
             continue;
         }
-        sorted.push((amount, mint, v));
+        kept.push((amount, key, v));
     }
+    if let Some((a, m)) = &after {
+        resolve(s, &mut kept, |amount| amount == *a)?;
+        kept.retain(|(amount, key, _)| *amount != *a || key.as_ref().is_ok_and(|mint| mint > m));
+    }
+    let threshold = if kept.len() > lim + 1 {
+        let mut amounts: Vec<i128> = kept.iter().map(|k| k.0).collect();
+        let (_, t, _) = amounts.select_nth_unstable_by(lim, |a, b| b.cmp(a));
+        *t
+    } else {
+        i128::MIN
+    };
+    kept.retain(|k| k.0 >= threshold);
+    resolve(s, &mut kept, |_| true)?;
+    let mut sorted: Vec<(i128, String, Volume)> = kept
+        .into_iter()
+        .map(|(a, key, v)| (a, key.expect("address resolved"), v))
+        .collect();
     sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let more = sorted.len() > lim;
     sorted.truncate(lim);
@@ -1302,7 +1889,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     };
     let items:Vec<_>=sorted.into_iter().map(|(a,m,v)|json!({"mint":m,"volume":dec_text(a,18),"buyVolume":dec_text(v.buy,18),"sellVolume":dec_text(v.sell,18),"buys":v.buys,"sells":v.sells,"volumeRaw":(a/10i128.pow(18-scale)).to_string()})).collect();
     Ok(
-        json!({"items":items,"nextCursor":next,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
+        json!({"items":items,"nextCursor":next,"quoteMint":quote,"quoteDecimals":quote_decimals,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
     )
 }
 
@@ -1358,6 +1945,12 @@ fn metadata_of(row: &Value, source: &str) -> Option<Value> {
         .iter()
         .map(|k| (k.to_string(), row.get(*k).cloned().unwrap_or(Value::Null)))
         .collect();
+    // The quote's decimals: the row's (sent for every quote but SOL), else
+    // the known ones (SOL, USDC).
+    let quote_decimals = row["quoteMint"]
+        .as_str()
+        .and_then(|q| ops::quote_decimals(row, q));
+    m.insert("quoteDecimals".into(), quote_decimals.into());
     m.insert("asOfMs".into(), row["timestamp"].as_i64().into());
     m.insert("slot".into(), row["block"].as_i64().into());
     m.insert("signature".into(), row["signature"].as_str().into());
@@ -1382,7 +1975,12 @@ fn token_postings(
     let mut out = Vec::new();
     let mut row_start =
         s.db.prepare_cached("SELECT row_start FROM blocks WHERE hour=?1 AND id=?2")?;
-    for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
+    for (day, data) in s.token_days(
+        id,
+        TokenCol::Blocks,
+        since / HOUR / 24 - 1,
+        until / HOUR / 24 + 1,
+    )? {
         for e in parse_entries(&data, 4)? {
             let hour = day * 24 + e[0] as i64;
             if s.hours.contains_key(&hour) {
@@ -1454,6 +2052,7 @@ fn latest_metadata(
             .iter()
             .map(|k| (k.to_string(), Value::Null))
             .collect();
+        m.insert("quoteDecimals".into(), Value::Null);
         m.insert("asOfMs".into(), e.latest.time_ms.into());
         m.insert("slot".into(), e.latest.slot.into());
         m.insert("signature".into(), Value::Null);
@@ -1559,8 +2158,6 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let live_until = live.until.filter(|_| !live.hours.is_empty());
-    let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
-    let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
     let (since, until) = bounds(s);
     let requested_since = if s.directory().join("live/handoff_ms").exists() {
         crate::ingestion::retention_start(s.directory(), now_ms())
@@ -1579,16 +2176,30 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut creation = Value::Null;
     let mut creation_complete = false;
     let mut create_hour = None;
+    // The quote mint and its decimals of the `create` row.
+    let mut create_quote: Option<(String, Option<u8>)> = None;
+    let mut sealed = Vec::new();
     let id = s.id(mint)?;
     if let Some(id) = id {
-        for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
+        for (_, data) in s.token_days(id, TokenCol::Curves, since / HOUR / 24, until / HOUR / 24)? {
             check_work(start, s.blocks_read)?;
-            v.add(&Curves::decode(&data)?, quote, since, until)?;
+            sealed.push(Curves::decode(&data)?);
         }
+        let key = crate::history::address_key(mint);
+        let summaries = summaries_on();
         'find: for (hour, source) in sealed_sources(s, mint, false, since, until)? {
             let Source::Blocks(blocks) = source else {
                 continue;
             };
+            // An hour whose summary has no `create` row of the token: its
+            // blocks have none either.
+            if summaries
+                && crate::derived_summary::current_creates(s.directory(), &s.db, hour)
+                    .is_some_and(|c| !c.contains(&key))
+            {
+                SUMMARY_HOURS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             for block in blocks {
                 check_work(start, s.blocks_read)?;
                 for row in s.block(hour, block)?.1 {
@@ -1597,6 +2208,9 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                         creation = creation_of(row);
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
                         create_hour = Some(hour);
+                        create_quote = row["quoteMint"]
+                            .as_str()
+                            .map(|q| (q.to_owned(), ops::quote_decimals(row, q)));
                         break 'find;
                     }
                 }
@@ -1616,17 +2230,53 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let postings = token_postings(s, mint, since, until)?;
     let metadata = latest_metadata(s, open, &live, mint, &postings)?;
     // Open hours follow the sealed ones; their rows are counted once, by journal hour.
-    if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
-        let summary = o.summary(&live.hours, mint);
-        for c in &summary.curves {
-            v.add(c, quote, i64::MIN, i64::MAX)?;
-        }
-        if created.is_none()
-            && let Some((ts, complete)) = summary.created
-        {
-            created = Some(ts);
-            creation_complete = complete;
-        }
+    let summary = open
+        .filter(|_| !live.hours.is_empty())
+        .map(|o| o.summary(&live.hours, mint));
+    let open_curves = summary.as_ref().map_or(&[][..], |s| &s.curves[..]);
+    let quotes = quote_trades(&sealed, open_curves, since, until);
+    // Without `quote`: SOL, as always (a caller's SOL amounts never change
+    // currency); `quote=auto`: SOL, unless the token has trades in other
+    // quotes only (then the one with the most trades). `quotes` lists them.
+    let quote = match p.get("quote").map(String::as_str) {
+        Some("auto") => auto_quote(&quotes),
+        Some(q) => q.to_owned(),
+        None => SOL_MINT.to_owned(),
+    };
+    let quote = quote.as_str();
+    for c in &sealed {
+        v.add(c, quote, since, until)?;
+    }
+    for c in open_curves {
+        v.add(c, quote, i64::MIN, i64::MAX)?;
+    }
+    // Decimals of the quote: SOL and USDC are known; another quote's come
+    // from a stored row of the token in that quote (its creation, else its
+    // latest row: the provider sends `quoteDecimals` for every quote but SOL).
+    let quote_decimals = ops::known_quote_decimals(quote)
+        .or_else(|| {
+            create_quote
+                .as_ref()
+                .filter(|c| c.0 == quote)
+                .and_then(|c| c.1)
+        })
+        .or_else(|| {
+            metadata
+                .as_ref()
+                .filter(|m| m["quoteMint"] == quote)
+                .and_then(|m| m["quoteDecimals"].as_u64())
+                .and_then(|d| u8::try_from(d).ok())
+        })
+        // Rows sent before `ops::QUOTE_DECIMALS_SINCE_MS` lack them.
+        .or_else(|| ops::archived_quote_decimals(quote))
+        .filter(|d| *d <= 18);
+    let scale = quote_decimals.unwrap_or(18) as u32;
+    if let Some(summary) = &summary
+        && created.is_none()
+        && let Some((ts, complete)) = summary.created
+    {
+        created = Some(ts);
+        creation_complete = complete;
     }
     // Open-hour rows may have arrived after `live` was read: take the edge again
     // so `asOfMs` is never older than a counted row.
@@ -1647,7 +2297,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let complete = if let Some(c) = created {
         coverage_live(s, &live, c, as_of)?["complete"] == true
             && v.skipped == 0
-            && ops::known_quote_decimals(quote).is_some()
+            && quote_decimals.is_some()
             && creation_complete
             && v.buy % 10i128.pow(18 - scale) == 0
             && v.sell % 10i128.pow(18 - scale) == 0
@@ -1656,7 +2306,8 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     };
     let raw = |x: i128| (x / 10i128.pow(18 - scale)).to_string();
     Ok(
-        json!({"mint":mint,"quoteMint":quote,"cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
+        json!({"mint":mint,"quoteMint":quote,"quoteDecimals":quote_decimals,"quotes":quotes.iter().map(|(q, b, s)| json!({"quoteMint":q,"buys":b,"sells":s})).collect::<Vec<_>>(),
+        "cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
