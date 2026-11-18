@@ -483,7 +483,11 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
     let per_row = match b.columns {
         None => 4 + 2 + 14 * 8 + 4 + 4 * 4,
         Some(mask) => {
-            funrun_proto::columns::column::row_bytes(mask & funrun_proto::columns::column::BASE)
+            // `signalFlags` (1 byte) only when named.
+            funrun_proto::columns::column::row_bytes(
+                mask & (funrun_proto::columns::column::BASE
+                    | funrun_proto::columns::column::SIGNAL_FLAGS),
+            )
         }
     };
     let strings: usize = b.addresses.iter().map(|a| a.len() + 16).sum::<usize>()
@@ -646,6 +650,11 @@ fn batch_object<'s>(
     if has("usdValue") {
         let v = column!(scope, budget, b.usd_value, Float64Array)?;
         put(scope, "usdValue", v.into());
+    }
+    // Only when named in `columns` (no read without `columns` has it).
+    if mask.is_some_and(|m| m & funrun_proto::columns::column::SIGNAL_FLAGS != 0) {
+        let v = column!(scope, budget, b.signal_flags, Uint8Array)?;
+        put(scope, "signalFlags", v.into());
     }
     if let Some(signatures) = &b.signatures {
         let v = strings(scope, signatures.iter().map(Option::as_deref));

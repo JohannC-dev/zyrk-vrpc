@@ -203,6 +203,9 @@ pub(crate) struct Piece {
     pub order_flags: Vec<u8>,
     pub order_tx: Vec<u32>,
     pub order_event: Vec<u16>,
+    /// `signalFlags` (`crate::signals`), filled when a plan reads them
+    /// (empty otherwise).
+    pub signal_flags: Vec<u8>,
 }
 
 /// A trade's place in its token's sequence: the order of
@@ -258,6 +261,7 @@ impl Piece {
             + vec_bytes(&self.order_flags)
             + vec_bytes(&self.order_tx)
             + vec_bytes(&self.order_event)
+            + vec_bytes(&self.signal_flags)
     }
 
     /// Appends the trades (sides 0 and 1) of a token read's batch as one

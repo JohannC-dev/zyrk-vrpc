@@ -799,7 +799,7 @@ export default defineProgram({
   `quoteRaw`, `tokenRaw` (exact integers; write values beyond 2^53 as decimal
   strings), `quoteAmount`, `tokenAmount`, `execPrice` (`quoteAmount /
   tokenAmount`), `isCreator` (the trader signed the token's creation),
-  `marketFlags`, `orderFlags` (bits, see below). A field takes a value
+  `marketFlags`, `orderFlags`, `signalFlags` (bits, see below). A field takes a value
   (equality) or operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`,
   and for flags `hasAll`, `hasAny`, `hasNone` (a mask); several fields or
   operators all must hold; combine with `and`, `or`, `not`. A comparison with
@@ -903,7 +903,40 @@ unchecked). `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
 (128) marks a trade of an abandoned block; for the open hour and hours whose
 on-chain order is not known yet, every trade has `unknownNotCovered` (32),
 so `hasNone: OrderFlag.notFinalized` keeps them (require
-`hasAny: OrderFlag.known` to keep only checked ones).
+`hasAny: OrderFlag.known` to keep only checked ones). `signalFlags` is the
+`signalFlags` column of `ctx.data` (`SignalFlag`, manipulation signals,
+below).
+
+**Manipulation signals (`SignalFlag`).** The service marks trades whose
+gains an outside trader could not reach. Read them as the column
+`"signalFlags"` named in `columns` of `ctx.data.tokenTrades` /
+`walletTrades` (a `Uint8Array`, only when named), or as `signalFlags` in
+`where` of `ctx.compute` (`hasNone`, `hasAny`). Bits:
+- `reserveJump` (1): the trade's provider row multiplies its pool's
+  effective SOL (quote) reserve by 5 or more (bonding curve: the virtual SOL
+  reserve; PumpSwap: real reserve plus the signed virtual part, real only on
+  inverted pools). Mostly near-empty pools.
+- `bundle` (2): a buy in the creation slot of a bundled launch: at least 3
+  wallets other than the creator buy in that slot, together at least 5 % of
+  the supply. Every buy of that slot is marked, the creator's included.
+- `wash` (4): a leg of a wallet's buy/sell round trip on the token (2 slots
+  at most apart, token amounts within 5 %), inside one transaction or
+  repeated (at least 3 round trips of that wallet on the token within 30
+  minutes).
+- `unchecked` (128): no signals for this trade's hour yet; the other bits
+  are 0. An hour gets its signals once the next hour is sealed too (1 to 2
+  hours after the trade); the open hour is always `unchecked`. Add
+  `SignalFlag.unchecked` to a `hasNone` mask to keep checked hours only.
+Measured on a real day: about 2.4 % of trades are marked (wash 2.3 %,
+bundle 0.14 %, reserveJump 0.013 %).
+
+**Candles.** `candles(ctx, mint, { interval, since, until?, quote?, where?
+})` from the SDK runs one `ctx.compute` plan (`groupBy: [{time: interval}]`,
+first/max/min/last `execPrice`, `sum` of `quoteAmount`, `count`) and returns
+`{timeMs, open, high, low, close, volume, trades}` per bucket with trades,
+in time order; `candlesPlan(mint, options)` gives the plan alone. `"1s"`
+candles over a token's whole first day take about half a second of service
+time. At most 31 days and 100 000 candles per call: split longer windows.
 
 **Writing to storage.** `ctx.compute(plan, { output: { area, key } })` writes
 the rows to `ctx.storage[area]` as JSON lines (`application/x-ndjson`): one

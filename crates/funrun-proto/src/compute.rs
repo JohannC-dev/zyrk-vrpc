@@ -120,6 +120,10 @@ pub enum Field {
     /// `order.flags` (`orderFlags`): `unknownNotCovered` for an open hour or
     /// an hour whose on-chain order is not known yet.
     OrderFlags,
+    /// `signalFlags` of `ctx.data` (`SignalFlag`, `columns::signal_flags`):
+    /// `unchecked` for a trade of an hour without signals (open hour, next
+    /// hour not sealed yet, file not written yet).
+    SignalFlags,
     /// A measure of a stage (`with`), by the trade's token: `(stage, measure)`.
     Stage(usize, usize),
 }
@@ -145,10 +149,11 @@ impl Field {
             Field::IsCreator => "isCreator",
             Field::MarketFlags => "marketFlags",
             Field::OrderFlags => "orderFlags",
+            Field::SignalFlags => "signalFlags",
             Field::Stage(..) => "stage",
         }
     }
-    const TRADE: [Field; 15] = [
+    const TRADE: [Field; 16] = [
         Field::Side,
         Field::Protocol,
         Field::Token,
@@ -164,6 +169,7 @@ impl Field {
         Field::IsCreator,
         Field::MarketFlags,
         Field::OrderFlags,
+        Field::SignalFlags,
     ];
     fn of(name: &str) -> Option<Field> {
         Field::TRADE.into_iter().find(|f| f.name() == name)
@@ -188,7 +194,10 @@ impl Field {
         matches!(self, Field::Token | Field::Trader | Field::QuoteMint)
     }
     pub fn flags(self) -> bool {
-        matches!(self, Field::MarketFlags | Field::OrderFlags)
+        matches!(
+            self,
+            Field::MarketFlags | Field::OrderFlags | Field::SignalFlags
+        )
     }
     /// Amounts in the trade's quote: they add up only within one quote.
     pub fn in_quote(self) -> bool {
@@ -661,7 +670,7 @@ fn lit(subject: Subject, scope: &Scope, v: &Value, path: &str) -> R<Lit> {
             // `"SOL"` names the SOL mint, as `quote` does.
             Field::QuoteMint if v.as_str() == Some("SOL") => Ok(Lit::Text(SOL_MINT.into())),
             Field::Token | Field::Trader | Field::QuoteMint => Ok(Lit::Text(address(v, path)?)),
-            Field::MarketFlags | Field::OrderFlags => v
+            Field::MarketFlags | Field::OrderFlags | Field::SignalFlags => v
                 .as_u64()
                 .filter(|n| *n <= 0xffff)
                 .map(|n| Lit::Int(n as u128))

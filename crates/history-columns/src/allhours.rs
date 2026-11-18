@@ -52,6 +52,9 @@ pub(crate) struct Hour {
     /// Keys (`history::address_key`) of the mints with a `create` row,
     /// whatever else the row holds (`derived_summary`).
     pub create_rows: std::collections::BTreeSet<Vec<u8>>,
+    /// [`AllHours::read_signals`]: every token's batch and every creation
+    /// go here instead of into `pieces`.
+    pub signals: Option<crate::signals::Extract>,
 }
 
 /// A store read hour by hour, all tokens at once. One per thread.
@@ -62,8 +65,9 @@ pub(crate) struct AllHours {
 }
 
 /// A token read's target for `key`: every side, every time, trades only,
-/// with their market columns (`market.flags`).
-fn target(key: &str) -> Target<'_> {
+/// with their market columns (`market.flags`; `signed`: the signed virtual
+/// reserves too, which change nothing else).
+fn target(key: &str, signed: bool) -> Target<'_> {
     Target {
         key,
         wallet: false,
@@ -75,7 +79,7 @@ fn target(key: &str) -> Target<'_> {
         events: false,
         order: false,
         tx: false,
-        signed_virtual: false,
+        signed_virtual: signed,
     }
 }
 
@@ -114,6 +118,29 @@ impl AllHours {
     /// deduplicated and chain-checked (`market.flags`) over the hour, and
     /// cut back into one run per block.
     pub fn read(&mut self, files: &HourFiles, stop: &dyn Fn() -> bool) -> Result<Option<Hour>> {
+        self.read_mode(files, stop, None)
+    }
+
+    /// The same read, each token's whole batch (market columns with the
+    /// signed virtual reserves) and each creation given to `crate::signals`
+    /// instead of being cut into pieces.
+    pub fn read_signals(
+        &mut self,
+        files: &HourFiles,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<crate::signals::Extract>> {
+        let e = crate::signals::Extract::new(files.hour);
+        Ok(self
+            .read_mode(files, stop, Some(e))?
+            .and_then(|h| h.signals))
+    }
+
+    fn read_mode(
+        &mut self,
+        files: &HourFiles,
+        stop: &dyn Fn() -> bool,
+        signals: Option<crate::signals::Extract>,
+    ) -> Result<Option<Hour>> {
         let hour = files.hour;
         let mut out = Hour {
             keys: Keys::default(),
@@ -123,6 +150,7 @@ impl AllHours {
             bytes: 0,
             duplicates: 0,
             create_rows: Default::default(),
+            signals,
         };
         let multi = self.multi_block_mints(hour)?;
         let mut open: HashMap<String, Carry> = HashMap::new();
@@ -253,8 +281,9 @@ impl AllHours {
         }
         for (id, positions) in &order {
             let key = w.text(*id).map_err(|_| anyhow::anyhow!("mint word"))?;
-            let mut c = open.remove(key).unwrap_or_else(|| Carry::new(key));
-            let t = target(key);
+            let signed = out.signals.is_some();
+            let mut c = open.remove(key).unwrap_or_else(|| Carry::new(key, signed));
+            let t = target(key, signed);
             c.scan.block_start(b.id, b.row_start);
             flat::select(
                 &t,
@@ -328,8 +357,11 @@ impl AllHours {
             }
         }
         for (mint, ps) in order.iter().zip(&positions) {
-            let mut c = open.remove(mint).unwrap_or_else(|| Carry::new(mint));
-            let t = target(mint);
+            let signed = out.signals.is_some();
+            let mut c = open
+                .remove(mint)
+                .unwrap_or_else(|| Carry::new(mint, signed));
+            let t = target(mint, signed);
             c.scan.block_start(b.id, b.row_start);
             for &pos in ps {
                 let r = row::from_value(&values[pos])?;
@@ -350,6 +382,11 @@ impl AllHours {
             return Ok(());
         };
         if let Some((time, line, signer)) = create_of(r) {
+            if let Some(s) = out.signals.as_mut() {
+                let slot = r.ctx(0).map(|c| c.slot);
+                s.create(mint, slot, time, line, signer);
+                return Ok(());
+            }
             let mint = out.keys.text_id(mint);
             let creator = signer.map(|s| out.keys.text_id(s));
             out.creates.push(Create {
@@ -374,10 +411,10 @@ struct Carry {
 }
 
 impl Carry {
-    fn new(mint: &str) -> Carry {
+    fn new(mint: &str, signed: bool) -> Carry {
         Carry {
             mint: mint.to_owned(),
-            scan: Scan::new(&target(mint)),
+            scan: Scan::new(&target(mint, signed)),
             pieces: Vec::new(),
             rows: HashMap::new(),
         }
@@ -406,6 +443,9 @@ impl Carry {
     fn finish(self, hour: i64, out: &mut Hour) -> Result<()> {
         let skipped = self.scan.skipped_times();
         let batch = self.scan.finish(hour, BatchSource::Sealed, true);
+        if let Some(s) = out.signals.as_mut() {
+            return s.batch(&batch);
+        }
         let mint = out.keys.text_id(&self.mint);
         let mut by_piece: Vec<Vec<usize>> = vec![Vec::new(); self.pieces.len()];
         for i in 0..batch.len {

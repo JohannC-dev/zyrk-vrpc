@@ -165,7 +165,9 @@ const holds = (have: ReadSpec, want: ReadSpec) =>
     ? (have.withMarket ||
         !(want.columns ?? []).some((c) => c.startsWith("market."))) &&
       // Only in exports that named them.
-      !(want.columns ?? []).some((c) => SIGNED_COLUMN_NAMES.includes(c))
+      !(want.columns ?? []).some(
+        (c) => SIGNED_COLUMN_NAMES.includes(c) || c === "signalFlags",
+      )
     : want.columns !== undefined &&
       want.columns.every((c) => have.columns!.includes(c));
 
@@ -437,6 +439,11 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
         throw new Error(`column ${name} missing from the export`);
       next[name] = typed(name, cols[name]);
     }
+  if (has("signalFlags")) {
+    if (b.signalFlags === undefined)
+      throw new Error("column signalFlags missing from the export");
+    next.signalFlags = b.signalFlags;
+  }
   if (b.signatures) next.signatures = b.signatures;
   if (marketNames.length > 0) {
     if (m)

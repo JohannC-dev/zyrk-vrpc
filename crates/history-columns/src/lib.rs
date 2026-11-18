@@ -54,6 +54,7 @@ mod hint;
 pub mod profile;
 mod row;
 mod sealed;
+pub mod signals;
 mod slim;
 pub mod snapshot;
 
@@ -754,7 +755,15 @@ impl ColumnsReader {
                                 row: &token_history::thp2::HourRow,
                                 ids: &[u32]|
              -> Option<slim::Slim> {
-                let mask = r.columns.unwrap_or(0);
+                let mut mask = r.columns.unwrap_or(0);
+                {
+                    use funrun_proto::columns::column::{LINE, OP, SIGNAL_FLAGS};
+                    // `signalFlags` is not in the files: joined afterwards,
+                    // by line and operation.
+                    if mask & SIGNAL_FLAGS != 0 {
+                        mask = (mask & !SIGNAL_FLAGS) | LINE | OP;
+                    }
+                }
                 let read = self.derived_hour(db, hour, row).and_then(|p| {
                     slim::token_hour(&p, t, mask, ids)
                         .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
@@ -822,6 +831,22 @@ impl ColumnsReader {
                 Vec::new()
             };
             let mut batch = scan.finish(hour, source, complete);
+            if r.columns
+                .is_some_and(|m| m & funrun_proto::columns::column::SIGNAL_FLAGS != 0)
+            {
+                let marks = match source {
+                    BatchSource::Sealed => {
+                        signals::load(&self.dir, &c.store.db, hour).map_err(read_error)?
+                    }
+                    BatchSource::Live => None,
+                };
+                signals::fill(
+                    marks.as_deref(),
+                    &batch.line,
+                    &batch.op,
+                    &mut batch.signal_flags,
+                );
+            }
             if let Some(mask) = r.batch_columns() {
                 batch = batch.select(mask);
             }

@@ -1055,6 +1055,20 @@ une fois (`derived_corrupt`) et lit l'heure depuis ses blocs en attendant.
 `thp2-derived status /data/thp2 [--full]` : fichiers à jour, manquants,
 périmés, abîmés (`--full` : chaque fichier lu en entier).
 
+**Signaux de manipulation.** La même passe écrit ensuite
+`derived/<heure>/signals.t2` pour chaque heure scellée dont l'heure suivante
+est scellée aussi (`history_columns::signals`, docs/FUNCTIONS.md « Signaux
+de manipulation ») : ≈ 21 Ko par heure, ≈ 31 Mo à 60 jours ; ≈ 2,4 s de CPU
+par heure (l'heure relue une fois, gardée en mémoire pour ses voisines :
+≈ 60 Mo par heure gardée, 4 au plus). Rien à créer ni à configurer : même
+dossier, même service. Au premier démarrage, toutes les heures sont
+écrites (≈ 1 h de CPU pour 60 jours, priorité basse) ; un changement de
+`signals::RULES` les refait toutes. Journal : `signals` par heure écrite,
+`signals_fill` par passe, `signals_error` (jamais fatal pour les colonnes).
+`thp2-derived signals-status /data/thp2 [--verbose]` : à jour, à refaire,
+en attente de l'heure suivante ; `signals-build /data/thp2 --hours NOM,…
+[--force]`.
+
 ### Ordre des déploiements
 
 **funrun avant rust**, à chaque déploiement qui change le format du magasin

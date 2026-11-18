@@ -95,6 +95,12 @@ export interface TradeQuery extends Window {
 /** A column of {@link HourBatch} a read can ask for (`columns`). */
 export type Column =
   | FastColumn
+  /**
+   * Manipulation signals ({@link SignalFlag}), only sent when named; a read
+   * of {@link FastColumn}s and `signalFlags` is still served from the
+   * pre-decoded columns.
+   */
+  | "signalFlags"
   | "receivedMs"
   | "pool"
   | "price"
@@ -169,6 +175,31 @@ export const OrderFlag = {
    */
   notFinalized: 128,
 } as const;
+/**
+ * Bits of `HourBatch.signalFlags` and of `signalFlags` in `ctx.compute`:
+ * why a trade's gains were not reachable by an outside trader (see the
+ * docs, "Signaux de manipulation"). Computed per sealed hour once the next
+ * hour is sealed too; before that, and in the open hour, a trade has
+ * `unchecked` only.
+ */
+export const SignalFlag = {
+  /** The trade's row multiplies its pool's effective SOL (quote) reserve by 5 or more. */
+  reserveJump: 1,
+  /**
+   * A buy in the creation slot of a bundled launch: 3 wallets or more other
+   * than the creator buy in that slot, together 5 % of the supply or more.
+   */
+  bundle: 2,
+  /**
+   * A leg of a wallet's round trip on the token (a buy and a sell within 2
+   * slots, token amounts within 5 %), in one transaction or repeated (3
+   * round trips within 30 minutes).
+   */
+  wash: 4,
+  /** No signals for this trade's hour yet: the other bits say nothing. */
+  unchecked: 128,
+} as const;
+
 /** `order.txIndex` value when unknown. */
 export const NO_TX_INDEX = 0xffff_ffff;
 /** `order.eventIndex` value when unknown. */
@@ -315,6 +346,11 @@ export interface HourBatch {
   readonly order?: OrderColumns;
   /** Only with `withTx: true`. */
   readonly tx?: TxColumns;
+  /**
+   * Only when `columns` names `"signalFlags"`: {@link SignalFlag} bits of
+   * each trade (`unchecked` for a trade of an hour without signals yet).
+   */
+  readonly signalFlags?: Uint8Array;
 }
 
 /** `MarketColumns.event` values. */
@@ -1186,7 +1222,9 @@ export type ComputeField =
   | "execPrice"
   | "isCreator"
   | "marketFlags"
-  | "orderFlags";
+  | "orderFlags"
+  /** {@link SignalFlag} bits, as `HourBatch.signalFlags`. */
+  | "signalFlags";
 
 /** Fields measured by `sum`, `min`, `max`, `avg`, `first`, `last`, `anchor`, `asOf`. */
 export type ComputeNumericField =
@@ -1212,7 +1250,7 @@ export type ComputeCondition =
       readonly lte?: number | string;
       readonly in?: readonly ComputeValue[];
       readonly notIn?: readonly ComputeValue[];
-      /** Flag fields (`marketFlags`, `orderFlags`): bits of the mask set. */
+      /** Flag fields (`marketFlags`, `orderFlags`, `signalFlags`): bits of the mask set. */
       readonly hasAll?: number;
       readonly hasAny?: number;
       readonly hasNone?: number;
@@ -1394,6 +1432,106 @@ export function computeRows(
         (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
     out.push(row);
   }
+  return out;
+}
+
+/** Options of {@link candles}. */
+export interface CandleOptions {
+  /** Candle width: `"1s"`, `"1m"`, `"5m"`… (UTC buckets of `timeMs`). */
+  readonly interval: ComputeDuration;
+  /** `[since, until)` in ms; `until` defaults to the call's time. 31 days at most. */
+  readonly since: number;
+  readonly until?: number;
+  /** Quote of the prices and volumes: `"SOL"` (default) or a quote mint. */
+  readonly quote?: "SOL" | Address;
+  /**
+   * Only the trades that pass it, e.g. without manipulation:
+   * `{ signalFlags: { hasNone: SignalFlag.reserveJump | SignalFlag.wash } }`.
+   */
+  readonly where?: ComputeFilter;
+}
+
+/** One candle of {@link candles}: prices are execution prices (quote per token). */
+export interface Candle {
+  /** Start of the bucket, ms. */
+  readonly timeMs: number;
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+  /** Quote volume (decimals applied). */
+  readonly volume: number;
+  readonly trades: number;
+}
+
+/**
+ * The `ctx.compute` plan of {@link candles}: one row per bucket with trades
+ * (empty buckets have no row), in time order. Open and close follow the
+ * token's trade sequence.
+ */
+export function candlesPlan(mint: Address, o: CandleOptions): ComputePlan {
+  return {
+    range:
+      o.until === undefined
+        ? { since: o.since }
+        : { since: o.since, until: o.until },
+    tokens: [mint],
+    quote: o.quote ?? "SOL",
+    ...(o.where ? { where: o.where } : {}),
+    groupBy: [{ time: o.interval }],
+    allowPartial: true,
+    measures: {
+      open: { first: "execPrice" },
+      high: { max: "execPrice" },
+      low: { min: "execPrice" },
+      close: { last: "execPrice" },
+      volume: { sum: "quoteAmount" },
+      trades: { count: true },
+    },
+    orderBy: ["time"],
+  };
+}
+
+/**
+ * Candles of one token (`1s`, `1m`…) computed by the service from its trades
+ * (no stored candles): one `ctx.compute` call. 100 000 candles per call at
+ * most (`compute_result_limit`: split the window).
+ */
+export async function candles(
+  ctx: Pick<Context, "compute">,
+  mint: Address,
+  o: CandleOptions,
+): Promise<Candle[]> {
+  const r = await ctx.compute(candlesPlan(mint, o));
+  const col = (n: string) => r.columns[n] as Float64Array;
+  const [time, open, high, low, close, volume, trades] = [
+    "time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "trades",
+  ].map(col) as [
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+  ];
+  const out: Candle[] = [];
+  for (let i = 0; i < r.length; i++)
+    out.push({
+      timeMs: time[i]!,
+      open: open[i]!,
+      high: high[i]!,
+      low: low[i]!,
+      close: close[i]!,
+      volume: volume[i]!,
+      trades: trades[i]!,
+    });
   return out;
 }
 

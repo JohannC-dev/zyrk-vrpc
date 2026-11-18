@@ -7,7 +7,15 @@
 //! thp2-derived build DIR --hours NAME,... [--force]
 //! thp2-derived status DIR [--verbose] [--full]
 //! thp2-derived verify DIR [--hours NAME,...] [--sample N]
+//! thp2-derived signals-status DIR [--verbose]
+//! thp2-derived signals-build DIR --hours NAME,... [--force]
 //! ```
+//!
+//! Each `fill` pass also writes the manipulation signals of the sealed
+//! hours whose next hour is sealed (`history_columns::signals`,
+//! `derived/<name>/signals.t2`, same `--max-hours`), after the derived
+//! files; `signals-status` and `signals-build` are its `status` and
+//! `build`.
 //!
 //! - `fill`: writes the file of every sealed hour without a current one,
 //!   newest first (the hour just sealed, then the backlog), at most
@@ -95,6 +103,8 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
     let check = num(args, "--check-hours", 4)?;
     // Hours read whole this cycle (a new cycle once all were).
     let mut checked: std::collections::HashSet<i64> = Default::default();
+    // Kept across passes: it keeps the last hours it read.
+    let mut signals = history_columns::signals::Builder::open(dir)?;
     loop {
         let t = Instant::now();
         let mut b = Builder::open(dir)?;
@@ -167,11 +177,84 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
             json!({"derived_fill": {"built": built, "current": current, "failed": failed,
                 "checked": checks, "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
         );
+        signals_pass(&mut signals, now_hour, max);
         match every {
             Some(s) => std::thread::sleep(std::time::Duration::from_secs(s.max(1))),
             None => return Ok(()),
         }
     }
+}
+
+/// The signals files due (`fill`): errors are logged, never fatal.
+fn signals_pass(b: &mut history_columns::signals::Builder, now_hour: i64, max: u64) {
+    use history_columns::signals::Built as S;
+    let t = Instant::now();
+    b.set_cold_before(now_hour - 3);
+    let r = b.fill(max, &mut |h, r| {
+        let name = hour_name(h * HOUR_MS);
+        match r {
+            Ok(S::Written { .. }) => {
+                eprintln!("{}", json!({"signals": name, "result": r.as_ref().ok()}))
+            }
+            Ok(S::Skipped(why)) => eprintln!("{}", json!({"signals_skipped": name, "why": why})),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "{}",
+                json!({"signals_error": name, "error": format!("{e:#}")})
+            ),
+        }
+    });
+    match r {
+        Ok(st) => println!(
+            "{}",
+            json!({"signals_fill": st, "seconds": t.elapsed().as_secs_f64()})
+        ),
+        Err(e) => eprintln!("{}", json!({"signals_error": format!("{e:#}")})),
+    }
+}
+
+fn signals_status(dir: &Path, args: &[String]) -> Result<()> {
+    use history_columns::signals::Status;
+    let verbose = flag(args, "--verbose");
+    let b = history_columns::signals::Builder::open(dir)?;
+    let (mut current, mut due, mut waiting, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    for h in b.hours()? {
+        let st = b.status(h)?;
+        match &st {
+            Status::Current => {
+                current += 1;
+                let name = hour_name(h * HOUR_MS);
+                bytes += std::fs::metadata(history_columns::signals::path(dir, &name))
+                    .map_or(0, |m| m.len());
+            }
+            Status::Due(_) => due += 1,
+            Status::Waiting => waiting += 1,
+            Status::NotStored => continue,
+        }
+        if verbose {
+            println!("{}", json!({"hour": hour_name(h * HOUR_MS), "state": st}));
+        }
+    }
+    println!(
+        "{}",
+        json!({"current": current, "due": due, "waiting": waiting, "bytes": bytes})
+    );
+    Ok(())
+}
+
+fn signals_build(dir: &Path, args: &[String]) -> Result<()> {
+    let hours = hours_of(args)?.context("--hours NAME,... is required")?;
+    let force = flag(args, "--force");
+    let mut b = history_columns::signals::Builder::open(dir)?;
+    for h in hours {
+        let t = Instant::now();
+        let r = b.build(h, force)?;
+        println!(
+            "{}",
+            json!({"hour": hour_name(h * HOUR_MS), "result": r, "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
+    Ok(())
 }
 
 fn build(dir: &Path, args: &[String]) -> Result<()> {
@@ -274,11 +357,15 @@ fn main() -> Result<()> {
         (Some("build"), Some(d)) => build(d, &args[3..]),
         (Some("status"), Some(d)) => status(d, &args[3..]),
         (Some("verify"), Some(d)) => verify(d, &args[3..]),
+        (Some("signals-status"), Some(d)) => signals_status(d, &args[3..]),
+        (Some("signals-build"), Some(d)) => signals_build(d, &args[3..]),
         _ => bail!(
             "usage: thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
              | build DIR --hours NAME,... [--force]\n\
              | status DIR [--verbose] [--full]\n\
-             | verify DIR [--hours NAME,...] [--sample N]"
+             | verify DIR [--hours NAME,...] [--sample N]\n\
+             | signals-status DIR [--verbose]\n\
+             | signals-build DIR --hours NAME,... [--force]"
         ),
     }
 }

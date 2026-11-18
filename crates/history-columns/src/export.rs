@@ -119,6 +119,12 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
     w.column("priceUsd", &b.price_usd);
     w.column("quotePriceUsd", &b.quote_price_usd);
     w.column("usdValue", &b.usd_value);
+    // Only in a read that named it (`columns`), listed in `columnSet`.
+    if b.columns
+        .is_some_and(|m| m & funrun_proto::columns::column::SIGNAL_FLAGS != 0)
+    {
+        w.column("signalFlags", &b.signal_flags);
+    }
     if let Some(m) = &b.market {
         market(&mut w, m);
     }
