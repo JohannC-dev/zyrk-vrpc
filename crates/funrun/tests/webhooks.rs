@@ -1154,3 +1154,38 @@ async fn a_full_queue_can_drop_instead_of_failing() {
     assert_eq!(log["dropped"], 1);
     h.close().await;
 }
+
+#[test]
+fn raw_format_sends_data_alone_for_discord_and_telegram() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let o = opts();
+    let body: funrun::webhooks::ConfigBody = serde_json::from_value(
+        json!({"url": "https://discord.com/api/webhooks/1/x", "format": "raw"}),
+    )
+    .unwrap();
+    let config = db.tx(|s| s.put_webhook("r", &body, &o, now_ms())).unwrap();
+    assert_eq!(config["format"], "raw");
+    let data = json!({"content": "buy ABC"});
+    db.tx(|s| s.enqueue_webhook("r", "send", None, Some(0), data.clone(), &o, now_ms()))
+        .unwrap();
+    let leased = db.tx(|s| s.lease_webhooks(8, 8, &o, now_ms())).unwrap();
+    assert_eq!(leased.len(), 1);
+    let sent: serde_json::Value =
+        serde_json::from_str(leased[0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent, data, "no envelope");
+    assert!(leased[0]["headers"]["x-zyrk-id"].is_string(), "id still in headers");
+    // Notices get the text in `content` (Discord) and `text` (Telegram).
+    let n = funrun::webhooks::notice(funrun::webhooks::Format::Raw, "hi", json!({"m": 1}));
+    assert_eq!(n["content"], "hi");
+    assert_eq!(n["text"], "hi");
+    // Default stays the envelope; an unknown format is refused.
+    let body: funrun::webhooks::ConfigBody =
+        serde_json::from_value(json!({"url": "https://discord.com/api/webhooks/1/x"})).unwrap();
+    let config = db.tx(|s| s.put_webhook("r", &body, &o, now_ms())).unwrap();
+    assert_eq!(config["format"], "envelope");
+    assert!(serde_json::from_value::<funrun::webhooks::ConfigBody>(
+        json!({"url": "https://x.example", "format": "xml"})
+    )
+    .is_err());
+}

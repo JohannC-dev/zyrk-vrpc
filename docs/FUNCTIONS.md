@@ -2298,7 +2298,7 @@ zyrk webhook get | delete
 ```
 
 Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
-`{url, events?, enabled?}`, `GET /v1/functions/webhook`,
+`{url, events?, enabled?, format?}`, `GET /v1/functions/webhook`,
 `DELETE /v1/functions/webhook`, `POST /v1/functions/webhook/rotate`
 `{keepPreviousMs?, force?}`, `POST /v1/functions/webhook/test`,
 `GET /v1/functions/webhook/deliveries?limit=50`.
@@ -2316,6 +2316,38 @@ Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
   limite), ou un code précis (`cpu_limit`, `read_time_limit`, …). Message de
   type `execution.failed` ou `execution.limit`, `data = { error }`. Par défaut :
   aucune.
+- `format` : `envelope` (par défaut, voir [Recevoir](#recevoir)) ou `raw` :
+  le corps envoyé est **`data` seul**, sans enveloppe. Pour Discord ou Telegram
+  (voir ci-dessous).
+
+### Discord et Telegram
+
+Un programme n'a pas accès au réseau : pour écrire dans Discord ou Telegram,
+mettez leur URL comme webhook du compte, en `format: "raw"`, et envoyez
+directement le corps qu'ils attendent.
+
+```sh
+# Discord : URL du webhook du salon (Paramètres du salon → Intégrations)
+zyrk webhook set https://discord.com/api/webhooks/<id>/<jeton> --raw
+# Telegram : chat_id dans l'URL
+zyrk webhook set "https://api.telegram.org/bot<jeton>/sendMessage?chat_id=<chat>" --raw
+```
+
+```ts
+await ctx.webhook.send({ content: "achat ABC" });   // Discord
+await ctx.webhook.send({ text: "achat ABC" });      // Telegram
+```
+
+- `zyrk webhook test` et les alertes `events` mettent leur texte dans
+  `content` **et** `text` : ils passent dans les deux.
+- Il n'y a plus d'`id` ni de `seq` dans le corps (ils restent dans les en-têtes
+  `x-zyrk-id`, `x-zyrk-seq`). Livraison *au moins une fois* : un message peut
+  rarement arriver deux fois.
+- Discord limite le débit (`429`) : l'attente demandée est respectée. Un corps
+  refusé (`400`, par exemple sans `content`) est un échec immédiat, visible
+  dans `deliveries`.
+- Un seul webhook par compte : pour Discord **et** Telegram, il faut un
+  relais à vous (en `envelope`).
 
 ### Recevoir
 

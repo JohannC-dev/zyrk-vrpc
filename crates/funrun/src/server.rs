@@ -782,12 +782,14 @@ async fn webhook(
         }
         (Some("test"), 3, &Method::POST) => {
             let queued = engine.db.tx(|s| {
+                let message = "Test message from Zyrk hosted functions";
+                let format = s.webhook_format(account)?;
                 s.enqueue_webhook(
                     account,
                     "test",
                     None,
                     None,
-                    json!({"message": "Test message from Zyrk hosted functions"}),
+                    crate::webhooks::notice(format, message, json!({"message": message})),
                     options,
                     now_ms(),
                 )

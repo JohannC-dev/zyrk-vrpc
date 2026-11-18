@@ -94,7 +94,7 @@ pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS webhooks(account TEXT PRIMARY KEY, url TEXT NOT NULL, events TEXT NOT NULL,
       enabled INTEGER NOT NULL, secret TEXT NOT NULL, previous TEXT, previous_until INTEGER,
       next_seq INTEGER NOT NULL DEFAULT 1, dropped INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL,
-      slow_until INTEGER, failed_total INTEGER NOT NULL DEFAULT 0);
+      slow_until INTEGER, failed_total INTEGER NOT NULL DEFAULT 0, format TEXT NOT NULL DEFAULT 'envelope');
     CREATE TABLE IF NOT EXISTS webhook_seq(account TEXT PRIMARY KEY, next_seq INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS webhook_messages(id TEXT PRIMARY KEY, account TEXT NOT NULL, seq INTEGER NOT NULL,
       kind TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
@@ -114,6 +114,7 @@ pub fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         ("webhooks", "slow_until", "INTEGER"),
         ("webhooks", "failed_total", "INTEGER NOT NULL DEFAULT 0"),
         ("webhook_messages", "head_since", "INTEGER"),
+        ("webhooks", "format", "TEXT NOT NULL DEFAULT 'envelope'"),
     ] {
         let present: bool = conn.query_row(
             &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"),
@@ -330,6 +331,40 @@ pub struct ConfigBody {
     pub events: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// `envelope` (default): `{id, seq, type, …, data}`. `raw`: the body is
+    /// `data` alone, for receivers with their own format (Discord, Telegram).
+    #[serde(default)]
+    pub format: Format,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    #[default]
+    Envelope,
+    Raw,
+}
+
+impl Format {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Format::Envelope => "envelope",
+            Format::Raw => "raw",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        if s == "raw" { Format::Raw } else { Format::Envelope }
+    }
+}
+
+/// Text of a test message or failure alert. With `format: "raw"` it is also
+/// put in `content` (Discord) and `text` (Telegram) so both accept it.
+pub fn notice(format: Format, message: &str, mut data: Value) -> Value {
+    if format == Format::Raw && let Value::Object(map) = &mut data {
+        map.insert("content".into(), json!(message));
+        map.insert("text".into(), json!(message));
+    }
+    data
 }
 
 fn yes() -> bool {
@@ -345,6 +380,7 @@ struct Row {
     previous_until: Option<i64>,
     next_seq: i64,
     dropped: i64,
+    format: Format,
 }
 
 fn mask(secret: &str) -> String {
@@ -360,7 +396,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT url,events,enabled,secret,previous,previous_until,next_seq,dropped FROM webhooks WHERE account=?",
+                "SELECT url,events,enabled,secret,previous,previous_until,next_seq,dropped,format FROM webhooks WHERE account=?",
                 params![account],
                 |r| {
                     Ok(Row {
@@ -372,10 +408,16 @@ impl Store {
                         previous_until: r.get(5)?,
                         next_seq: r.get(6)?,
                         dropped: r.get(7)?,
+                        format: Format::parse(&r.get::<_, String>(8)?),
                     })
                 },
             )
             .optional()?)
+    }
+
+    /// The configured body format (`envelope` when none is configured).
+    pub fn webhook_format(&self, account: &str) -> Result<Format> {
+        Ok(self.webhook_row(account)?.map_or(Format::Envelope, |r| r.format))
     }
 
     fn webhook_counts(&self, account: &str) -> Result<(i64, i64)> {
@@ -401,6 +443,7 @@ impl Store {
             "url": row.url,
             "events": row.events,
             "enabled": row.enabled,
+            "format": row.format.as_str(),
             "secret": mask(&row.secret),
             "previousSecret": previous.map(mask),
             "previousSecretUntil": previous.and(row.previous_until),
@@ -430,8 +473,8 @@ impl Store {
         let events = serde_json::to_string(&body.events)?;
         let created = if let Some(row) = self.webhook_row(account)? {
             self.conn.execute(
-                "UPDATE webhooks SET url=?, events=?, enabled=?, updated=? WHERE account=?",
-                params![body.url, events, body.enabled, now, account],
+                "UPDATE webhooks SET url=?, events=?, enabled=?, format=?, updated=? WHERE account=?",
+                params![body.url, events, body.enabled, body.format.as_str(), now, account],
             )?;
             // Nothing is given up while a webhook is disabled: its head's
             // give-up clock starts again when it is enabled again.
@@ -446,9 +489,9 @@ impl Store {
         } else {
             let secret = new_secret();
             self.conn.execute(
-                "INSERT INTO webhooks(account,url,events,enabled,secret,updated,next_seq) VALUES(?1,?2,?3,?4,?5,?6, \
-                 COALESCE((SELECT next_seq FROM webhook_seq WHERE account=?1),1))",
-                params![account, body.url, events, body.enabled, secret, now],
+                "INSERT INTO webhooks(account,url,events,enabled,secret,updated,next_seq,format) VALUES(?1,?2,?3,?4,?5,?6, \
+                 COALESCE((SELECT next_seq FROM webhook_seq WHERE account=?1),1),?7)",
+                params![account, body.url, events, body.enabled, secret, now, body.format.as_str()],
             )?;
             self.conn
                 .execute("DELETE FROM webhook_seq WHERE account=?", params![account])?;
@@ -575,6 +618,9 @@ impl Store {
         if let Some(index) = index {
             body["index"] = json!(index);
         }
+        if row.format == Format::Raw {
+            body = body["data"].take();
+        }
         self.conn.execute(
             "INSERT INTO webhook_messages(id,account,seq,kind,created,body,state,next_at) VALUES(?,?,?,?,?,?,'pending',?)",
             params![id, account, seq, kind, now, body.to_string(), now],
@@ -614,7 +660,14 @@ impl Store {
             kind,
             Some(job),
             None,
-            json!({"error": error}),
+            notice(
+                row.format,
+                &format!(
+                    "Execution {} ({}.{}) failed: {}",
+                    job.id, job.program, job.function, error.code
+                ),
+                json!({"error": error}),
+            ),
             options,
             now_ms(),
         ) {
