@@ -965,7 +965,9 @@ async fn snapshots_route_answers_as_the_reader() {
         .token_snapshots(&funrun_proto::snapshots::parse(&query, 0).unwrap())
         .unwrap()
         .to_json();
-    let (status, got) = s.post("/v1/snapshots", "acct", json!({ "query": query })).await;
+    let (status, got) = s
+        .post("/v1/snapshots", "acct", json!({ "query": query }))
+        .await;
     assert_eq!(status, 200, "{got}");
     assert_eq!(want["coverage"]["snapshotsUntilMs"], json!((H0 + 6) * H));
     assert_eq!(timeless(got), timeless(want));

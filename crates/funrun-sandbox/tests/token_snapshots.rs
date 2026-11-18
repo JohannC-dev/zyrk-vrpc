@@ -21,7 +21,12 @@ fn rows(hour: i64) -> Vec<Value> {
     for c in 0..3u64 {
         let m = address("smint", k * 3 + c);
         let creator = address("screator", c);
-        let mut r = trade(&m, hour * H + 60_000 * c as i64, 0, &[("buy", &creator, "1000000", "0.5")]);
+        let mut r = trade(
+            &m,
+            hour * H + 60_000 * c as i64,
+            0,
+            &[("buy", &creator, "1000000", "0.5")],
+        );
         r["action"] = "create".into();
         r["pool"] = "pump".into();
         r.as_object_mut().unwrap().remove("poolId");
@@ -33,10 +38,20 @@ fn rows(hour: i64) -> Vec<Value> {
         let side = if i % 4 == 3 { "sell" } else { "buy" };
         let tok = format!("{}.{:06}", 10 + i * 3, i * 7);
         let q = format!("0.{:09}", 1 + i * 104_729);
-        v.push(trade(&m, hour * H + 20_000 + i as i64 * 15_000, 0, &[(side, &w, &tok, &q)]));
+        v.push(trade(
+            &m,
+            hour * H + 20_000 + i as i64 * 15_000,
+            0,
+            &[(side, &w, &tok, &q)],
+        ));
     }
     // A creator sells at 4 minutes.
-    v.push(trade(&address("smint", k * 3), hour * H + 240_000, 0, &[("sell", &address("screator", 0), "400000", "0.2")]));
+    v.push(trade(
+        &address("smint", k * 3),
+        hour * H + 240_000,
+        0,
+        &[("sell", &address("screator", 0), "400000", "0.2")],
+    ));
     for (line, r) in v.iter_mut().enumerate() {
         r["_archiveLine"] = (line as u64).into();
     }
@@ -95,7 +110,10 @@ fn snapshots_equal_javascript_over_ctx_data() {
     let built = build_on_disk(&hours, 8, 64).unwrap();
     let dir = built.dir.path();
     let mut b = history_columns::token_snap::build::Builder::open(dir).unwrap();
-    assert_eq!(b.pass(i64::MAX / 4, u64::MAX, &mut |_| {}).unwrap().built, 3);
+    assert_eq!(
+        b.pass(i64::MAX / 4, u64::MAX, &mut |_| {}).unwrap().built,
+        3
+    );
     let reader: Arc<dyn HistoryReader> = Arc::new(ColumnsReader::open(dir, Live::Off).unwrap());
     let mut fake = Fake::with_reader(reader, 2);
     let mints: Vec<String> = (0..9).map(|i| address("smint", i)).collect();

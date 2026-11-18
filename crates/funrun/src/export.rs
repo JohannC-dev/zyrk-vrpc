@@ -222,12 +222,11 @@ impl HistoryExport {
                 DataCall::Totals { mint, quote } => r.token_totals(mint, quote.as_deref()),
                 DataCall::Info { mint } => r.token_info(mint),
                 DataCall::Volume { params } => r.volume_search(params),
-                DataCall::Snapshots { query } => {
-                    funrun_proto::snapshots::parse(query, now).and_then(|q| {
+                DataCall::Snapshots { query } => funrun_proto::snapshots::parse(query, now)
+                    .and_then(|q| {
                         r.token_snapshots(&q)
                             .map(|a| funrun_proto::compute::ComputeResult::to_json(&a))
-                    })
-                }
+                    }),
             };
             let result = result.map(|v| v.to_string());
             let ms = t0.elapsed().as_secs_f64() * 1000.0;

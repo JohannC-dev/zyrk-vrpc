@@ -332,8 +332,8 @@ pub(crate) fn top(v: &mut [i64]) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::age_ms;
+    use super::*;
 
     #[test]
     fn ages_and_crossings() {

@@ -155,7 +155,12 @@ pub fn dump(
             });
         }
         for c in f.creations()? {
-            creations.push((h.hour, c.mint.text(), c.created, c.creator.map(|k| k.text())));
+            creations.push((
+                h.hour,
+                c.mint.text(),
+                c.created,
+                c.creator.map(|k| k.text()),
+            ));
         }
     }
     Ok((out, creations))

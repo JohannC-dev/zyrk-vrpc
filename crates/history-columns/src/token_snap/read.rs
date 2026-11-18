@@ -72,7 +72,8 @@ pub(crate) fn read(
     let man = Manifest::read(dir).unwrap_or_default();
     let valid = valid_prefix(dir, &hours, &man, false);
     let gens: FxMap<i64, u64> = man.entries.iter().map(|e| (e.hour, e.generation)).collect();
-    let ages: Option<BTreeSet<u32>> = ages.map(|a| a.iter().filter_map(|&m| age_index(m)).collect());
+    let ages: Option<BTreeSet<u32>> =
+        ages.map(|a| a.iter().filter_map(|&m| age_index(m)).collect());
     let (lo, hi) = match want {
         Want::Window(s, e) => (*s, *e - 1),
         Want::Points(p) => (
@@ -118,7 +119,9 @@ pub(crate) fn read(
                         Want::Points(p) => p.contains_key(&c.mint),
                     };
                     if keep {
-                        created_of.entry(c.mint.clone()).or_insert((c.created, h.hour));
+                        created_of
+                            .entry(c.mint.clone())
+                            .or_insert((c.created, h.hour));
                         creators.entry(c.mint).or_insert(c.creator);
                     }
                 }
@@ -185,11 +188,9 @@ pub(crate) fn read(
             Want::Points(p) => p.iter().map(|(k, v)| (k.clone(), v.0)).collect(),
         };
         for (m, created) in known {
-            let built = created_of.get(&m).is_some_and(|c| {
-                hours[..valid]
-                    .last()
-                    .is_some_and(|l| l.hour >= c.1)
-            });
+            let built = created_of
+                .get(&m)
+                .is_some_and(|c| hours[..valid].last().is_some_and(|l| l.hour >= c.1));
             if !last.contains_key(&m) && built {
                 last.insert(
                     m.clone(),
@@ -241,8 +242,11 @@ pub(crate) fn read(
         }
     }
     out.sort_by(|a, b| {
-        (a.created, &a.mint, a.age.map_or(u64::MAX, |k| k as u64))
-            .cmp(&(b.created, &b.mint, b.age.map_or(u64::MAX, |k| k as u64)))
+        (a.created, &a.mint, a.age.map_or(u64::MAX, |k| k as u64)).cmp(&(
+            b.created,
+            &b.mint,
+            b.age.map_or(u64::MAX, |k| k as u64),
+        ))
     });
     let creator_of = |m: &Key| -> Option<String> {
         match want {
@@ -251,7 +255,7 @@ pub(crate) fn read(
         }
     };
     let n = out.len();
-    let mut text: Vec<Vec<Option<String>>> = vec![Vec::with_capacity(n); 4];
+    let mut text: Vec<Vec<Option<String>>> = (0..4).map(|_| Vec::with_capacity(n)).collect();
     let mut cols: Vec<(String, Column)> = Vec::new();
     // Build row by row into named vectors.
     let mut num: FxMap<&'static str, Vec<f64>> = FxMap::default();
@@ -279,8 +283,14 @@ pub(crate) fn read(
         let mut put = |k: &'static str, v: f64| num.entry(k).or_default().push(v);
         put("ageMs", o.age.map_or(nan, |k| age_ms(k) as f64));
         put("createdMs", c);
-        put("quoteDecimals", if o.quote.is_some() { qd as f64 } else { nan });
-        put("tokenDecimals", if o.quote.is_some() { td as f64 } else { nan });
+        put(
+            "quoteDecimals",
+            if o.quote.is_some() { qd as f64 } else { nan },
+        );
+        put(
+            "tokenDecimals",
+            if o.quote.is_some() { td as f64 } else { nan },
+        );
         let last_trade = at(r[F::LAST_AGE]);
         put(
             "asOfMs",
@@ -312,7 +322,10 @@ pub(crate) fn read(
         put("top1Share", tk(r[F::TOP1]) / 1e9);
         put("top10Share", tk(r[F::TOP10]) / 1e9);
         let (b, s) = (r[F::CREATOR_BOUGHT], r[F::CREATOR_SOLD]);
-        put("creatorSoldShare", if b == 0 { nan } else { s as f64 / b as f64 });
+        put(
+            "creatorSoldShare",
+            if b == 0 { nan } else { s as f64 / b as f64 },
+        );
         put("creatorFirstSellMs", at(r[F::CREATOR_FIRST_SELL]));
         put("migratedMs", at(r[F::MIGRATED]));
         put("curveEndMs", at(r[F::CURVE_END]));
@@ -406,7 +419,9 @@ fn creations_of(
     since: i64,
     until: i64,
 ) -> Result<FxMap<Key, (i64, Option<String>)>, funrun_proto::columns::ReadError> {
-    use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter, market_flags as mf};
+    use funrun_proto::columns::{
+        HistoryReader, ReadRequest, Scope, SideFilter, market_flags as mf,
+    };
     const WINDOW: i64 = 30 * 24 * HOUR;
     let mut out: FxMap<Key, (i64, Option<String>)> = FxMap::default();
     let mut w = since.max(0);

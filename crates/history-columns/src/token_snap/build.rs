@@ -171,7 +171,11 @@ impl History for TokenReads<'_> {
                     let slot = b.slot[i];
                     let sq = seq(
                         b.hour,
-                        if slot.is_finite() && slot >= 0.0 { slot as u64 } else { 0 },
+                        if slot.is_finite() && slot >= 0.0 {
+                            slot as u64
+                        } else {
+                            0
+                        },
                         o.map_or(u32::MAX, |o| o.tx_index[i]),
                         o.map_or(u16::MAX, |o| o.event_index[i]),
                         b.line[i],
@@ -485,8 +489,8 @@ impl Tracker {
     /// Rebuilds the wallet dictionary from the tokens held when most of its
     /// wallets belong to tokens gone.
     fn compact_if_needed(&mut self) {
-        let live: usize = self.toks.iter().flatten().map(Tok::wallets).sum::<usize>()
-            + self.by_mint.len();
+        let live: usize =
+            self.toks.iter().flatten().map(Tok::wallets).sum::<usize>() + self.by_mint.len();
         if self.wallets.len() < COMPACT_MIN.max(COMPACT_FACTOR * live) {
             return;
         }
@@ -611,7 +615,10 @@ fn bad_hours(db: &rusqlite::Connection, hours: &[StoreHour]) -> Result<Vec<i64>>
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if let (Some(f), Some(l)) = (hours.first(), hours.last()) {
         for (a, b) in gaps {
-            let (ha, hb) = (a.div_euclid(HOUR).max(f.hour), (b - 1).div_euclid(HOUR).min(l.hour));
+            let (ha, hb) = (
+                a.div_euclid(HOUR).max(f.hour),
+                (b - 1).div_euclid(HOUR).min(l.hour),
+            );
             bad.extend(ha..=hb);
         }
     }
@@ -620,6 +627,10 @@ fn bad_hours(db: &rusqlite::Connection, hours: &[StoreHour]) -> Result<Vec<i64>>
     Ok(bad)
 }
 
+/// An hour loaded: its dictionary, creations, pieces, and whether they came
+/// from its `cols.t2`.
+type Loaded = (Keys, Vec<Create>, Vec<Piece>, bool);
+
 /// The pieces, creations and dictionary of a sealed hour (its derived file
 /// when current, else its blocks), order columns filled from `order.t2`.
 fn load(
@@ -627,7 +638,7 @@ fn load(
     all: &mut AllHours,
     files: &HourFiles,
     seal: derived::Content,
-) -> Result<Option<(Keys, Vec<Create>, Vec<Piece>, bool)>> {
+) -> Result<Option<Loaded>> {
     let (keys, creates, mut pieces, from_cols) = match derived::DerivedHour::open(dir, &files.name)
         .and_then(|d| d.check(files, seal).map(|_| d))
     {
@@ -669,9 +680,10 @@ impl Builder {
 
     /// Memory of the tracker (`null` without one).
     pub fn tracker_stats(&self) -> Value {
-        self.state
-            .as_ref()
-            .map_or(Value::Null, |(h, t)| json!({"hour": h, "tracker": t.stats()}))
+        self.state.as_ref().map_or(
+            Value::Null,
+            |(h, t)| json!({"hour": h, "tracker": t.stats()}),
+        )
     }
 
     /// Store hours and how many are built and current, from the manifest.
@@ -712,7 +724,11 @@ impl Builder {
             man.write(&self.dir)?;
         }
         let last_valid = valid.checked_sub(1).map(|i| hours[i].hour);
-        if self.state.as_ref().is_some_and(|(h, _)| Some(*h) != last_valid) {
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|(h, _)| Some(*h) != last_valid)
+        {
             if valid < hours.len() {
                 st.rebuilt_from = Some(hours[valid].name.clone());
             }
@@ -742,7 +758,9 @@ impl Builder {
             let Some((files, seal)) = derived::files_and_seal(&self.all, h.hour)? else {
                 break;
             };
-            if derived::current(&self.dir, &files, seal).is_err() && now_ms < end + self.cols_wait_ms {
+            if derived::current(&self.dir, &files, seal).is_err()
+                && now_ms < end + self.cols_wait_ms
+            {
                 st.waiting = Some(format!("{}: cols.t2", h.name));
                 break;
             }
@@ -753,7 +771,9 @@ impl Builder {
             let order = order_id(&self.dir, h);
             let t0 = Instant::now();
             let cpu0 = crate::compute::thread_cpu_ns();
-            let Some((keys, creates, pieces, from_cols)) = load(&self.dir, &mut self.all, &files, seal)? else {
+            let Some((keys, creates, pieces, from_cols)) =
+                load(&self.dir, &mut self.all, &files, seal)?
+            else {
                 break;
             };
             let load_ns = crate::compute::thread_cpu_ns() - cpu0;
@@ -808,12 +828,14 @@ impl Builder {
             st.built += 1;
             st.bytes += ws.bytes;
             let cpu = crate::compute::thread_cpu_ns() - cpu0;
-            log(json!({"snapshots": h.name, "bytes": ws.bytes, "tokens": ws.tokens,
+            log(
+                json!({"snapshots": h.name, "bytes": ws.bytes, "tokens": ws.tokens,
                 "ageRows": ws.age_rows, "endRows": ws.end_rows, "creations": ws.creations,
                 "trades": out.trades, "mints": out.mints, "woken": out.woken, "wokenFound": out.woken_found, "wakeCpuMs": out.wake_ns as f64 / 1e6,
                 "loadCpuMs": load_ns as f64 / 1e6, "cpuMs": cpu as f64 / 1e6,
                 "fromCols": from_cols, "ordered": ordered,
-                "seconds": t0.elapsed().as_secs_f64(), "memory": self.tracker_stats()}));
+                "seconds": t0.elapsed().as_secs_f64(), "memory": self.tracker_stats()}),
+            );
         }
         if !gen_used {
             man.next_gen -= 1;
@@ -830,7 +852,11 @@ pub(crate) fn valid_prefix(dir: &Path, hours: &[StoreHour], man: &Manifest, deep
     let Some(first) = hours.first() else {
         return 0;
     };
-    let mut e = man.entries.iter().filter(|e| e.hour >= first.hour).peekable();
+    let mut e = man
+        .entries
+        .iter()
+        .filter(|e| e.hour >= first.hour)
+        .peekable();
     let mut n = 0;
     for h in hours {
         let Some(x) = e.next() else {
@@ -843,7 +869,9 @@ pub(crate) fn valid_prefix(dir: &Path, hours: &[StoreHour], man: &Manifest, deep
             let ok = file::footer(&file::path(dir, &h.name))
                 .ok()
                 .flatten()
-                .is_some_and(|s| s.generation == x.generation && s.revision == h.revision && s.seal == h.seal);
+                .is_some_and(|s| {
+                    s.generation == x.generation && s.revision == h.revision && s.seal == h.seal
+                });
             if !ok || order_id(dir, h) != x.order {
                 break;
             }
@@ -861,4 +889,3 @@ pub(crate) fn rows_of(f: &file::SnapFile) -> Result<Vec<TokRows>> {
     }
     Ok(v)
 }
-

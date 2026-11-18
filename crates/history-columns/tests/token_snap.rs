@@ -12,13 +12,13 @@
 //! an hour is resealed, and through `HistoryReader::token_snapshots`.
 mod snapref;
 mod support;
-use snapref::*;
 use anyhow::Result;
 use funrun_proto::columns::HistoryReader;
 use funrun_proto::compute::Column;
 use history_columns::token_snap::{self, Dumped, F, NF, age_ms, build::Builder};
 use history_columns::{ColumnsReader, Live};
 use serde_json::{Value, json};
+use snapref::*;
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 use token_history::serve::ops::{SOL_MINT, USDC_MINT};
@@ -62,8 +62,8 @@ fn create(m: &str, ts: i64, creator: &str, buy: Option<&str>) -> Value {
     let mut r = row(m, ts, SOL_MINT, true, &ops);
     r["action"] = "create".into();
     r["txSigner"] = creator.into();
-    if buy.is_some() {
-        r["initialBuy"] = n(buy.unwrap());
+    if let Some(b) = buy {
+        r["initialBuy"] = n(b);
     }
     r
 }
@@ -85,15 +85,36 @@ fn rows(hour: i64) -> Vec<Value> {
         rng
     };
     if k == 0 {
-        v.push(create(&mint(0), base + 30_000, &wallet(100), Some("30000000")));
+        v.push(create(
+            &mint(0),
+            base + 30_000,
+            &wallet(100),
+            Some("30000000"),
+        ));
         // Mint 5 lives 3 minutes.
-        v.push(create(&mint(5), base + 10 * MIN, &wallet(105), Some("1000")));
+        v.push(create(
+            &mint(5),
+            base + 10 * MIN,
+            &wallet(105),
+            Some("1000"),
+        ));
         for j in 1..=3 {
-            v.push(row(&mint(5), base + (10 + j) * MIN, SOL_MINT, true, &[("buy", &wallet(30 + j as u64), "77", "0.001")]));
+            v.push(row(
+                &mint(5),
+                base + (10 + j) * MIN,
+                SOL_MINT,
+                true,
+                &[("buy", &wallet(30 + j as u64), "77", "0.001")],
+            ));
         }
     }
     if k == 1 {
-        v.push(create(&mint(1), base + 10 * MIN, &wallet(101), Some("1000000")));
+        v.push(create(
+            &mint(1),
+            base + 10 * MIN,
+            &wallet(101),
+            Some("1000000"),
+        ));
     }
     if k == 2 {
         v.push(create(&mint(3), base + 5 * MIN, &wallet(103), None));
@@ -109,7 +130,11 @@ fn rows(hour: i64) -> Vec<Value> {
     for i in 0..140u64 {
         let ts = base + 40_000 + i as i64 * 25_000 + (next() % 9_000) as i64;
         let (m, q, curve) = match i % 10 {
-            0..=3 => (mint(0), if i % 17 == 3 { USDC_MINT } else { SOL_MINT }, ts < H0 * H + 40 * MIN),
+            0..=3 => (
+                mint(0),
+                if i % 17 == 3 { USDC_MINT } else { SOL_MINT },
+                ts < H0 * H + 40 * MIN,
+            ),
             4 if k == 1 && ts < base + 25 * MIN => continue,
             4 if k == 1 || k == 6 || k == 8 => (mint(1), SOL_MINT, true),
             5 => (mint(2), SOL_MINT, false),
@@ -128,7 +153,16 @@ fn rows(hour: i64) -> Vec<Value> {
         let mut ops = vec![(side, w.as_str(), a.as_str(), qa.as_str())];
         let w2 = wallet(next() % 12);
         if i % 13 == 5 {
-            ops.push(("sell", w2.as_str(), "17", if q == USDC_MINT { "0.000123" } else { "0.000000123" }));
+            ops.push((
+                "sell",
+                w2.as_str(),
+                "17",
+                if q == USDC_MINT {
+                    "0.000123"
+                } else {
+                    "0.000000123"
+                },
+            ));
         }
         // Not exact at 6 decimals: rejected for the token.
         if i % 29 == 7 {
@@ -138,28 +172,73 @@ fn rows(hour: i64) -> Vec<Value> {
     }
     // Creators sell, minutes after their creation.
     if k == 0 {
-        v.push(row(&mint(0), base + 4 * MIN, SOL_MINT, true, &[("sell", &wallet(100), "10000000", "0.2")]));
-        v.push(row(&mint(0), base + 50 * MIN, SOL_MINT, false, &[("sell", &wallet(100), "5000000", "0.1")]));
+        v.push(row(
+            &mint(0),
+            base + 4 * MIN,
+            SOL_MINT,
+            true,
+            &[("sell", &wallet(100), "10000000", "0.2")],
+        ));
+        v.push(row(
+            &mint(0),
+            base + 50 * MIN,
+            SOL_MINT,
+            false,
+            &[("sell", &wallet(100), "5000000", "0.1")],
+        ));
     }
     if k == 1 {
         // Mint 1 lives 15 minutes, then sleeps until H0 + 6.
         for j in 0..6 {
             let w = wallet(20 + j);
-            v.push(row(&mint(1), base + 10 * MIN + 20_000 + j as i64 * 150_000, SOL_MINT, true,
-                &[(if j % 3 == 2 { "sell" } else { "buy" }, &w, "123.456789", "0.01")]));
+            v.push(row(
+                &mint(1),
+                base + 10 * MIN + 20_000 + j as i64 * 150_000,
+                SOL_MINT,
+                true,
+                &[(
+                    if j % 3 == 2 { "sell" } else { "buy" },
+                    &w,
+                    "123.456789",
+                    "0.01",
+                )],
+            ));
         }
-        v.push(row(&mint(1), base + 12 * MIN, SOL_MINT, true, &[("sell", &wallet(101), "400000", "0.3")]));
+        v.push(row(
+            &mint(1),
+            base + 12 * MIN,
+            SOL_MINT,
+            true,
+            &[("sell", &wallet(101), "400000", "0.3")],
+        ));
     }
     if k == 2 {
-        v.push(row(&mint(3), base + 8 * MIN, SOL_MINT, true, &[("buy", &wallet(7), "5000", "0.005")]));
+        v.push(row(
+            &mint(3),
+            base + 8 * MIN,
+            SOL_MINT,
+            true,
+            &[("buy", &wallet(7), "5000", "0.005")],
+        ));
     }
     // Filed here, timestamped in the previous hour (sequence time stays).
     if k > 0 {
-        v.push(row(&mint(0), base - 20_000, SOL_MINT, false, &[("buy", &wallet(3), "5", "0.25")]));
+        v.push(row(
+            &mint(0),
+            base - 20_000,
+            SOL_MINT,
+            false,
+            &[("buy", &wallet(3), "5", "0.25")],
+        ));
     }
     // A big amount (exact beyond 2^53).
-    v.push(row(&mint(0), base + 51 * MIN, SOL_MINT, false,
-        &[("buy", &wallet(4), "9999999999.999999", "123.456789012")]));
+    v.push(row(
+        &mint(0),
+        base + 51 * MIN,
+        SOL_MINT,
+        false,
+        &[("buy", &wallet(4), "9999999999.999999", "123.456789012")],
+    ));
     for (line, r) in v.iter_mut().enumerate() {
         r["_archiveLine"] = (line as u64).into();
     }
@@ -171,7 +250,11 @@ fn rows(hour: i64) -> Vec<Value> {
 fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
     use token_history::order::{RowOrder, flags, order_hour_dir, order_revision, write_order_file};
     let name = token_history::thp2::hour_name(hour * H);
-    let rows = token_history::thp2::Store::open(dir)?.hour_files(hour)?.unwrap().row.rows as u32;
+    let rows = token_history::thp2::Store::open(dir)?
+        .hour_files(hour)?
+        .unwrap()
+        .row
+        .rows as u32;
     let orders: Vec<RowOrder> = (0..rows)
         .map(|r| RowOrder {
             flags: flags::KNOWN | flags::BY_SIGNATURE,
@@ -181,7 +264,14 @@ fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
         .collect();
     let hdir = order_hour_dir(dir, &name);
     std::fs::create_dir_all(&hdir)?;
-    write_order_file(&hdir, order_revision(&name, rows as u64, "fixture"), &orders, &[], &[], &json!({}))?;
+    write_order_file(
+        &hdir,
+        order_revision(&name, rows as u64, "fixture"),
+        &orders,
+        &[],
+        &[],
+        &json!({}),
+    )?;
     Ok(())
 }
 
@@ -210,7 +300,12 @@ fn every_mint() -> Vec<String> {
 }
 
 fn built(dir: &std::path::Path) -> BTreeMap<(i64, String), Dumped> {
-    token_snap::dump(dir).unwrap().0.into_iter().map(|d| ((d.hour, d.mint.clone()), d)).collect()
+    token_snap::dump(dir)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|d| ((d.hour, d.mint.clone()), d))
+        .collect()
 }
 
 fn fill(dir: &std::path::Path, idle: i64, max: u64) -> Result<(Builder, u64)> {
@@ -220,13 +315,29 @@ fn fill(dir: &std::path::Path, idle: i64, max: u64) -> Result<(Builder, u64)> {
     Ok((b, st.built))
 }
 
-fn compare(want: &BTreeMap<(i64, String), Dumped>, got: &BTreeMap<(i64, String), Dumped>, what: &str) {
+fn compare(
+    want: &BTreeMap<(i64, String), Dumped>,
+    got: &BTreeMap<(i64, String), Dumped>,
+    what: &str,
+) {
     for (k, w) in want {
-        let g = got.get(k).unwrap_or_else(|| panic!("{what}: no rows for {k:?}"));
+        let g = got
+            .get(k)
+            .unwrap_or_else(|| panic!("{what}: no rows for {k:?}"));
         assert_eq!(g.created, w.created, "{what} {k:?}: created");
         assert_eq!(g.quote, w.quote, "{what} {k:?}: quote");
-        assert_eq!((g.quote_decimals, g.token_decimals), (w.quote_decimals, w.token_decimals), "{what} {k:?}");
-        assert_eq!(g.rows.len(), w.rows.len(), "{what} {k:?}: rows {:?} vs {:?}", g.rows, w.rows);
+        assert_eq!(
+            (g.quote_decimals, g.token_decimals),
+            (w.quote_decimals, w.token_decimals),
+            "{what} {k:?}"
+        );
+        assert_eq!(
+            g.rows.len(),
+            w.rows.len(),
+            "{what} {k:?}: rows {:?} vs {:?}",
+            g.rows,
+            w.rows
+        );
         for (i, (a, b)) in g.rows.iter().zip(&w.rows).enumerate() {
             for f in 0..NF {
                 assert_eq!(a[f], b[f], "{what} {k:?} row {i} field {f}: {a:?} vs {b:?}");
@@ -244,14 +355,39 @@ fn snapshots_equal_the_same_computation_over_token_reads() -> Result<()> {
     let reader = ColumnsReader::open(dir, Live::Off)?;
     let want = expected(&reader, &every_mint(), &bad_hours(dir));
     // Something of each case is there.
-    assert!(want.keys().any(|(h, m)| *m == mint(1) && *h == H0 + 6), "mint 1 wakes up");
-    assert!(!want.keys().any(|(_, m)| *m == mint(2)), "mint 2 was created before the store");
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::SPAN] > 3)), "ages crossed at once");
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::OTHER_QUOTE] > 0)));
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::SKIPPED] > 0)));
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::MIGRATED] > 0 && r[F::CURVE_END] > 0)));
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::CREATOR_FIRST_SELL] > 0)));
-    assert!(want.values().any(|d| d.rows.iter().any(|r| r[F::FLAGS] == 1)));
+    assert!(
+        want.keys().any(|(h, m)| *m == mint(1) && *h == H0 + 6),
+        "mint 1 wakes up"
+    );
+    assert!(
+        !want.keys().any(|(_, m)| *m == mint(2)),
+        "mint 2 was created before the store"
+    );
+    assert!(
+        want.values().any(|d| d.rows.iter().any(|r| r[F::SPAN] > 3)),
+        "ages crossed at once"
+    );
+    assert!(
+        want.values()
+            .any(|d| d.rows.iter().any(|r| r[F::OTHER_QUOTE] > 0))
+    );
+    assert!(
+        want.values()
+            .any(|d| d.rows.iter().any(|r| r[F::SKIPPED] > 0))
+    );
+    assert!(want.values().any(|d| {
+        d.rows
+            .iter()
+            .any(|r| r[F::MIGRATED] > 0 && r[F::CURVE_END] > 0)
+    }));
+    assert!(
+        want.values()
+            .any(|d| d.rows.iter().any(|r| r[F::CREATOR_FIRST_SELL] > 0))
+    );
+    assert!(
+        want.values()
+            .any(|d| d.rows.iter().any(|r| r[F::FLAGS] == 1))
+    );
     assert!(want.values().any(|d| d.quote.as_deref() == Some(USDC_MINT)));
     // Built without and with derived columns, state kept or dropped every
     // hour (rebuilt from token reads), with restarts.
@@ -290,23 +426,42 @@ fn a_changed_hour_rebuilds_it_and_every_later_one() -> Result<()> {
     order_file(dir, H0 + 2)?;
     let st = b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
     assert_eq!(st.built, 6);
-    assert_eq!(st.rebuilt_from.as_deref(), Some(token_history::thp2::hour_name((H0 + 2) * H).as_str()));
+    assert_eq!(
+        st.rebuilt_from.as_deref(),
+        Some(token_history::thp2::hour_name((H0 + 2) * H).as_str())
+    );
     let reader = ColumnsReader::open(dir, Live::Off)?;
-    compare(&expected(&reader, &every_mint(), &bad_hours(dir)), &built(dir), "new order");
+    compare(
+        &expected(&reader, &every_mint(), &bad_hours(dir)),
+        &built(dir),
+        "new order",
+    );
     assert_eq!(token_snap::dump(dir)?.0.len(), before);
     // A resealed hour (new revision): readers stop before it until rebuilt.
     let src = store()?;
     reseal_from(dir, src.dir.path(), H0 + 3, true, Some("again"))?;
     let (got, _) = token_snap::dump(dir)?;
     assert!(got.iter().all(|d| d.hour < H0 + 3));
-    let r = reader.token_snapshots(&funrun_proto::snapshots::parse(
-        &json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}), 0).unwrap()).unwrap();
+    let r = reader
+        .token_snapshots(
+            &funrun_proto::snapshots::parse(
+                &json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}),
+                0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
     assert_eq!(r.coverage["snapshotsUntilMs"], json!((H0 + 3) * H));
     assert!(!r.complete);
     b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
-    compare(&expected(&reader, &every_mint(), &bad_hours(dir)), &built(dir), "resealed");
+    compare(
+        &expected(&reader, &every_mint(), &bad_hours(dir)),
+        &built(dir),
+        "resealed",
+    );
     // A removed hour in the middle: files after it are not used.
-    rusqlite::Connection::open(dir.join("index.sqlite"))?.execute("DELETE FROM hours WHERE hour=?1", [H0 + 4])?;
+    rusqlite::Connection::open(dir.join("index.sqlite"))?
+        .execute("DELETE FROM hours WHERE hour=?1", [H0 + 4])?;
     assert!(token_snap::dump(dir)?.0.iter().all(|d| d.hour < H0 + 4));
     Ok(())
 }
@@ -334,7 +489,11 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     fill(dir, 6, u64::MAX)?;
     let reader = ColumnsReader::open(dir, Live::Off)?;
     let want = expected(&reader, &every_mint(), &bad_hours(dir));
-    let q = |v: Value| reader.token_snapshots(&funrun_proto::snapshots::parse(&v, (H0 + 9) * H).unwrap()).unwrap();
+    let q = |v: Value| {
+        reader
+            .token_snapshots(&funrun_proto::snapshots::parse(&v, (H0 + 9) * H).unwrap())
+            .unwrap()
+    };
     // Every age of every token created in the window, as the rows say.
     let r = q(json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}));
     assert!(r.complete);
@@ -344,7 +503,9 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
             if row[F::KIND] > 0 {
                 let first = row[F::KIND] as u32 - 1;
                 for k in first..=first + row[F::SPAN] as u32 {
-                    ages.entry(d.mint.clone()).or_default().push(age_ms(k) as f64);
+                    ages.entry(d.mint.clone())
+                        .or_default()
+                        .push(age_ms(k) as f64);
                 }
             }
         }
@@ -357,20 +518,38 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     }
     assert_eq!(got, ages);
     // One age, and the latest state: the last end-of-hour row.
-    let r = q(json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}, "ages": [300000], "latest": true}));
+    let r = q(
+        json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}, "ages": [300000], "latest": true}),
+    );
     let (tok, kind, buys) = (texts(&r, "token"), texts(&r, "kind"), f64s(&r, "buys"));
     for m in every_mint() {
-        let Some(last) = want.iter().filter(|(k, _)| k.1 == m).map(|x| x.1).last() else { continue };
-        let i = (0..r.length).find(|&i| tok[i].as_deref() == Some(&m) && kind[i].as_deref() == Some("latest")).unwrap();
+        let Some(last) = want
+            .iter()
+            .filter(|(k, _)| k.1 == m)
+            .map(|x| x.1)
+            .next_back()
+        else {
+            continue;
+        };
+        let i = (0..r.length)
+            .find(|&i| tok[i].as_deref() == Some(&m) && kind[i].as_deref() == Some("latest"))
+            .unwrap();
         assert_eq!(buys[i], last.rows.last().unwrap()[F::BUYS] as f64);
-        let at5: Vec<usize> = (0..r.length).filter(|&i| tok[i].as_deref() == Some(&m) && kind[i].as_deref() == Some("age")).collect();
+        let at5: Vec<usize> = (0..r.length)
+            .filter(|&i| tok[i].as_deref() == Some(&m) && kind[i].as_deref() == Some("age"))
+            .collect();
         assert!(at5.len() <= 1);
     }
     let creators = texts(&r, "creator");
-    let i = tok.iter().position(|t| t.as_deref() == Some(mint(0).as_str())).unwrap();
+    let i = tok
+        .iter()
+        .position(|t| t.as_deref() == Some(mint(0).as_str()))
+        .unwrap();
     assert_eq!(creators[i].as_deref(), Some(wallet(100).as_str()));
     // Ages a token did not live to: its last state, carried.
-    let r = q(json!({"mints": [mint(5)], "ages": [60000, 300000, 3600000], "carry": true, "latest": true}));
+    let r = q(
+        json!({"mints": [mint(5)], "ages": [60000, 300000, 3600000], "carry": true, "latest": true}),
+    );
     let kinds: Vec<_> = texts(&r, "kind").into_iter().map(Option::unwrap).collect();
     assert_eq!(kinds, ["age", "final", "final", "latest"]);
     let buys = f64s(&r, "buys");
@@ -380,7 +559,11 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     assert_eq!(r.length, 1);
     // Given mints, and a creator's tokens.
     let r = q(json!({"mints": [mint(1), mint(2)], "ages": [60000, 9000000]}));
-    assert!(texts(&r, "token").iter().all(|t| t.as_deref() == Some(mint(1).as_str())));
+    assert!(
+        texts(&r, "token")
+            .iter()
+            .all(|t| t.as_deref() == Some(mint(1).as_str()))
+    );
     assert_eq!(f64s(&r, "ageMs"), vec![60000.0, 9000000.0]);
     let r = q(json!({"creator": wallet(101)}));
     assert_eq!(texts(&r, "token"), vec![Some(mint(1))]);
@@ -388,7 +571,12 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     let first_sell = f64s(&r, "creatorFirstSellMs")[0];
     // The sequence time of its sell (at 12 min, after a later trade of
     // its slot in the on-chain order).
-    let last = want.iter().filter(|(k, _)| k.1 == mint(1)).last().unwrap().1;
+    let last = want
+        .iter()
+        .filter(|(k, _)| k.1 == mint(1))
+        .next_back()
+        .unwrap()
+        .1;
     let u = last.rows.last().unwrap()[F::CREATOR_FIRST_SELL];
     let age = ((u - 1) >> 1) as i64 ^ -(((u - 1) & 1) as i64);
     assert_eq!(first_sell, (last.created + age) as f64);

@@ -27,7 +27,10 @@ pub const MAX_AGES: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tokens {
     /// Created in `[since, until)`.
-    Created { since: i64, until: i64 },
+    Created {
+        since: i64,
+        until: i64,
+    },
     Mints(Vec<String>),
     /// Created by this wallet (signer of the creation) in `[since, until)`:
     /// one row per token (its latest state), plus its `ages`.
@@ -89,8 +92,10 @@ pub fn parse(v: &Value, now_ms: i64) -> Result<Query, ReadError> {
         .as_object()
         .ok_or_else(|| invalid("Expected a query object"))?;
     for k in o.keys() {
-        if !["created", "mints", "creator", "sinceMs", "untilMs", "ages", "latest", "carry"]
-            .contains(&k.as_str())
+        if ![
+            "created", "mints", "creator", "sinceMs", "untilMs", "ages", "latest", "carry",
+        ]
+        .contains(&k.as_str())
         {
             return Err(invalid(format!("Unknown field {k}")));
         }

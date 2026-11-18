@@ -72,7 +72,11 @@ fn check(store: &Path, args: &[String]) -> Result<()> {
         bad.extend(a.div_euclid(H).max(first)..=(b - 1).div_euclid(H).min(last));
     }
     let step = (creations.len() / sample.max(1)).max(1);
-    let mut mints: Vec<String> = creations.iter().step_by(step).map(|c| c.1.clone()).collect();
+    let mut mints: Vec<String> = creations
+        .iter()
+        .step_by(step)
+        .map(|c| c.1.clone())
+        .collect();
     // And the busiest tokens (most trades in the token's quote).
     let busiest: usize = opt(args, "--busiest").map_or(Ok(20), str::parse)?;
     let mut trades: BTreeMap<&String, u64> = BTreeMap::new();
@@ -84,7 +88,10 @@ fn check(store: &Path, args: &[String]) -> Result<()> {
     }
     let mut top: Vec<(&String, u64)> = trades.into_iter().collect();
     top.sort_by_key(|x| std::cmp::Reverse(x.1));
-    eprintln!("busiest: {:?}", top.iter().take(3).map(|x| x.1).collect::<Vec<_>>());
+    eprintln!(
+        "busiest: {:?}",
+        top.iter().take(3).map(|x| x.1).collect::<Vec<_>>()
+    );
     mints.extend(top.iter().take(busiest).map(|x| x.0.clone()));
     mints.sort();
     mints.dedup();
@@ -126,7 +133,8 @@ fn read(store: &Path, args: &[String]) -> Result<()> {
     } else {
         serde_json::from_str(&std::fs::read_to_string(text)?)?
     };
-    let q = funrun_proto::snapshots::parse(&v, i64::MAX / 4).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    let q = funrun_proto::snapshots::parse(&v, i64::MAX / 4)
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     let repeat: usize = opt(args, "--repeat").map_or(Ok(1), str::parse)?;
     let reader = ColumnsReader::open(store, Live::Off)?;
     for _ in 0..repeat {
@@ -136,7 +144,9 @@ fn read(store: &Path, args: &[String]) -> Result<()> {
         let p0 = pressure();
         let t = Instant::now();
         let cpu0 = history_columns::compute::thread_cpu_ns();
-        let r = reader.token_snapshots(&q).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        let r = reader
+            .token_snapshots(&q)
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
         let cpu = history_columns::compute::thread_cpu_ns() - cpu0;
         println!(
             "{}",

@@ -49,16 +49,29 @@ fn req(m: &str, after: Option<i64>, events: bool) -> ReadRequest {
 /// A token as its reads give it: first creation `(hour, time, creator)`,
 /// trades in sequence order, rejected operations per file hour.
 #[allow(clippy::type_complexity)]
-pub fn read(r: &dyn HistoryReader, m: &str) -> (Option<(i64, i64, Option<String>)>, Vec<T>, BTreeMap<i64, u64>) {
+pub fn read(
+    r: &dyn HistoryReader,
+    m: &str,
+) -> (
+    Option<(i64, i64, Option<String>)>,
+    Vec<T>,
+    BTreeMap<i64, u64>,
+) {
     let mut create: Option<(i64, u32, i64, Option<String>)> = None;
     let mut after = None;
     while let Some(b) = r.read_hour(&req(m, after, true)).unwrap() {
         after = Some(b.hour);
-        let Some(mk) = b.market.as_ref() else { continue };
+        let Some(mk) = b.market.as_ref() else {
+            continue;
+        };
         for i in 0..b.len {
             if b.side[i] == 2 && mk.event[i] == mf::EVENT_CREATE {
-                let c = (b.hour, b.line[i], b.time_ms[i] as i64,
-                    (mk.signer[i] >= 0).then(|| b.addresses[mk.signer[i] as usize].clone()));
+                let c = (
+                    b.hour,
+                    b.line[i],
+                    b.time_ms[i] as i64,
+                    (mk.signer[i] >= 0).then(|| b.addresses[mk.signer[i] as usize].clone()),
+                );
                 if create.as_ref().is_none_or(|x| (c.0, c.1) < (x.0, x.1)) {
                     create = Some(c);
                 }
@@ -80,7 +93,14 @@ pub fn read(r: &dyn HistoryReader, m: &str) -> (Option<(i64, i64, Option<String>
             }
             trades.push(T {
                 hour: b.hour,
-                key: (b.hour, b.slot[i] as u64, o.tx_index[i], o.event_index[i], b.line[i], b.op[i]),
+                key: (
+                    b.hour,
+                    b.slot[i] as u64,
+                    o.tx_index[i],
+                    o.event_index[i],
+                    b.line[i],
+                    b.op[i],
+                ),
                 time: b.time_ms[i] as i64,
                 side: b.side[i],
                 protocol: b.protocol[i],
@@ -108,7 +128,15 @@ pub fn opt_age(t: Option<i64>, c: i64) -> u64 {
 
 /// The row of the state after `p` (trades with their sequence times).
 #[allow(clippy::too_many_arguments)]
-pub fn state(p: &[(T, i64)], quote: &str, created: i64, creator: Option<&str>, kind: (u64, u64), skipped: u64, missing: bool) -> [u64; NF] {
+pub fn state(
+    p: &[(T, i64)],
+    quote: &str,
+    created: i64,
+    creator: Option<&str>,
+    kind: (u64, u64),
+    skipped: u64,
+    missing: bool,
+) -> [u64; NF] {
     let mut r = [0u64; NF];
     r[F::KIND] = kind.0;
     r[F::SPAN] = kind.1;
@@ -123,7 +151,11 @@ pub fn state(p: &[(T, i64)], quote: &str, created: i64, creator: Option<&str>, k
     }
     for (t, _) in &in_q {
         if let Some(w) = &t.trader {
-            if t.side == 0 { buyers.insert(w.clone()); } else { sellers.insert(w.clone()); }
+            if t.side == 0 {
+                buyers.insert(w.clone());
+            } else {
+                sellers.insert(w.clone());
+            }
         }
     }
     r[F::LAST_AGE] = opt_age(p.last().map(|x| x.1), created);
@@ -136,8 +168,16 @@ pub fn state(p: &[(T, i64)], quote: &str, created: i64, creator: Option<&str>, k
     r[F::HOLDERS] = pos.len() as u64;
     r[F::TOP1] = pos.first().copied().unwrap_or(0) as u64;
     r[F::TOP10] = pos.iter().take(10).sum::<i128>() as u64;
-    r[F::BUY_QUOTE] = in_q.iter().filter(|x| x.0.side == 0).map(|x| x.0.quote_raw).sum();
-    r[F::SELL_QUOTE] = in_q.iter().filter(|x| x.0.side == 1).map(|x| x.0.quote_raw).sum();
+    r[F::BUY_QUOTE] = in_q
+        .iter()
+        .filter(|x| x.0.side == 0)
+        .map(|x| x.0.quote_raw)
+        .sum();
+    r[F::SELL_QUOTE] = in_q
+        .iter()
+        .filter(|x| x.0.side == 1)
+        .map(|x| x.0.quote_raw)
+        .sum();
     let priced: Vec<&&(T, i64)> = in_q.iter().filter(|x| x.0.token_raw > 0).collect();
     if let Some(l) = priced.last() {
         r[F::LAST_QUOTE] = l.0.quote_raw;
@@ -155,14 +195,30 @@ pub fn state(p: &[(T, i64)], quote: &str, created: i64, creator: Option<&str>, k
         r[F::ATH_TOKEN] = x.0.token_raw;
         r[F::ATH_AGE] = opt_age(Some(x.1), created);
     }
-    let by_creator: Vec<&(T, i64)> = p.iter().filter(|x| creator.is_some() && x.0.trader.as_deref() == creator).collect();
-    r[F::CREATOR_BOUGHT] = by_creator.iter().filter(|x| x.0.side == 0).map(|x| x.0.token_raw).sum();
-    r[F::CREATOR_SOLD] = by_creator.iter().filter(|x| x.0.side == 1).map(|x| x.0.token_raw).sum();
-    r[F::CREATOR_FIRST_SELL] = opt_age(by_creator.iter().find(|x| x.0.side == 1).map(|x| x.1), created);
+    let by_creator: Vec<&(T, i64)> = p
+        .iter()
+        .filter(|x| creator.is_some() && x.0.trader.as_deref() == creator)
+        .collect();
+    r[F::CREATOR_BOUGHT] = by_creator
+        .iter()
+        .filter(|x| x.0.side == 0)
+        .map(|x| x.0.token_raw)
+        .sum();
+    r[F::CREATOR_SOLD] = by_creator
+        .iter()
+        .filter(|x| x.0.side == 1)
+        .map(|x| x.0.token_raw)
+        .sum();
+    r[F::CREATOR_FIRST_SELL] = opt_age(
+        by_creator.iter().find(|x| x.0.side == 1).map(|x| x.1),
+        created,
+    );
     let first_amm = p.iter().position(|x| x.0.protocol == 1);
     r[F::MIGRATED] = opt_age(first_amm.map(|i| p[i].1), created);
     r[F::CURVE_END] = opt_age(
-        first_amm.and_then(|i| p[..i].iter().rev().find(|x| x.0.protocol == 0)).map(|x| x.1),
+        first_amm
+            .and_then(|i| p[..i].iter().rev().find(|x| x.0.protocol == 0))
+            .map(|x| x.1),
         created,
     );
     r[F::OTHER_QUOTE] = (p.len() - in_q.len()) as u64;
@@ -172,7 +228,11 @@ pub fn state(p: &[(T, i64)], quote: &str, created: i64, creator: Option<&str>, k
 }
 
 /// The rows each token should have, by `(hour, mint)`, in order.
-pub fn expected(reader: &dyn HistoryReader, mints: &[String], bad: &BTreeSet<i64>) -> BTreeMap<(i64, String), Dumped> {
+pub fn expected(
+    reader: &dyn HistoryReader,
+    mints: &[String],
+    bad: &BTreeSet<i64>,
+) -> BTreeMap<(i64, String), Dumped> {
     let mut out = BTreeMap::new();
     for m in mints {
         let (Some((hc, created, creator)), trades, skipped) = read(reader, m) else {
@@ -209,13 +269,28 @@ pub fn expected(reader: &dyn HistoryReader, mints: &[String], bad: &BTreeSet<i64
             if let Some(last) = ages_crossed(e - created)
                 && last >= next_age
             {
-                let row = state(&seqd[..j], &quote, created, creator.as_deref(),
-                    (next_age as u64 + 1, (last - next_age) as u64), skip_to(t.hour), miss(t.hour));
+                let row = state(
+                    &seqd[..j],
+                    &quote,
+                    created,
+                    creator.as_deref(),
+                    (next_age as u64 + 1, (last - next_age) as u64),
+                    skip_to(t.hour),
+                    miss(t.hour),
+                );
                 push(t.hour, row);
                 next_age = last + 1;
             }
             if seqd.get(j + 1).is_none_or(|x| x.0.hour != t.hour) {
-                let row = state(&seqd[..=j], &quote, created, creator.as_deref(), (0, 0), skip_to(t.hour), miss(t.hour));
+                let row = state(
+                    &seqd[..=j],
+                    &quote,
+                    created,
+                    creator.as_deref(),
+                    (0, 0),
+                    skip_to(t.hour),
+                    miss(t.hour),
+                );
                 push(t.hour, row);
             }
         }
@@ -223,4 +298,3 @@ pub fn expected(reader: &dyn HistoryReader, mints: &[String], bad: &BTreeSet<i64
     }
     out
 }
-

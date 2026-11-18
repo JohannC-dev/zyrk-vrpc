@@ -209,9 +209,9 @@ fn encode_chunk(toks: &[TokRows], quotes: &[Key]) -> Vec<u8> {
         prev = t.created;
         put(
             &mut out,
-            t.quote
-                .as_ref()
-                .map_or(0, |q| quotes.iter().position(|x| x == q).unwrap() as u64 + 1),
+            t.quote.as_ref().map_or(0, |q| {
+                quotes.iter().position(|x| x == q).unwrap() as u64 + 1
+            }),
         );
         out.push(t.quote_decimals);
         out.push(t.token_decimals);
@@ -535,7 +535,6 @@ impl SnapFile {
         unz(&b)
     }
 
-
     /// Chunk `i`'s tokens and rows (CRC checked).
     pub fn chunk(&self, i: usize) -> Result<Vec<TokRows>> {
         let c = self.table.get(i).context("chunk index")?;
@@ -655,7 +654,12 @@ mod tests {
             for r in 0..(i % 4) {
                 let mut row = [0u64; NF];
                 for (f, v) in row.iter_mut().enumerate() {
-                    *v = (i * 31 + r * 7 + f as u64) % 1000 + if f == 8 { u64::MAX - r } else { 0 };
+                    // Field 8 near 2^64: deltas wrap.
+                    *v = if f == 8 {
+                        u64::MAX - (i * 31 + r * 7) % 1000
+                    } else {
+                        (i * 31 + r * 7 + f as u64) % 1000
+                    };
                 }
                 row[super::super::F::KIND] = r;
                 rows.push(row);
