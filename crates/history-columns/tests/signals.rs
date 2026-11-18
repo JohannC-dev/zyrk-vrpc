@@ -696,6 +696,37 @@ fn a_neighbour_sealed_again_makes_the_file_stale_and_a_removed_one_does_not() ->
     Ok(())
 }
 
+/// The service keeps one builder for its whole life: each pass must read
+/// the index as it is now, also once it was replaced by a rename (as
+/// `history2 drop-wallet-tables` does).
+#[test]
+fn a_long_lived_builder_sees_a_replaced_index() -> Result<()> {
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    let pass = |b: &mut Builder| {
+        b.fill(u64::MAX, &mut |_, r| {
+            if let Err(e) = r {
+                panic!("{e:#}");
+            }
+        })
+    };
+    assert!(pass(&mut b)?.written > 0);
+    let src = tempfile::tempdir()?;
+    copy_tree(&f.dir, src.path())?;
+    // index.sqlite replaced by a renamed copy, then H0+2 sealed again in it.
+    let index = f.dir.join("index.sqlite");
+    let copy = f.dir.join("index.sqlite.new");
+    rusqlite::Connection::open(&index)?.execute_batch(&format!(
+        "VACUUM INTO '{}'",
+        copy.display()
+    ))?;
+    std::fs::rename(&copy, &index)?;
+    reseal_from(&f.dir, src.path(), H0 + 2, true, Some("again"))?;
+    assert_eq!(pass(&mut b)?.written, 2);
+    check(&f, &[H0, H0 + 1, H0 + 2])?;
+    Ok(())
+}
+
 /// `remove-hours` of one hour: rows, files, derived files.
 fn remove_hour(dir: &std::path::Path, hour: i64) -> Result<()> {
     let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;

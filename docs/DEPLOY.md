@@ -1062,8 +1062,14 @@ de manipulation ») : ≈ 21 Ko par heure, ≈ 31 Mo à 60 jours ; ≈ 2,4 s de 
 par heure (l'heure relue une fois, gardée en mémoire pour ses voisines :
 ≈ 60 Mo par heure gardée, 4 au plus). Rien à créer ni à configurer : même
 dossier, même service. Au premier démarrage, toutes les heures sont
-écrites (≈ 1 h de CPU pour 60 jours, priorité basse) ; un changement de
-`signals::RULES` les refait toutes. Journal : `signals` par heure écrite,
+écrites, 8 au plus par passe (`--signals-max-hours`) pour que les
+colonnes des nouvelles heures ne prennent jamais de retard : ≈ 1 h de CPU
+pour 60 jours, étalée sur ≈ 3 h avec `--loop 60`, priorité basse. Chaque
+passe rouvre l'index (un index remplacé par `drop-wallet-tables` est vu)
+et repart d'un dictionnaire d'adresses vide (mémoire bornée). Un
+changement de `signals::RULES` les refait toutes. `signals-build` prend
+le même verrou que `fill` (`derived/fill.lock`) : arrêter le service
+avant. Journal : `signals` par heure écrite,
 `signals_fill` par passe, `signals_error` (jamais fatal pour les colonnes).
 `thp2-derived signals-status /data/thp2 [--verbose]` : à jour, à refaire,
 en attente de l'heure suivante ; `signals-build /data/thp2 --hours NOM,…

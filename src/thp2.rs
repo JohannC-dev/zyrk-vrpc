@@ -117,6 +117,8 @@ pub const DERIVED_DIR: &str = "derived";
 /// A derived file being written (`derived/<name>/cols.build.t2`, renamed
 /// once synced): the collector's start sweep removes one left over.
 pub const DERIVED_BUILDING: &str = "cols.build.t2";
+/// `derived/<name>/signals.t2` being written (`history_columns::signals`).
+pub const SIGNALS_BUILDING: &str = "signals.build.t2";
 
 /// Removes what `thp2-derived` derived from an hour's rows: every writer
 /// that replaces or removes the hour does (seal, repair, `remove-hours`,

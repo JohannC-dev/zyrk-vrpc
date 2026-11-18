@@ -3,7 +3,7 @@
 //! `ctx.compute` instead of the hours' blocks.
 //!
 //! ```text
-//! thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]
+//! thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]
 //! thp2-derived build DIR --hours NAME,... [--force]
 //! thp2-derived status DIR [--verbose] [--full]
 //! thp2-derived verify DIR [--hours NAME,...] [--sample N]
@@ -13,7 +13,8 @@
 //!
 //! Each `fill` pass also writes the manipulation signals of the sealed
 //! hours whose next hour is sealed (`history_columns::signals`,
-//! `derived/<name>/signals.t2`, same `--max-hours`), after the derived
+//! `derived/<name>/signals.t2`, at most `--signals-max-hours` per pass,
+//! default 8, so a backfill never holds up new hours' derived files), after the derived
 //! files; `signals-status` and `signals-build` are its `status` and
 //! `build`.
 //!
@@ -85,9 +86,9 @@ fn hours_of(args: &[String]) -> Result<Option<Vec<i64>>> {
         .transpose()
 }
 
-fn fill(dir: &Path, args: &[String]) -> Result<()> {
-    lower_priority();
-    // One fill at a time (the service and a manual run).
+/// `derived/fill.lock`, held until dropped: one writer at a time (the
+/// service's fill and a manual fill or signals-build).
+fn fill_lock(dir: &Path) -> Result<std::fs::File> {
     let derived = dir.join(token_history::thp2::DERIVED_DIR);
     std::fs::create_dir_all(&derived)?;
     let lock = std::fs::OpenOptions::new()
@@ -97,7 +98,14 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
         .open(derived.join("fill.lock"))?;
     lock.try_lock()
         .map_err(|_| anyhow::anyhow!("another thp2-derived fill holds derived/fill.lock"))?;
+    Ok(lock)
+}
+
+fn fill(dir: &Path, args: &[String]) -> Result<()> {
+    lower_priority();
+    let _lock = fill_lock(dir)?;
     let max = num(args, "--max-hours", u64::MAX)?;
+    let signals_max = num(args, "--signals-max-hours", 8)?;
     let oldest = flag(args, "--oldest-first");
     let every = opt(args, "--loop").map(str::parse::<u64>).transpose()?;
     let check = num(args, "--check-hours", 4)?;
@@ -177,7 +185,7 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
             json!({"derived_fill": {"built": built, "current": current, "failed": failed,
                 "checked": checks, "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
         );
-        signals_pass(&mut signals, now_hour, max);
+        signals_pass(&mut signals, now_hour, signals_max);
         match every {
             Some(s) => std::thread::sleep(std::time::Duration::from_secs(s.max(1))),
             None => return Ok(()),
@@ -245,6 +253,7 @@ fn signals_status(dir: &Path, args: &[String]) -> Result<()> {
 fn signals_build(dir: &Path, args: &[String]) -> Result<()> {
     let hours = hours_of(args)?.context("--hours NAME,... is required")?;
     let force = flag(args, "--force");
+    let _lock = fill_lock(dir)?;
     let mut b = history_columns::signals::Builder::open(dir)?;
     for h in hours {
         let t = Instant::now();
@@ -360,7 +369,7 @@ fn main() -> Result<()> {
         (Some("signals-status"), Some(d)) => signals_status(d, &args[3..]),
         (Some("signals-build"), Some(d)) => signals_build(d, &args[3..]),
         _ => bail!(
-            "usage: thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
+            "usage: thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
              | build DIR --hours NAME,... [--force]\n\
              | status DIR [--verbose] [--full]\n\
              | verify DIR [--hours NAME,...] [--sample N]\n\

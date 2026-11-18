@@ -64,6 +64,13 @@ pub(crate) struct AllHours {
     external: HashMap<u32, String>,
 }
 
+impl AllHours {
+    /// Addresses resolved so far (they are kept until the reader is dropped).
+    pub(crate) fn resolved(&self) -> usize {
+        self.external.len()
+    }
+}
+
 /// A token read's target for `key`: every side, every time, trades only,
 /// with their market columns (`market.flags`; `signed`: the signed virtual
 /// reserves too, which change nothing else).

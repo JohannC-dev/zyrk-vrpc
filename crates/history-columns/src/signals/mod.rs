@@ -48,7 +48,7 @@ use token_history::thp2::{hour_row, rename_durable};
 pub use funrun_proto::columns::signal_flags as flags;
 
 pub const FILE: &str = "signals.t2";
-const BUILDING: &str = "signals.build.t2";
+const BUILDING: &str = token_history::thp2::SIGNALS_BUILDING;
 const MAGIC: &[u8; 4] = b"THSG";
 pub const VERSION: u32 = 1;
 /// Version of the rules (thresholds, definitions, the trades they read):
@@ -396,6 +396,10 @@ pub struct Builder {
 /// Hours kept extracted: an hour and its two neighbours.
 const KEEP: usize = 3;
 
+/// Addresses the reader may keep resolved before it is reopened (≈ 100 B
+/// each; a real hour resolves ≈ 40 000 new ones).
+const MAX_RESOLVED: usize = 200_000;
+
 impl Builder {
     pub fn open(dir: &Path) -> Result<Builder> {
         Ok(Builder {
@@ -404,6 +408,13 @@ impl Builder {
             cache: Vec::new(),
             cold_before: i64::MIN,
         })
+    }
+
+    /// A new reader of the store: the index as it is now (one replaced by
+    /// a rename is seen) and no resolved addresses. Extracts kept as they are.
+    fn reopen(&mut self) -> Result<()> {
+        self.all = crate::allhours::AllHours::open(&self.dir)?;
+        Ok(())
     }
 
     /// Hours before `hour` leave the page cache once read.
@@ -464,6 +475,9 @@ impl Builder {
         }
         if let Some((_, _, e)) = self.cache.iter().find(|c| c.0 == hour && c.1 == dep) {
             return Ok(Some((e.clone(), 0.0)));
+        }
+        if self.all.resolved() > MAX_RESOLVED {
+            self.reopen()?;
         }
         let t0 = crate::compute::thread_cpu_ns();
         let Some((files, seal)) = crate::derived::files_and_seal(&self.all, hour)? else {
@@ -582,6 +596,8 @@ impl Builder {
         log: &mut dyn FnMut(i64, &Result<Built>),
     ) -> Result<FillStats> {
         let mut st = FillStats::default();
+        // Each pass reads the index as it is now, from an empty dictionary.
+        self.reopen()?;
         let hours = self.hours()?;
         // Between passes, only the two newest hours stay extracted: the
         // next hour sealed needs them (≈ 65 MB each on a real day).
