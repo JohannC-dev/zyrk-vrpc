@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `thp2-snapshots` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -134,7 +134,7 @@ publiées par la CI, uniquement pour les services modifiés.
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
      exécuter que la lecture des versions et états des quatre conteneurs Rust
-     (`thp2-live`, `thp2-order`, `thp2-derived`, `token-api`).
+     (`thp2-live`, `thp2-order`, `thp2-derived`, `thp2-snapshots`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -1054,6 +1054,30 @@ plus récents d'abord : un fichier dont un morceau s'est abîmé après son
 une fois (`derived_corrupt`) et lit l'heure depuis ses blocs en attendant.
 `thp2-derived status /data/thp2 [--full]` : fichiers à jour, manquants,
 périmés, abîmés (`--full` : chaque fichier lu en entier).
+
+### Instantanés de tokens (`thp2-snapshots`)
+
+Service `thp2-snapshots` du compose `rust` :
+`nice -n 10 thp2-snapshots fill /data/thp2 --loop 60`. Il écrit, heure
+scellée après heure scellée **dans l'ordre**, `derived/<heure>/snap.t2` (l'état
+de chaque token à 1, 2, 5, 10, 30 min, 1 h, 1 h 30, 2 h puis toutes les 30 min,
+et à la fin de chaque heure où il trade ; ≈ 0,4 Mo par heure mesuré, ≈ 1,7 Go
+estimés à 60 jours) et `derived/snap-manifest.t2`, lus par
+`ctx.data.tokenSnapshots` / `creatorHistory` (docs/FUNCTIONS.md). Mêmes
+montages que `thp2-derived` (même sous-dossier `thp2/derived`, rien d'autre à
+créer), `cpus: 1.0`, `mem_limit: 1536m` (≈ 0,3 Go mesurés sur une journée ;
+l'état des tokens actifs des 6 dernières heures reste en mémoire), verrou
+`derived/snap.lock`. Une heure attend son `order.t2` (au plus 3 h) et son
+`cols.t2` (au plus 20 min). Au démarrage, l'état des tokens qui tradent est
+refait depuis leurs lectures (quelques secondes à quelques minutes selon les
+gros tokens) ; le premier démarrage construit toute la période conservée
+(≈ 30 min d'un cœur pour 60 jours). `thp2-snapshots status /data/thp2` :
+heures construites et octets.
+
+**Avant le premier déploiement qui contient ce service** : réinstaller
+`scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
+`thp2-snapshots`), et recoller `deploy/rust.compose.yml` dans Coolify (la CI
+ne le met pas à jour).
 
 ### Ordre des déploiements
 
