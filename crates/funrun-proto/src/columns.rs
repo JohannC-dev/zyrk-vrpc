@@ -998,6 +998,19 @@ pub trait HistoryReader: Send + Sync {
             retry_after_ms: None,
         })
     }
+    /// `ctx.data.tokenSnapshots` / `creatorHistory`: token states at fixed
+    /// ages, pre-computed (one row per token and age).
+    fn token_snapshots(
+        &self,
+        _query: &crate::snapshots::Query,
+        _control: &crate::snapshots::Control<'_>,
+    ) -> Result<crate::compute::ComputeResult, ReadError> {
+        Err(ReadError {
+            code: crate::snapshots::codes::UNSUPPORTED.into(),
+            message: "This history reader has no token snapshots".into(),
+            retry_after_ms: None,
+        })
+    }
 }
 
 #[cfg(test)]

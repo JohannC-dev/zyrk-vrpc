@@ -3058,10 +3058,12 @@ mod storage_v2_tests {
         fs::create_dir_all(&orphan)?;
         let building = derived(base + 24).join(token_history::thp2::DERIVED_BUILDING);
         fs::write(&building, b"partial")?;
+        let snap_building = derived(base + 24).join(token_history::thp2::SNAP_BUILDING);
+        fs::write(&snap_building, b"partial")?;
         maintenance::sweep_hours(d, &db)?;
-        assert!(orphan.exists() && building.exists());
+        assert!(orphan.exists() && building.exists() && snap_building.exists());
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
-        for p in [&orphan, &building] {
+        for p in [&orphan, &building, &snap_building] {
             fs::File::options()
                 .write(true)
                 .open(p)
@@ -3069,7 +3071,7 @@ mod storage_v2_tests {
                 .set_modified(old)?;
         }
         maintenance::sweep_hours(d, &db)?;
-        assert!(!orphan.exists() && !building.exists());
+        assert!(!orphan.exists() && !building.exists() && !snap_building.exists());
         assert!(derived(base + 24).join("cols.t2").exists());
         Ok(())
     }

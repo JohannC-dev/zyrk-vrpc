@@ -172,7 +172,8 @@ fn context_has_the_sdk_shape() {
         ran.ok()["shape"],
         json!({
             "execution": { "id": "string", "workflow": "string", "program": "string", "version": "string", "attempt": "number" },
-            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "tokenInfo": "function", "volumeSearch": "function" },
+            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "tokenInfo": "function", "volumeSearch": "function",
+                      "tokenSnapshots": "function", "creatorHistory": "function" },
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function", "replay": "function" },

@@ -1141,6 +1141,24 @@ export class LocalRunner {
           `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
         );
       },
+      // ctx.data.tokenSnapshots / creatorHistory: answers saved by
+      // `zyrk export --snapshots` (the query as the bootstrap sends it).
+      snapshots: (text: unknown) => {
+        readAllowed();
+        e.usage.readCalls++;
+        let query: unknown;
+        try {
+          query = JSON.parse(String(text));
+        } catch {
+          throw sdkError(program("invalid_argument", "The query is not JSON"));
+        }
+        const answer = saved(
+          () => data().snapshotsResult(query),
+          () => data().snapshotsFailure(query),
+          `No exported snapshots for this query: zyrk export --snapshots '${canonical(query)}'`,
+        );
+        return computeObject(answer as SavedCompute);
+      },
       // The service reserves the execution's share of the daily budget at
       // the first ctx.compute; local runs have no daily budget.
       computeAsk: () => realm.Promise.resolve(),

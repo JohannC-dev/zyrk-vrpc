@@ -32,7 +32,7 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 16] = [
+    let functions: [(&str, v8::FunctionCallback); 17] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
@@ -40,6 +40,7 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
         ("totals", totals.map_fn_to()),
         ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
+        ("snapshots", snapshots.map_fn_to()),
         ("compute", compute.map_fn_to()),
         ("computeAsk", compute_ask.map_fn_to()),
         ("computeChunk", compute_chunk.map_fn_to()),
@@ -908,6 +909,80 @@ fn info(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
     let result = reads.measure(|| reader.token_info(&mint));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
+    }
+}
+
+/// `N.snapshots(queryJson)`: `ctx.data.tokenSnapshots` /
+/// `creatorHistory`, an object shaped as a `ctx.compute` result. Counts in
+/// the read calls and read bytes as a read.
+fn snapshots(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    if !read_allowed(scope) {
+        return;
+    }
+    let text = string_arg(scope, args.get(0)).unwrap_or_default();
+    let query = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|_| "The query is not JSON".to_string())
+        .and_then(|v| funrun_proto::snapshots::parse(&v, now_ms()).map_err(|e| e.message));
+    let query = match query {
+        Ok(q) => q,
+        Err(m) => {
+            throw(scope, codes::INVALID_ARGUMENT, &m, None);
+            return;
+        }
+    };
+    let (reader, reads, running, left) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        let left = s.limits.read_bytes.saturating_sub(s.read_bytes);
+        (s.reader.clone(), s.reads.clone(), s.running.clone(), left)
+    };
+    // A creator's wallet read counts as a wallet read would (its batches).
+    let wallet_bytes = std::sync::atomic::AtomicU64::new(0);
+    let control = funrun_proto::snapshots::Control {
+        cancelled: &|| running.as_ref().is_some_and(|r| r.reason().is_some()),
+        read: &|b| {
+            let n = batch_bytes(b);
+            wallet_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= left
+        },
+    };
+    let result = reads.measure(|| reader.token_snapshots(&query, &control));
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    s.read_calls += 1;
+    s.read_bytes += wallet_bytes.into_inner();
+    let r = match result {
+        Ok(r) => r,
+        Err(e) => {
+            if e.code == funrun_proto::snapshots::codes::READ_LIMIT {
+                s.read_over = true;
+                let message = format!("History reads went over {} bytes", s.limits.read_bytes);
+                drop(s);
+                throw(scope, codes::READ_LIMIT, &message, None);
+                return;
+            }
+            drop(s);
+            throw(scope, &e.code, &e.message, e.retry_after_ms);
+            return;
+        }
+    };
+    s.read_bytes += r.bytes();
+    if s.read_bytes > s.limits.read_bytes {
+        s.read_over = true;
+        let message = format!("History reads went over {} bytes", s.limits.read_bytes);
+        drop(s);
+        throw(scope, codes::READ_LIMIT, &message, None);
+        return;
+    }
+    let budget = s.budget.clone();
+    drop(s);
+    match compute_object(scope, &budget, r) {
+        Some(o) => rv.set(o.into()),
+        None => throw(
+            scope,
+            codes::MEMORY_LIMIT,
+            "The snapshots went over the array buffer budget (heap_bytes)",
+            None,
+        ),
     }
 }
 

@@ -947,3 +947,38 @@ async fn an_export_with_columns_holds_those_columns() {
     assert_eq!(bad.status, 400, "{}", bad.meta);
     h.close().await;
 }
+
+/// `POST /v1/snapshots`: what `ctx.data.tokenSnapshots` answers (same
+/// reader), and its errors.
+#[tokio::test]
+async fn snapshots_route_answers_as_the_reader() {
+    use funrun_proto::columns::HistoryReader;
+    let built = store();
+    let mut b = history_columns::token_snap::build::Builder::open(built.dir.path()).unwrap();
+    b.pass(i64::MAX / 4, u64::MAX, &mut |_| {}).unwrap();
+    let h = Harness::new();
+    let e = export(&built, ExportLimits::default());
+    let s = serve(&h, Some(e.clone())).await;
+    let query = json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 6) * H}, "latest": true});
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    let want = funrun_proto::snapshots::Control::free(|c| {
+        reader.token_snapshots(&funrun_proto::snapshots::parse(&query, 0).unwrap(), c)
+    })
+    .unwrap()
+    .to_json();
+    let (status, got) = s
+        .post("/v1/snapshots", "acct", json!({ "query": query }))
+        .await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(want["coverage"]["snapshotsUntilMs"], json!((H0 + 6) * H));
+    assert_eq!(timeless(got), timeless(want));
+    let (status, got) = s
+        .post("/v1/snapshots", "acct", json!({"query": {"mints": []}}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (400, json!("invalid_argument")),
+        "{got}"
+    );
+    h.close().await;
+}
