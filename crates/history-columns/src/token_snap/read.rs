@@ -32,6 +32,8 @@ struct Out {
     created: i64,
     /// Age index, `None` for the latest state.
     age: Option<u32>,
+    /// An age the token did not live to: its last state, carried.
+    carried: bool,
     quote: Option<Key>,
     quote_decimals: u8,
     token_decimals: u8,
@@ -53,13 +55,16 @@ impl std::fmt::Display for TooMany {
 impl std::error::Error for TooMany {}
 
 /// Reads the rows `want` asks, at `ages` (ms; `None`: every age), and each
-/// token's latest state with `latest`.
+/// token's latest state with `latest`. With `carry`, an age a token did not
+/// live to (its last trade before it) gets its last state, once the age is
+/// an hour before the end of the files (no later trade can count there).
 pub(crate) fn read(
     dir: &Path,
     db: &rusqlite::Connection,
     want: &Want,
     ages: Option<&[i64]>,
     latest: bool,
+    carry: bool,
 ) -> Result<ComputeResult> {
     let t0 = std::time::Instant::now();
     let cpu0 = crate::compute::thread_cpu_ns();
@@ -132,7 +137,7 @@ pub(crate) fn read(
                     && ages
                         .as_ref()
                         .is_none_or(|a| a.range(c.age_min..=c.age_max).next().is_some());
-                if !ages_hit && !(latest && c.has_end) {
+                if !ages_hit && !((latest || carry) && c.has_end) {
                     continue;
                 }
                 chunks += 1;
@@ -146,13 +151,14 @@ pub(crate) fn read(
                             mint: t.mint.clone(),
                             created: t.created,
                             age,
+                            carried: false,
                             quote: t.quote.clone(),
                             quote_decimals: t.quote_decimals,
                             token_decimals: t.token_decimals,
                             row: *r,
                         };
                         if r[F::KIND] == 0 {
-                            if latest {
+                            if latest || carry {
                                 last.insert(t.mint.clone(), mk(None));
                             }
                             continue;
@@ -171,7 +177,8 @@ pub(crate) fn read(
             }
         }
     }
-    if latest {
+    let until = hours[..valid].last().map(|h| (h.hour + 1) * HOUR);
+    if latest || carry {
         // Tokens created without any trade yet: their state is empty.
         let known: Vec<(Key, i64)> = match want {
             Want::Window(..) => created_of.iter().map(|(k, v)| (k.clone(), v.0)).collect(),
@@ -190,6 +197,7 @@ pub(crate) fn read(
                         mint: m,
                         created,
                         age: None,
+                        carried: false,
                         quote: None,
                         quote_decimals: 0,
                         token_decimals: 0,
@@ -198,6 +206,35 @@ pub(crate) fn read(
                 );
             }
         }
+    }
+    if carry && let (Some(a), Some(until)) = (&ages, until) {
+        let have: std::collections::HashSet<(&Key, u32)> =
+            out.iter().filter_map(|o| Some((&o.mint, o.age?))).collect();
+        let mut more = Vec::new();
+        for l in last.values() {
+            let lived = un_age(l.row[F::LAST_AGE]).unwrap_or(i64::MIN);
+            for &k in a {
+                let age = age_ms(k);
+                if age > lived && l.created + age + HOUR <= until && !have.contains(&(&l.mint, k)) {
+                    more.push(Out {
+                        mint: l.mint.clone(),
+                        created: l.created,
+                        age: Some(k),
+                        carried: true,
+                        quote: l.quote.clone(),
+                        quote_decimals: l.quote_decimals,
+                        token_decimals: l.token_decimals,
+                        row: l.row,
+                    });
+                }
+            }
+            if out.len() + more.len() > MAX_ROWS {
+                return Err(TooMany.into());
+            }
+        }
+        out.extend(more);
+    }
+    if latest {
         out.extend(last.into_values());
         if out.len() > MAX_ROWS {
             return Err(TooMany.into());
@@ -229,7 +266,14 @@ pub(crate) fn read(
         let tk = |raw: u64| decimal_f64(raw as i128, td);
         let price = |qr: u64, tr: u64| if tr == 0 { nan } else { q(qr) / tk(tr) };
         text[0].push(Some(o.mint.text()));
-        text[1].push(Some(if o.age.is_some() { "age" } else { "latest" }.into()));
+        text[1].push(Some(
+            match (o.age, o.carried) {
+                (None, _) => "latest",
+                (Some(_), false) => "age",
+                (Some(_), true) => "final",
+            }
+            .into(),
+        ));
         text[2].push(creator_of(&o.mint));
         text[3].push(o.quote.as_ref().map(Key::text));
         let mut put = |k: &'static str, v: f64| num.entry(k).or_default().push(v);
@@ -306,7 +350,6 @@ pub(crate) fn read(
         };
         cols.push((name.to_string(), col));
     }
-    let until = hours[..valid].last().map(|h| (h.hour + 1) * HOUR);
     let sealed = hours.last().map(|h| (h.hour + 1) * HOUR);
     let complete = valid == hours.len()
         && match want {
@@ -446,5 +489,5 @@ pub(crate) fn answer(
             Want::Points(creations_of(reader, wallet, from, *until)?)
         }
     };
-    read(dir, &store.db, &want, q.ages.as_deref(), q.latest).map_err(read_error)
+    read(dir, &store.db, &want, q.ages.as_deref(), q.latest, q.carry).map_err(read_error)
 }

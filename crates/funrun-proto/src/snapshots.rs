@@ -45,6 +45,10 @@ pub struct Query {
     pub ages: Option<Vec<i64>>,
     /// Also each token's latest state (its last end-of-hour row).
     pub latest: bool,
+    /// An asked age a token did not live to (its last trade is before it)
+    /// gets its last state (`kind: "final"`), once that age is an hour
+    /// before the end of the built hours.
+    pub carry: bool,
 }
 
 fn invalid(m: impl Into<String>) -> ReadError {
@@ -85,7 +89,7 @@ pub fn parse(v: &Value, now_ms: i64) -> Result<Query, ReadError> {
         .as_object()
         .ok_or_else(|| invalid("Expected a query object"))?;
     for k in o.keys() {
-        if !["created", "mints", "creator", "sinceMs", "untilMs", "ages", "latest"]
+        if !["created", "mints", "creator", "sinceMs", "untilMs", "ages", "latest", "carry"]
             .contains(&k.as_str())
         {
             return Err(invalid(format!("Unknown field {k}")));
@@ -187,10 +191,19 @@ pub fn parse(v: &Value, now_ms: i64) -> Result<Query, ReadError> {
     if matches!(tokens, Tokens::Creator { .. }) && !latest {
         return Err(invalid("a creator query always gives the latest state"));
     }
+    let carry = match o.get("carry") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(invalid("carry must be a boolean")),
+    };
+    if carry && ages.as_ref().is_none_or(|a| a.is_empty()) {
+        return Err(invalid("carry needs the ages to fill"));
+    }
     Ok(Query {
         tokens,
         ages,
         latest,
+        carry,
     })
 }
 
@@ -267,6 +280,7 @@ mod tests {
             json!({"mints": ["a"], "sinceMs": 1}),
             json!({"creator": "w", "latest": false}),
             json!({"mints": ["a"], "other": 1}),
+            json!({"mints": ["a"], "carry": true}),
         ] {
             assert!(parse(&bad, 0).is_err(), "{bad}");
         }

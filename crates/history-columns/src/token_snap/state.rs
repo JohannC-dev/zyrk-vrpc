@@ -22,13 +22,27 @@ pub(crate) struct Tr {
     pub trader: u32,
 }
 
-/// A wallet's net position from its trades in one token.
+/// A wallet's net position from its trades in one token: tokens bought
+/// minus sold (raw, every quote) times 4, plus 1 when it bought in the
+/// token's quote and 2 when it sold in it. Two `u32` (not an `i64`): a
+/// position costs 12 bytes in its table, not 16.
 #[derive(Clone, Copy, Default)]
-struct Hold {
-    /// Tokens bought minus sold (raw), all quotes.
-    net: i64,
-    /// 1: bought in the token's quote, 2: sold in it.
-    seen: u8,
+struct Hold([u32; 2]);
+/// Largest position kept exactly (2^61 - 1).
+const NET_MAX: i64 = (1 << 61) - 1;
+impl Hold {
+    fn get(self) -> i64 {
+        ((self.0[1] as u64) << 32 | self.0[0] as u64) as i64
+    }
+    fn set(&mut self, v: i64) {
+        self.0 = [v as u64 as u32, ((v as u64) >> 32) as u32];
+    }
+    fn net(self) -> i64 {
+        self.get() >> 2
+    }
+    fn seen(self) -> u8 {
+        (self.get() & 3) as u8
+    }
 }
 
 /// Addresses to dense ids (wallets, quotes), compacted from time to time.
@@ -97,7 +111,7 @@ pub(crate) struct Tok {
     pub curve_end: Option<i64>,
     pub other_quote: u64,
     pub skipped: u64,
-    /// 1: a position went past 64 bits (never seen; clamped).
+    /// A position went past 2^61 (never seen; clamped).
     pub overflow: bool,
     holds: FxMap<u32, Hold>,
 }
@@ -160,7 +174,7 @@ impl Tok {
         self.holds.len()
     }
     pub fn bytes(&self) -> u64 {
-        crate::compute::eval::table_bytes(self.holds.capacity(), 16)
+        crate::compute::eval::table_bytes(self.holds.capacity(), 12)
             + std::mem::size_of::<Tok>() as u64
     }
 
@@ -188,18 +202,20 @@ impl Tok {
             let h = self.holds.entry(t.trader).or_default();
             let amount = i64::try_from(t.token_raw).unwrap_or(i64::MAX);
             let net = if buy {
-                h.net.checked_add(amount)
+                h.net().checked_add(amount)
             } else {
-                h.net.checked_sub(amount)
-            };
-            h.net = net.unwrap_or_else(|| {
+                h.net().checked_sub(amount)
+            }
+            .filter(|n| n.abs() <= NET_MAX)
+            .unwrap_or_else(|| {
                 self.overflow = true;
-                if buy { i64::MAX } else { i64::MIN }
+                if buy { NET_MAX } else { -NET_MAX }
             });
+            let mut seen = h.seen();
             if t.quote == self.quote {
                 let bit = if buy { 1 } else { 2 };
-                if h.seen & bit == 0 {
-                    h.seen |= bit;
+                if seen & bit == 0 {
+                    seen |= bit;
                     if buy {
                         self.buyers += 1;
                     } else {
@@ -207,6 +223,7 @@ impl Tok {
                     }
                 }
             }
+            h.set(net << 2 | seen as i64);
             if t.trader == self.creator {
                 if buy {
                     self.creator_bought = self.creator_bought.saturating_add(t.token_raw);
@@ -255,7 +272,7 @@ impl Tok {
     /// life is not covered.
     pub fn row(&self, first: u32, last: u32, missing: bool, scratch: &mut Vec<i64>) -> [u64; NF] {
         scratch.clear();
-        scratch.extend(self.holds.values().map(|h| h.net).filter(|&n| n > 0));
+        scratch.extend(self.holds.values().map(|h| h.net()).filter(|&n| n > 0));
         let holders = scratch.len() as u64;
         let (top1, top10) = top(scratch);
         let mut r = [0u64; NF];

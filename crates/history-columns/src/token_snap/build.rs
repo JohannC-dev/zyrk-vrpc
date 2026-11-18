@@ -216,7 +216,10 @@ pub(crate) struct HourOut {
     pub toks: Vec<TokRows>,
     pub creations: Vec<Creation>,
     pub woken: u64,
+    pub woken_found: u64,
     pub wake_ns: u64,
+    /// Mints with trades in the hour (tracked or not).
+    pub mints: u64,
     pub trades: u64,
 }
 
@@ -239,6 +242,8 @@ pub(crate) struct Tracker {
 /// of the tokens held (and at least [`COMPACT_MIN`]).
 const COMPACT_FACTOR: usize = 3;
 const COMPACT_MIN: usize = 1 << 20;
+/// Hours a mint seen without a creation is remembered.
+const UNTRACKED_HOURS: i64 = 72;
 
 impl Tracker {
     pub fn new(idle_hours: i64) -> Tracker {
@@ -330,7 +335,9 @@ impl Tracker {
             toks: Vec::new(),
             creations: Vec::new(),
             woken: 0,
+            woken_found: 0,
             wake_ns: 0,
+            mints: 0,
             trades: 0,
         };
         // 1. Creations (the first of each mint).
@@ -363,6 +370,7 @@ impl Tracker {
                 at += run.n as usize;
                 let mid = run.mint as usize;
                 if mint_of[mid] == u32::MAX - 1 {
+                    out.mints += 1;
                     let mint = &keys.list[mid];
                     mint_of[mid] = if let Some(&i) = self.by_mint.get(mint) {
                         i as u32
@@ -373,6 +381,7 @@ impl Tracker {
                         let t0 = crate::compute::thread_cpu_ns();
                         let w = self.wake(history, mint, hour)?;
                         out.woken += 1;
+                        out.woken_found += w.is_some() as u64;
                         out.wake_ns += crate::compute::thread_cpu_ns() - t0;
                         match w {
                             Some(i) => i as u32,
@@ -464,7 +473,10 @@ impl Tracker {
                 self.free.push(i);
             }
         }
-        self.untracked.retain(|_, h| *h >= horizon);
+        // Mints without a creation are few and cheap: kept longer, so a
+        // token created before the store is not looked up every few hours.
+        let old = hour - self.idle_hours.max(UNTRACKED_HOURS);
+        self.untracked.retain(|_, h| *h >= old);
         self.hours_since_compact += 1;
         self.compact_if_needed();
         Ok(out)
@@ -798,7 +810,7 @@ impl Builder {
             let cpu = crate::compute::thread_cpu_ns() - cpu0;
             log(json!({"snapshots": h.name, "bytes": ws.bytes, "tokens": ws.tokens,
                 "ageRows": ws.age_rows, "endRows": ws.end_rows, "creations": ws.creations,
-                "trades": out.trades, "woken": out.woken, "wakeCpuMs": out.wake_ns as f64 / 1e6,
+                "trades": out.trades, "mints": out.mints, "woken": out.woken, "wokenFound": out.woken_found, "wakeCpuMs": out.wake_ns as f64 / 1e6,
                 "loadCpuMs": load_ns as f64 / 1e6, "cpuMs": cpu as f64 / 1e6,
                 "fromCols": from_cols, "ordered": ordered,
                 "seconds": t0.elapsed().as_secs_f64(), "memory": self.tracker_stats()}));

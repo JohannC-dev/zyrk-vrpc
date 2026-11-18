@@ -23,7 +23,7 @@
 //!   pump.fun trade before it (the curve's last trade);
 //! - skipped: rejected operations of the token in its file hours up to the
 //!   row's; flags: 1 an hour from `Hc` to the row's file hour is missing
-//!   or has a gap, 2 a position went past 64 bits (clamped).
+//!   or has a gap, 2 a position went past 2^61 raw tokens (clamped).
 //!
 //! The snapshot at age `a` is the state before the first trade of sequence
 //! time `>= C + a`: it exists once such a trade does (the token lived that
