@@ -1174,7 +1174,10 @@ fn raw_format_sends_data_alone_for_discord_and_telegram() {
     let sent: serde_json::Value =
         serde_json::from_str(leased[0]["body"].as_str().unwrap()).unwrap();
     assert_eq!(sent, data, "no envelope");
-    assert!(leased[0]["headers"]["x-zyrk-id"].is_string(), "id still in headers");
+    assert!(
+        leased[0]["headers"]["x-zyrk-id"].is_string(),
+        "id still in headers"
+    );
     // Notices get the text in `content` (Discord) and `text` (Telegram).
     let n = funrun::webhooks::notice(funrun::webhooks::Format::Raw, "hi", json!({"m": 1}));
     assert_eq!(n["content"], "hi");
@@ -1184,8 +1187,10 @@ fn raw_format_sends_data_alone_for_discord_and_telegram() {
         serde_json::from_value(json!({"url": "https://discord.com/api/webhooks/1/x"})).unwrap();
     let config = db.tx(|s| s.put_webhook("r", &body, &o, now_ms())).unwrap();
     assert_eq!(config["format"], "envelope");
-    assert!(serde_json::from_value::<funrun::webhooks::ConfigBody>(
-        json!({"url": "https://x.example", "format": "xml"})
-    )
-    .is_err());
+    assert!(
+        serde_json::from_value::<funrun::webhooks::ConfigBody>(
+            json!({"url": "https://x.example", "format": "xml"})
+        )
+        .is_err()
+    );
 }

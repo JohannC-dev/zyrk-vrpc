@@ -353,14 +353,20 @@ impl Format {
         }
     }
     fn parse(s: &str) -> Self {
-        if s == "raw" { Format::Raw } else { Format::Envelope }
+        if s == "raw" {
+            Format::Raw
+        } else {
+            Format::Envelope
+        }
     }
 }
 
 /// Text of a test message or failure alert. With `format: "raw"` it is also
 /// put in `content` (Discord) and `text` (Telegram) so both accept it.
 pub fn notice(format: Format, message: &str, mut data: Value) -> Value {
-    if format == Format::Raw && let Value::Object(map) = &mut data {
+    if format == Format::Raw
+        && let Value::Object(map) = &mut data
+    {
         map.insert("content".into(), json!(message));
         map.insert("text".into(), json!(message));
     }
@@ -417,7 +423,9 @@ impl Store {
 
     /// The configured body format (`envelope` when none is configured).
     pub fn webhook_format(&self, account: &str) -> Result<Format> {
-        Ok(self.webhook_row(account)?.map_or(Format::Envelope, |r| r.format))
+        Ok(self
+            .webhook_row(account)?
+            .map_or(Format::Envelope, |r| r.format))
     }
 
     fn webhook_counts(&self, account: &str) -> Result<(i64, i64)> {
