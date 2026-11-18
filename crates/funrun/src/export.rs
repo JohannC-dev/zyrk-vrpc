@@ -222,6 +222,12 @@ impl HistoryExport {
                 DataCall::Totals { mint, quote } => r.token_totals(mint, quote.as_deref()),
                 DataCall::Info { mint } => r.token_info(mint),
                 DataCall::Volume { params } => r.volume_search(params),
+                DataCall::Snapshots { query } => {
+                    funrun_proto::snapshots::parse(query, now).and_then(|q| {
+                        r.token_snapshots(&q)
+                            .map(|a| funrun_proto::compute::ComputeResult::to_json(&a))
+                    })
+                }
             };
             let result = result.map(|v| v.to_string());
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -548,6 +554,9 @@ pub enum DataCall {
     /// `GET /v1/volume/search?...`: one page of `ctx.data.volumeSearch`, the
     /// query as the parameters the sandbox passes (`[key, String(value)]`).
     Volume { params: Vec<(String, String)> },
+    /// `POST /v1/functions/snapshots` `{query}`: `ctx.data.tokenSnapshots`
+    /// (or `creatorHistory`, the query naming its `creator`).
+    Snapshots { query: Value },
 }
 
 impl DataCall {
@@ -603,7 +612,7 @@ impl DataCall {
 fn data_failure(code: &str) -> (u16, &'static str) {
     match code {
         "storage_busy" | "history_preparing" | "history_unavailable" => (503, "infrastructure"),
-        "query_work_limit" => (400, "limit"),
+        "query_work_limit" | "snapshot_result_limit" => (400, "limit"),
         _ => (400, "program"),
     }
 }

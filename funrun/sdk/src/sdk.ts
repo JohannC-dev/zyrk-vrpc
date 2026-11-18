@@ -1383,7 +1383,7 @@ export interface ComputeOutput extends ComputeSummary {
 
 /** The rows of a result as objects (keys and measures by name). */
 export function computeRows(
-  r: ComputeResult,
+  r: ComputeResult | SnapshotResult,
 ): Record<string, string | number | bigint | null>[] {
   const names = [...r.keys, ...r.measures];
   const out: Record<string, string | number | bigint | null>[] = [];
@@ -1391,10 +1391,99 @@ export function computeRows(
     const row: Record<string, string | number | bigint | null> = {};
     for (const n of names)
       row[n] =
-        (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
+        (
+          (r.columns as Record<string, unknown>)[n] as ArrayLike<
+            string | number | bigint | null
+          >
+        )[i] ?? null;
     out.push(row);
   }
   return out;
+}
+
+/**
+ * Ages of token snapshots, in ms: 1, 2, 5, 10, 30 min, 1 h, 1 h 30, 2 h,
+ * then every 30 min (`snapshotAge(k)`).
+ */
+export const SNAPSHOT_FIXED_AGES_MS: readonly number[] = [
+  60_000, 120_000, 300_000, 600_000, 1_800_000, 3_600_000, 5_400_000, 7_200_000,
+];
+/** Age `k` of the snapshot ages (0 = 1 min, 7 = 2 h, 8 = 2 h 30...). */
+export function snapshotAge(k: number): number {
+  return k < 8 ? SNAPSHOT_FIXED_AGES_MS[k]! : (120 + 30 * (k - 7)) * 60_000;
+}
+
+/**
+ * `ctx.data.tokenSnapshots`: which tokens (exactly one of `created`,
+ * `mints`), at which ages (ms, each a snapshot age; all by default), and
+ * their latest state (`latest`). `carry`: an asked age a token did not
+ * live to (its last trade is before it) gets its last state, `kind:
+ * "final"`.
+ */
+export interface TokenSnapshotQuery {
+  /** Tokens created in `[sinceMs, untilMs)`, 31 days at most. */
+  readonly created?: { readonly sinceMs: number; readonly untilMs: number };
+  /** These tokens (1 000 at most). */
+  readonly mints?: readonly Address[];
+  readonly ages?: readonly number[];
+  readonly latest?: boolean;
+  readonly carry?: boolean;
+}
+
+/** `ctx.data.creatorHistory`: the window of creations (the retention by default). */
+export interface CreatorHistoryOptions {
+  readonly sinceMs?: number;
+  readonly untilMs?: number;
+  /** Ages to add to each token's latest state (none by default). */
+  readonly ages?: readonly number[];
+  readonly carry?: boolean;
+}
+
+/**
+ * Token snapshots: one row per token and age (`kind: "age"` or `"final"`),
+ * and its latest state (`kind: "latest"`, `ageMs` NaN). Exact integers
+ * (`...Raw`) as `bigint`; times in ms (`NaN`: none); amounts with the
+ * decimals of `quoteMint` / the token. `coverage.snapshotsUntilMs`: the end
+ * of the hours built (later ages come once their hours are).
+ */
+export interface SnapshotResult extends ComputeSummary {
+  readonly columns: {
+    readonly token: readonly string[];
+    readonly ageMs: Float64Array;
+    readonly kind: readonly ("age" | "final" | "latest")[];
+    readonly createdMs: Float64Array;
+    readonly creator: readonly (string | null)[];
+    readonly quoteMint: readonly (string | null)[];
+    readonly quoteDecimals: Float64Array;
+    readonly tokenDecimals: Float64Array;
+    readonly asOfMs: Float64Array;
+    readonly lastTradeMs: Float64Array;
+    readonly buys: Float64Array;
+    readonly sells: Float64Array;
+    readonly buyers: Float64Array;
+    readonly sellers: Float64Array;
+    readonly holders: Float64Array;
+    readonly buyQuoteRaw: readonly (bigint | null)[];
+    readonly sellQuoteRaw: readonly (bigint | null)[];
+    readonly buyVolume: Float64Array;
+    readonly sellVolume: Float64Array;
+    readonly lastPrice: Float64Array;
+    readonly athPrice: Float64Array;
+    readonly athMs: Float64Array;
+    readonly top1Raw: readonly (bigint | null)[];
+    readonly top10Raw: readonly (bigint | null)[];
+    readonly top1Share: Float64Array;
+    readonly top10Share: Float64Array;
+    readonly creatorBoughtRaw: readonly (bigint | null)[];
+    readonly creatorSoldRaw: readonly (bigint | null)[];
+    readonly creatorSoldShare: Float64Array;
+    readonly creatorFirstSellMs: Float64Array;
+    readonly migratedMs: Float64Array;
+    readonly curveEndMs: Float64Array;
+    readonly otherQuoteTrades: Float64Array;
+    readonly skipped: Float64Array;
+    readonly flags: Float64Array;
+  };
 }
 
 export interface Context {
@@ -1429,6 +1518,20 @@ export interface Context {
      * `{mint, volume, buyVolume, sellVolume, buys, sells, volumeRaw}`).
      */
     volumeSearch(params: VolumeSearchParams): AsyncIterable<Json>;
+    /**
+     * Pre-computed states of tokens at fixed ages since their creation
+     * (`SnapshotResult`; `computeRows` gives objects).
+     */
+    tokenSnapshots(query: TokenSnapshotQuery): Promise<SnapshotResult>;
+    /**
+     * The tokens a wallet created (signer of the creation): one row each,
+     * its latest state (migration, peak, creator's first sell...), plus
+     * `ages` if asked.
+     */
+    creatorHistory(
+      wallet: Address,
+      options?: CreatorHistoryOptions,
+    ): Promise<SnapshotResult>;
   };
   /** Private JSON state of the program, kept between executions. */
   readonly state: {

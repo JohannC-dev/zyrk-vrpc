@@ -16,6 +16,9 @@
  * compute/<sha256>.json  the answer of ctx.compute(plan) and its plan
  *                        (`zyrk export --compute`; the hash of the plan's
  *                        canonical JSON)
+ * snapshots/<sha256>.json  the answer of ctx.data.tokenSnapshots(query)
+ *                        (creatorHistory: the query with its `creator`)
+ *                        and its query (`zyrk export --snapshots`)
  * errors/totals/..., errors/info/..., errors/volume/...
  *                        the error a call answered instead (same names:
  *                        `{ error: { kind, code, message }, retryAfterMs }`,
@@ -809,6 +812,23 @@ export class LocalData {
     return this.#failure(
       join("compute", `${computeName(plan)}.json`),
       "zyrk export --compute '<plan>'",
+    );
+  }
+
+  /** The answer `ctx.data.tokenSnapshots(query)` gave at export. */
+  snapshotsResult(query: unknown): Json | undefined {
+    const saved = this.#json(
+      join(this.dir, "snapshots", `${computeName(query)}.json`),
+      "zyrk export --snapshots '<query>'",
+    ) as { result: Json } | undefined;
+    return saved?.result;
+  }
+
+  /** The error `ctx.data.tokenSnapshots(query)` answered at export. */
+  snapshotsFailure(query: unknown): ReadFailure | undefined {
+    return this.#failure(
+      join("snapshots", `${computeName(query)}.json`),
+      "zyrk export --snapshots '<query>'",
     );
   }
 
