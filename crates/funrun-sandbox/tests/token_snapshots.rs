@@ -93,6 +93,20 @@ fn bundle(mints: &[String]) -> String {
             const creator = await ctx.data.creatorHistory(a.creator, {{ sinceMs: a.since, untilMs: a.until }});
             return {{ got, want, creator: [...creator.columns.token], kinds: [...creator.columns.kind] }};
         }},
+        creatorOnly: async (ctx, a) => {{
+            const r = await ctx.data.creatorHistory(a.creator, {{ sinceMs: a.since, untilMs: a.until }});
+            return [...r.columns.token];
+        }},
+        mintsOnly: async (ctx, a) => {{
+            const r = await ctx.data.tokenSnapshots({{ mints: a.mints, ages: [], latest: true }});
+            return [...r.columns.token];
+        }},
+        walletOnly: async (ctx, a) => {{
+            let n = 0;
+            for await (const b of ctx.data.walletTrades(a.creator, {{ sinceMs: a.since, untilMs: a.until, withMarket: true, withEvents: true, allowPartial: true }}))
+              n += b.length;
+            return n;
+        }},
         bad: async (ctx) => {{
             const out = [];
             for (const q of [null, {{}}, {{ mints: ["x"], ages: [180000] }}, {{ creator: "w" }}])
@@ -138,6 +152,18 @@ fn snapshots_equal_javascript_over_ctx_data() {
     got.sort();
     assert_eq!(got, created);
     assert!(v["kinds"].as_array().unwrap().iter().all(|k| k == "latest"));
+    // A creator's tokens cost the read of its wallet, as walletTrades
+    // would read it, plus the answer.
+    let args = json!({"since": H0 * H, "until": (H0 + 3) * H, "creator": address("screator", 1), "mints": created});
+    let creator = fake.run("p", "creatorOnly", args.clone());
+    let mints = fake.run("p", "mintsOnly", args.clone());
+    assert_eq!(creator.ok(), mints.ok());
+    let wallet = fake.run("p", "walletOnly", args.clone());
+    assert!(wallet.ok().as_u64().unwrap() > 0);
+    assert_eq!(
+        creator.usage.read_bytes - mints.usage.read_bytes,
+        wallet.usage.read_bytes
+    );
     let r = fake.run("p", "bad", json!({}));
     assert_eq!(
         r.ok(),

@@ -190,7 +190,13 @@ Reads cover at most 31 days per call: loop over windows for longer spans,
 and remember that history before `coverage.retentionHorizonMs` is gone
 (section 6, "Coverage and retention").
 
-- **Tokens created by a wallet.** `ctx.data.walletTrades(wallet, {sinceMs,
+- **Tokens created by a wallet, and what became of them.**
+  `ctx.data.creatorHistory(wallet, {sinceMs?, untilMs?})` (31 days at most,
+  the last 31 days by default): one row per token the wallet **signed** the
+  creation of, with its latest state (buys, sells, holders, how much the
+  creator sold, migration...), precomputed; add `ages: [300_000]` for its
+  state at 5 minutes ("Token snapshots", section 6). To read the creation
+  rows themselves: `ctx.data.walletTrades(wallet, {sinceMs,
   untilMs, withEvents: true})`, **without `side`** (`side: "buy"` or
   `"sell"` leaves creation rows out, and without `withEvents` there are no
   creation rows at all). Each creation is a row with `side` 2
@@ -213,6 +219,12 @@ and remember that history before `coverage.retentionHorizonMs` is gone
   (flag `MarketFlag.creatorInitialBuy`). About 15 % of tokens are created
   without one, and most tokens quoted in another token (58 %): reading only
   buys misses them.
+- **Every token of a day at 5 minutes (or 1 hour, or its latest state).**
+  `ctx.data.tokenSnapshots({created: {sinceMs, untilMs}, ages: [300_000],
+  carry: true})`: one row per token created in the window, its state when
+  it was 5 minutes old (or its last state if it died before, `kind:
+  "final"`), precomputed: a fraction of a second for a day, instead of
+  re-reading every trade ("Token snapshots", section 6).
 - **Trades of a wallet.** `walletTrades(wallet, {sinceMs, untilMs})`: the
   trades where the wallet is the trader, in every quote (test `quoteMint`).
   `side: "buy"` / `"sell"` keeps one side. Add `withMarket` for reserves and
@@ -735,6 +747,59 @@ then by mint), an async iterator of pages (the SDK follows the cursor).
   for SOL, 6 for USDC, 18 for another quote).
 - A page that needs more than 5 s of work (or 4096 stored blocks) fails with
   `query_work_limit`: narrow the window.
+
+### Token snapshots: `tokenSnapshots` and `creatorHistory`
+
+The state of **every token** frozen at fixed ages since its creation:
+**1, 2, 5, 10 and 30 min, 1 h, 1 h 30, 2 h, then every 30 min** until its
+last trade, and its **latest known state**. Computed once by the service
+for everyone, from the same trades `tokenTrades` returns (in on-chain order,
+with the sequence time of `ctx.compute`: the largest `timeMs` so far).
+
+- `ctx.data.tokenSnapshots(q)`, with **one** of `created: {sinceMs, untilMs}`
+  (tokens created in that window, 31 days at most) or `mints: [...]` (1 to
+  1000); `ages`: ages in ms, each one of the ages above (default: every
+  age); `latest: true` adds each token's latest state; `carry: true` (with
+  `ages`) gives, at an age the token did not live to, its last state
+  (`kind: "final"`), once that age is more than an hour before the end of
+  the hours built.
+- `ctx.data.creatorHistory(wallet, {sinceMs?, untilMs?, ages?, carry?})`: the
+  tokens whose creation `wallet` **signed** (not `creatorFeeRecipient`),
+  created in the window (31 days at most; default: the 31 days before
+  `untilMs`, now by default), one row per token (its latest state) plus the
+  `ages` asked. Its read of the wallet counts in history reads as
+  `walletTrades` with `withMarket` and `withEvents` would.
+- The answer has the shape of a `ctx.compute` result (`length`, `keys`,
+  `measures`, `columns`, `coverage`, `complete`, `stats`; `computeRows(r)`
+  gives objects), one row per token and age, sorted by creation time, token,
+  age (latest state last). Columns: `token`, `ageMs`, `kind` (`"age"`,
+  `"final"`, `"latest"`), `createdMs`, `creator` (the signer of its
+  creation), `quoteMint`, `quoteDecimals`, `tokenDecimals`, `asOfMs`,
+  `lastTradeMs`, `buys`, `sells`, `buyers`, `sellers`, `holders`,
+  `buyQuoteRaw`, `sellQuoteRaw` (`bigint`), `buyVolume`, `sellVolume`,
+  `lastPrice`, `athPrice`, `athMs`, `top1Raw`, `top10Raw` (`bigint`),
+  `top1Share`, `top10Share`, `creatorBoughtRaw`, `creatorSoldRaw`
+  (`bigint`), `creatorSoldShare`, `creatorFirstSellMs`, `migratedMs`,
+  `curveEndMs`, `otherQuoteTrades`, `skipped`, `flags`. Counts, volumes and
+  prices are in the token's quote (that of its first trade); positions
+  (`holders`, top shares) count every quote, and only trades (transfers
+  outside trades are not seen).
+- **Coverage.** Snapshots are built sealed hour by sealed hour, in order,
+  about an hour after the hour ends: the open hour is not covered (read
+  `tokenTrades` for it). `coverage.snapshotsUntilMs` is the end of the last
+  hour served; `complete` is true when every sealed hour is served and the
+  `created` window ends before it. When an hour is being rebuilt (its data
+  changed), reads stop before it (`snapshotsUntilMs` earlier, `complete:
+  false`): read again later. Tokens created before the retained history
+  have no snapshot.
+- **Limits.** At most 100 000 rows per answer, counted as they are read
+  (with `latest` or `carry`, each token followed counts as one):
+  `snapshot_result_limit`, narrow the window or ask fewer ages (a whole day
+  at every age is about 176 000 rows; a day at one age about 17 000; a
+  day's latest states about 45 000). At most 1 GiB of snapshots decompressed
+  per call (a day is about 14 MB): `query_work_limit`. 256 ages, 1000 mints.
+  The answer's columns count in history reads. A malformed query:
+  `invalid_argument`.
 
 ### Helpers
 
@@ -1306,6 +1371,7 @@ npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-mark
 npx zyrk export --wallet <address> --side buy --since 2026-11-01 --until 2026-11-02 -o data/
 npx zyrk export --totals <mint> -o data/                     # for ctx.data.tokenTotals / tokenInfo
 npx zyrk export --volume-search '{"since":1793491200,"until":1793577600,"min":"100"}' -o data/
+npx zyrk export --snapshots '{"created":{"sinceMs":1793491200000,"untilMs":1793577600000},"ages":[300000]}' -o data/
 npx zyrk dev prog.ts solBought '{"wallet":"<address>","sinceMs":1793491200000,"untilMs":1793577600000}' --data data/
 npx zyrk dev prog.ts - --data data/ --replay trades --since 2026-11-01 --until 2026-11-02
 ```
@@ -1324,7 +1390,11 @@ closes the connection (never a short body that looks complete). `--totals`
 and `--volume-search` read `GET /v1/functions/totals/{mint}[?quote=]`,
 `GET /v1/functions/info/{mint}` and `GET /v1/functions/volume/search?…` (the
 parameters of `volumeSearch`, one page per request): the JSON a deployed
-function's call returns, with the same checks and errors. Each request
+function's call returns, with the same checks and errors; `--snapshots`
+reads `POST /v1/functions/snapshots` `{query}` (the query of
+`tokenSnapshots`, or `{"creator": wallet, ...options}` for
+`creatorHistory`; one at a time on the service: `429 export_busy`, retry).
+Each request
 counts 1 in the HTTP rate limit; per-request limits (64 MiB per hour, one
 read at a time per account) are in section 2. Usage is in `measurements`
 (`exportBytes`, `exportReadMs`, `exportRequests`).
@@ -1335,7 +1405,8 @@ read at a time per account) are in section 2. Usage is in `measurements`
   options (`--side`, `--with-*`) and a window that contains it, else
   `local_data_missing`. `tokenTotals`/`tokenInfo` need `--totals <mint>`
   (`--quote` for another quote); `volumeSearch` needs `--volume-search` with
-  exactly the same parameters. `--rpm N` paces the export.
+  exactly the same parameters, `tokenSnapshots` / `creatorHistory`
+  `--snapshots` with the same query. `--rpm N` paces the export.
 - Local `ctx.data.tokenInfo` needs the info file that `zyrk export --totals
   <mint>` writes: a data folder exported by an earlier version has only the
   totals, and `tokenInfo` then fails with `local_data_missing` until you run
@@ -1409,6 +1480,7 @@ for you). Every request counts 1 in the HTTP rate limit (section 2).
 | `GET info/{mint}` | `tokenInfo` JSON for local runs (section 13) |
 | `GET volume/search?…` | one `volumeSearch` page for local runs (section 13) |
 | `POST compute` `{plan}` | the answer of `ctx.compute(plan)` for local runs (section 7) |
+| `POST snapshots` `{query}` | the answer of `tokenSnapshots` (or `creatorHistory`: `{creator, ...options}`) for local runs (section 13) |
 | `GET\|HEAD\|PUT\|DELETE storage/{area}/{key}`, `GET storage/{area}`, `GET storage/usage` | storage (section 11) |
 | `PUT webhook`, `GET webhook`, `DELETE webhook`, `POST webhook/rotate`, `POST webhook/test`, `GET webhook/deliveries` | webhook (section 12) |
 

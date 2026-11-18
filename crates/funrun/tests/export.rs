@@ -961,10 +961,11 @@ async fn snapshots_route_answers_as_the_reader() {
     let s = serve(&h, Some(e.clone())).await;
     let query = json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 6) * H}, "latest": true});
     let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
-    let want = reader
-        .token_snapshots(&funrun_proto::snapshots::parse(&query, 0).unwrap())
-        .unwrap()
-        .to_json();
+    let want = funrun_proto::snapshots::Control::free(|c| {
+        reader.token_snapshots(&funrun_proto::snapshots::parse(&query, 0).unwrap(), c)
+    })
+    .unwrap()
+    .to_json();
     let (status, got) = s
         .post("/v1/snapshots", "acct", json!({ "query": query }))
         .await;

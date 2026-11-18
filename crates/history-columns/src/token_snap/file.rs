@@ -18,7 +18,9 @@
 //!   CRCs, and a CRC of itself.
 //!
 //! The manifest lists, for each hour built in order, its generation, the
-//! digest of its revision and content hash, and its `order.t2` id. A file
+//! digest of its revision and content hash, its `order.t2` id (a hash of
+//! its content) and the metadata of that file when last checked (a cheap
+//! check: the content is hashed again only when the metadata changed). A file
 //! is used only when the manifest holds its hour with the same generation
 //! and every hour of the store up to it matches the manifest ([`super::read`]):
 //! a resealed, removed or inserted earlier hour makes every later file
@@ -35,6 +37,9 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 4] = b"THSN";
 const MANIFEST_MAGIC: &[u8; 4] = b"THSM";
 pub const VERSION: u32 = 1;
+/// Of the manifest (2: entries hold the `order.t2` metadata seen).
+const MANIFEST_VERSION: u32 = 2;
+const ENTRY: usize = 8 + 8 + 32 + 32 + 32;
 const LEVEL: i32 = 9;
 /// Rows of a chunk (whole tokens: a chunk can be longer).
 pub const CHUNK_ROWS: usize = 2048;
@@ -537,15 +542,26 @@ impl SnapFile {
 
     /// Chunk `i`'s tokens and rows (CRC checked).
     pub fn chunk(&self, i: usize) -> Result<Vec<TokRows>> {
+        Ok(self.chunk_sized(i)?.0)
+    }
+
+    /// [`Self::chunk`] and its decompressed size.
+    pub fn chunk_sized(&self, i: usize) -> Result<(Vec<TokRows>, usize)> {
         let c = self.table.get(i).context("chunk index")?;
         let mut b = vec![0u8; c.len as usize];
         self.file.read_exact_at(&mut b, c.offset)?;
         ensure!(crc32fast::hash(&b) == c.crc, "chunk {i} crc");
-        decode_chunk(&unz(&b)?, &self.quotes)
+        let raw = unz(&b)?;
+        Ok((decode_chunk(&raw, &self.quotes)?, raw.len()))
     }
 
     /// The hour's creations (CRC checked).
     pub fn creations(&self) -> Result<Vec<Creation>> {
+        Ok(self.creations_sized()?.0)
+    }
+
+    /// [`Self::creations`] and their decompressed size.
+    pub fn creations_sized(&self) -> Result<(Vec<Creation>, usize)> {
         let raw = self.section(0)?;
         let mut c = Cur(&raw);
         let n = c.uint()? as usize;
@@ -563,7 +579,7 @@ impl SnapFile {
                 creator,
             });
         }
-        Ok(out)
+        Ok((out, raw.len()))
     }
 }
 
@@ -575,7 +591,10 @@ pub struct Entry {
     pub hour: i64,
     pub generation: u64,
     pub seal: [u8; 32],
+    /// `order.t2` content id (`build::order_content`).
     pub order: [u8; 32],
+    /// Its metadata when it had that content (`build::order_stat`).
+    pub order_stat: [u8; 32],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -597,18 +616,19 @@ impl Manifest {
         let crc = u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap());
         ensure!(crc32fast::hash(&b[..b.len() - 4]) == crc, "manifest crc");
         let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        ensure!(version == VERSION, "manifest version {version}");
+        ensure!(version == MANIFEST_VERSION, "manifest version {version}");
         let next_gen = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let n = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
-        ensure!(b.len() == 20 + n * 80 + 4, "manifest length");
+        ensure!(b.len() == 20 + n * ENTRY + 4, "manifest length");
         let entries = (0..n)
             .map(|i| {
-                let e = &b[20 + i * 80..20 + (i + 1) * 80];
+                let e = &b[20 + i * ENTRY..20 + (i + 1) * ENTRY];
                 Entry {
                     hour: i64::from_le_bytes(e[..8].try_into().unwrap()),
                     generation: u64::from_le_bytes(e[8..16].try_into().unwrap()),
                     seal: e[16..48].try_into().unwrap(),
                     order: e[48..80].try_into().unwrap(),
+                    order_stat: e[80..112].try_into().unwrap(),
                 }
             })
             .collect();
@@ -616,9 +636,9 @@ impl Manifest {
     }
 
     pub fn write(&self, dir: &Path) -> Result<()> {
-        let mut b = Vec::with_capacity(24 + self.entries.len() * 80);
+        let mut b = Vec::with_capacity(24 + self.entries.len() * ENTRY);
         b.extend_from_slice(MANIFEST_MAGIC);
-        b.extend_from_slice(&VERSION.to_le_bytes());
+        b.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
         b.extend_from_slice(&self.next_gen.to_le_bytes());
         b.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
@@ -626,6 +646,7 @@ impl Manifest {
             b.extend_from_slice(&e.generation.to_le_bytes());
             b.extend_from_slice(&e.seal);
             b.extend_from_slice(&e.order);
+            b.extend_from_slice(&e.order_stat);
         }
         let crc = crc32fast::hash(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -709,6 +730,7 @@ mod tests {
                 generation: 2,
                 seal: [5; 32],
                 order: [6; 32],
+                order_stat: [7; 32],
             }],
         };
         m.write(d.path())?;

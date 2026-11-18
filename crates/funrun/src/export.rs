@@ -111,7 +111,17 @@ pub struct HistoryExport {
     busy: Mutex<HashSet<String>>,
     /// `POST /v1/compute` calls in progress ([`ExportLimits::compute_global`]).
     computing: Arc<std::sync::atomic::AtomicUsize>,
+    /// `POST /v1/functions/snapshots` answers being built
+    /// ([`SNAPSHOTS_GLOBAL`]).
+    snapshotting: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Snapshot answers built at once in this process: each holds up to ~100
+/// MB at its peak (`funrun_proto::snapshots::MAX_ROWS` rows, ~0.5 KB each,
+/// and its JSON text, about as much: `ComputeResult::into_json_text`): one
+/// at a time keeps them within the orchestrator's 256 MiB with the other
+/// reads.
+pub const SNAPSHOTS_GLOBAL: usize = 1;
 
 /// A `POST /v1/compute` call's place, released when its work ends.
 struct ComputeSlot(Arc<std::sync::atomic::AtomicUsize>);
@@ -161,6 +171,7 @@ impl HistoryExport {
             limits,
             busy: Mutex::new(HashSet::new()),
             computing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            snapshotting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -212,23 +223,50 @@ impl HistoryExport {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
         };
+        let snapshot_slot = if matches!(call, DataCall::Snapshots { .. }) {
+            use std::sync::atomic::Ordering;
+            let n = self.snapshotting.clone();
+            if n.fetch_add(1, Ordering::SeqCst) >= SNAPSHOTS_GLOBAL {
+                n.fetch_sub(1, Ordering::SeqCst);
+                return error(
+                    429,
+                    "limit",
+                    "export_busy",
+                    "Too many snapshot reads on this server: retry shortly",
+                    Some(1000),
+                );
+            }
+            Some(ComputeSlot(n))
+        } else {
+            None
+        };
         let export = self.clone();
         let charge = Charge::new(engine, account, now);
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let _snapshot_slot = snapshot_slot;
             let t0 = Instant::now();
             let r = &*export.reader;
             let result = match &call {
-                DataCall::Totals { mint, quote } => r.token_totals(mint, quote.as_deref()),
-                DataCall::Info { mint } => r.token_info(mint),
-                DataCall::Volume { params } => r.volume_search(params),
+                DataCall::Totals { mint, quote } => r
+                    .token_totals(mint, quote.as_deref())
+                    .map(|v| v.to_string()),
+                DataCall::Info { mint } => r.token_info(mint).map(|v| v.to_string()),
+                DataCall::Volume { params } => r.volume_search(params).map(|v| v.to_string()),
+                // Stopped at the request's deadline (the work goes on after
+                // the timeout below otherwise); its text written without a
+                // JSON tree.
                 DataCall::Snapshots { query } => funrun_proto::snapshots::parse(query, now)
                     .and_then(|q| {
-                        r.token_snapshots(&q)
-                            .map(|a| funrun_proto::compute::ComputeResult::to_json(&a))
+                        let stop = || Instant::now() >= deadline;
+                        let control = funrun_proto::snapshots::Control {
+                            cancelled: &stop,
+                            read: &|_| true,
+                        };
+                        r.token_snapshots(&q, &control)
+                            .map(funrun_proto::compute::ComputeResult::into_json_text)
                     }),
             };
-            let result = result.map(|v| v.to_string());
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             charge.record(result.as_ref().map_or(0, |text| text.len() as u64), ms);
             (result, ms)
@@ -257,6 +295,15 @@ impl HistoryExport {
         let bytes = result.as_ref().map_or(0, |text| text.len() as u64);
         let text = match result {
             Ok(text) => text,
+            Err(e) if e.code == funrun_proto::snapshots::codes::CANCELLED => {
+                return error(
+                    503,
+                    "infrastructure",
+                    "history_timeout",
+                    "This read took longer than a request: narrow it, or run it in a function",
+                    Some(30_000),
+                );
+            }
             Err(e) => {
                 let (status, kind) = data_failure(&e.code);
                 return error(

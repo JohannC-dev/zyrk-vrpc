@@ -921,18 +921,36 @@ fn snapshots(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut 
             return;
         }
     };
-    let (reader, reads) = {
+    let (reader, reads, running, left) = {
         let slot = state(scope);
         let s = slot.borrow();
-        (s.reader.clone(), s.reads.clone())
+        let left = s.limits.read_bytes.saturating_sub(s.read_bytes);
+        (s.reader.clone(), s.reads.clone(), s.running.clone(), left)
     };
-    let result = reads.measure(|| reader.token_snapshots(&query));
+    // A creator's wallet read counts as a wallet read would (its batches).
+    let wallet_bytes = std::sync::atomic::AtomicU64::new(0);
+    let control = funrun_proto::snapshots::Control {
+        cancelled: &|| running.as_ref().is_some_and(|r| r.reason().is_some()),
+        read: &|b| {
+            let n = batch_bytes(b);
+            wallet_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= left
+        },
+    };
+    let result = reads.measure(|| reader.token_snapshots(&query, &control));
     let slot = state(scope);
     let mut s = slot.borrow_mut();
     s.read_calls += 1;
+    s.read_bytes += wallet_bytes.into_inner();
     let r = match result {
         Ok(r) => r,
         Err(e) => {
+            if e.code == funrun_proto::snapshots::codes::READ_LIMIT {
+                s.read_over = true;
+                let message = format!("History reads went over {} bytes", s.limits.read_bytes);
+                drop(s);
+                throw(scope, codes::READ_LIMIT, &message, None);
+                return;
+            }
             drop(s);
             throw(scope, &e.code, &e.message, e.retry_after_ms);
             return;

@@ -957,9 +957,9 @@ pas atteint (son dernier trade est avant), son dernier état (`kind:
 "final"`), dès que cet âge est à plus d'une heure de la fin des heures
 construites. `creatorHistory(wallet, {sinceMs?, untilMs?, ages?, carry?})` :
 les tokens dont `wallet` a **signé** la création (pas `creatorFeeRecipient`,
-voir « Les créations d'un wallet »), créés dans la fenêtre (défaut : toute la
-période conservée, jusqu'à maintenant), une ligne par token (son dernier
-état), plus les `ages` demandés.
+voir « Les créations d'un wallet »), créés dans la fenêtre (31 jours au plus ;
+défaut : les 31 jours avant `untilMs`, maintenant par défaut), une ligne par
+token (son dernier état), plus les `ages` demandés.
 
 **Réponse** : la forme d'un résultat de `ctx.compute` (`length`, `keys`,
 `measures`, `columns`, `coverage`, `complete`, `stats`), une ligne par token
@@ -1016,7 +1016,9 @@ dernière heure construite où le token a tradé.
   pré-décodées : `migratedMs` est le premier trade pumpswap, `curveEndMs` le
   dernier trade de courbe avant lui (en pratique celui qui l'a remplie).
 - **Tokens créés avant la période conservée** (leur `create` n'est plus
-  stocké) : pas d'instantané. Un trade classé dans une heure **avant** celle
+  stocké) : pas d'instantané ; quand la rétention retire l'heure de création
+  d'un token, ses heures construites ensuite n'en ont plus (comme après un
+  redémarrage du service). Un trade classé dans une heure **avant** celle
   de la création n'est pas compté (jamais vu sur 24 heures réelles).
 
 **Heures couvertes.** Les instantanés sont construits heure scellée par
@@ -1035,26 +1037,41 @@ est vrai quand toutes les heures scellées sont construites et que la fenêtre
 **Toujours à jour avec les heures.** Chaque fichier est lié à son heure
 (révision, `content_hash`, `order.t2`) **et à toutes les heures d'avant**
 (l'état d'un token à 3 h dépend de tout son passé) : une heure rescellée,
-retirée ou ajoutée, ou dont `order.t2` change, rend inutilisables son
-fichier et tous les suivants jusqu'à ce qu'ils soient reconstruits (les
-lectures s'arrêtent avant : `snapshotsUntilMs` recule) ; une heure retirée
-par la rétention (au début) ne change rien.
+retirée ou ajoutée, ou dont `order.t2` change de contenu, rend inutilisables
+son fichier et tous les suivants jusqu'à ce qu'ils soient reconstruits (les
+lectures s'arrêtent avant : `snapshotsUntilMs` recule, `complete: false`) ;
+un `order.t2` réécrit à l'identique ne change rien, une heure retirée par la
+rétention (au début) non plus. De même, une lecture qui trouve le fichier
+d'une heure absent ou d'une autre construction (reconstruction en cours)
+s'arrête à cette heure : `snapshotsUntilMs` est son début, `complete: false`,
+et aucune ligne de cette heure ni des suivantes n'est donnée ; relisez plus
+tard pour la suite.
 
 **Coût et limites.** Une lecture lit, par heure construite depuis le début de
 la fenêtre, une table de quelques Ko et seulement les morceaux qui contiennent
 ses tokens et ses âges. Mesuré sur une vraie journée (45 359 créations, 24
 heures, cœurs 2-5, pression CPU ≤ 4 %, médiane de 5) : à 5 min, 16 739 lignes
 en **0,14 s** de CPU ; 6 âges 96 710 lignes 0,24 s ; derniers états 45 359
-lignes 0,19 s ; tous les âges 176 086 lignes 0,36 s (+ 15 à 20 ms à froid).
+lignes 0,19 s ; tous les âges sur 7 heures de créations 83 024 lignes
+0,19 s (+ 15 à 20 ms à froid ; tous les âges d'une journée, 176 086 lignes,
+dépassent la limite : la couper).
 Le même calcul à 5 min par `ctx.compute` (mêmes compteurs sans les
 détenteurs) : 4,4 s de CPU de service, 2,3 s de durée. Un appel compte dans
 les lectures (`readCalls`, `readMs`) et ses colonnes dans les octets lus
-(256 MiB par exécution). Au plus **500 000 lignes** par réponse
-(`snapshot_result_limit` : réduire la fenêtre ou les âges), 256 âges, 1 000
-mints ; requête mal formée : `invalid_argument` ; serveur sans instantanés :
-`snapshots_unsupported`. Les `mints` cherchent chacun leur création (1 à 16 ms
-l'un) ; `creatorHistory` lit le wallet (comme `walletTrades` avec
-`withEvents`) puis les fichiers depuis la plus ancienne de ses créations.
+(256 MiB par exécution). Au plus **100 000 lignes** par réponse, comptées
+au fil de la lecture ; avec `latest` ou `carry`, chaque token suivi compte
+pour une (`snapshot_result_limit` : réduire la fenêtre ou les âges) ; au plus
+1 Gio d'instantanés décompressés par appel (≈ 10 s ; une vraie journée en
+fait ≈ 14 Mo : `query_work_limit`) ; 256 âges, 1 000 mints ; requête mal
+formée : `invalid_argument` ; serveur sans instantanés :
+`snapshots_unsupported`. Un appel s'arrête quand l'exécution est arrêtée
+(`cancelled`). Les `mints` cherchent leur création dans les fichiers
+d'instantanés eux-mêmes, d'abord autour de celle que donne `token_info` (1 à
+16 ms l'un), sinon dans toutes les heures (`token_info` n'en donne pas quand
+la première ligne du mint n'est pas son `create`) ; `creatorHistory` lit le
+wallet (comme `walletTrades` avec `withMarket` et `withEvents` : ces octets
+comptent dans les octets lus) puis les fichiers depuis la plus ancienne de
+ses créations.
 
 **En local.** `zyrk export --snapshots '<requête>' --out data` enregistre la
 réponse du service (`POST /v1/functions/snapshots`) ; `zyrk dev` répond avec
@@ -1072,12 +1089,13 @@ wallet, 12 octets) reste **en mémoire** d'une heure à l'autre ; un token sans
 trade depuis 6 h la quitte, et quand il trade de nouveau (ou après un
 redémarrage, ou quand une heure d'avant est reconstruite), son état est
 refait depuis ses propres lectures (`tokenTrades` de sa création à l'heure
-d'avant) : pas de point de reprise sur disque. Mesuré sur 24 heures réelles :
-≈ 1,2 s de CPU par heure (médiane ; dont ≈ 0,9 s à refaire des états), 0,3 Go
-résidents, ≈ 10,8 Mo par jour pour les tokens créés dans ces 24 heures (≈ 175
+d'avant, lus et appliqués heure par heure) : pas de point de reprise sur
+disque. Mesuré sur 24 heures réelles : ≈ 1,6 s de CPU par heure (médiane ;
+dont ≈ 1,3 s à refaire des états), 0,2 Go résidents (0,27 Go au plus haut ;
+0,5 à 1,3 Go estimés pour 60 jours, docs/DEPLOY.md), ≈ 10,8 Mo par jour pour les tokens créés dans ces 24 heures (≈ 175
 octets par token et par heure où il trade) ; à régime, tous les tokens de la
 période conservée : ≈ 28 Mo par jour estimés (≈ 1,7 Go pour 60 jours).
-Reconstruire 60 jours : ≈ 30 min d'un cœur.
+Reconstruire 60 jours : ≈ 40 min d'un cœur.
 
 ## Calcul natif (`ctx.compute`)
 
@@ -2359,7 +2377,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
 | Fenêtre de lecture         | 31 jours                                              |
-| Instantanés de tokens      | 500 000 lignes par appel, fenêtre `created` de 31 jours, 1 000 mints, 256 âges ; colonnes comptées dans l'historique lu |
+| Instantanés de tokens      | 100 000 lignes par appel (avec `latest`/`carry`, chaque token suivi compte), 1 Gio décompressé, fenêtre `created` ou `creatorHistory` de 31 jours, 1 000 mints, 256 âges ; colonnes (et lecture du wallet de `creatorHistory`) comptées dans l'historique lu |
 | Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
 | Mémoire du processus       | 2 GiB résidents pour le processus du compte (voir [Mémoire du compte](#mémoire-du-compte)) |
 | File                       | 1 000 travaux actifs par compte                       |

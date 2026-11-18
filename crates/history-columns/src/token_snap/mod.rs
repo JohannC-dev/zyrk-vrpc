@@ -5,8 +5,9 @@
 //! `ctx.data.tokenSnapshots` / `creatorHistory` ([`read`]).
 //!
 //! **Definition** (the reference: `tests/token_snap.rs`, over token reads).
-//! A token is tracked from its first `create` row (time `C`, file hour
-//! `Hc`, signer = its creator). Its *sequence* is its trades (a plain
+//! A token is tracked from its first `create` row in the stored hours (time
+//! `C`, file hour `Hc`, signer = its creator); once retention removes `Hc`,
+//! it is no longer (the hours built after have no row of it). Its *sequence* is its trades (a plain
 //! `tokenTrades` read: no events) in file hours `>= Hc`, in the order of
 //! `tokenTrades(mint, {withOrder: true})`; a trade's *sequence time* is the
 //! largest `timeMs` up to it (`ctx.compute`'s rule). The token's quote is
@@ -36,7 +37,8 @@
 //! carried in memory from hour to hour. A token idle for `idle_hours` is
 //! dropped; when it trades again (or after a restart, or when an hour is
 //! rebuilt) its state is rebuilt from its own past ([`build::History`]:
-//! token reads, as `ctx.data` reads it), so no checkpoint is written.
+//! token reads, as `ctx.data` reads it, applied hour by hour), so no
+//! checkpoint is written.
 pub mod build;
 pub(crate) mod file;
 pub mod read;
@@ -44,8 +46,8 @@ pub(crate) mod state;
 
 /// File of an hour's snapshots, in `derived/<name>/`.
 pub const FILE: &str = "snap.t2";
-/// Being written.
-pub const BUILDING: &str = "snap.build.t2";
+/// Being written (swept by history2's start, see `thp2::SNAP_BUILDING`).
+pub const BUILDING: &str = token_history::thp2::SNAP_BUILDING;
 /// The chain of hours the files were built from, in `derived/`.
 pub const MANIFEST: &str = "snap-manifest.t2";
 /// Version of the definition above: bumped whenever a row changes for the
@@ -138,7 +140,7 @@ pub fn dump(
     let store = token_history::thp2::Store::open(dir)?;
     let hours = build::store_hours(&store.db)?;
     let man = file::Manifest::read(dir).unwrap_or_default();
-    let valid = build::valid_prefix(dir, &hours, &man, true);
+    let valid = build::valid_prefix_deep(dir, &hours, &man).0;
     let (mut out, mut creations) = (Vec::new(), Vec::new());
     for h in &hours[..valid] {
         let f = file::SnapFile::open(&file::path(dir, &h.name))?

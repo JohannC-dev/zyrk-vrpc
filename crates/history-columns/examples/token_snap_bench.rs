@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! token_snap_bench check STORE [--sample N] [--busiest N]
-//! token_snap_bench read STORE QUERY.json|'{...}' [--cold] [--repeat N]
+//! token_snap_bench read STORE QUERY.json|'{...}' [--cold] [--repeat N] [--dump FILE]
+//! token_snap_bench filed STORE
+//! token_snap_bench digest STORE
 //! ```
 //!
 //! - `check`: N tokens (every k-th creation of the store, 300 by default):
@@ -11,7 +13,12 @@
 //!   and the N (20) busiest tokens.
 //! - `read`: `HistoryReader::token_snapshots` of a query, one JSON line per
 //!   run (thread CPU, wall, files and chunks read, rows); `--cold` drops the
-//!   page cache of the store's `derived/` first (a copy of a store only).
+//!   page cache of the store's `derived/` first (a copy of a store only);
+//!   also the answer's bytes, its JSON text's (as the export writes it)
+//!   and the process's peak RSS.
+//! - `digest`: a hash of each hour's rows and creations.
+//! - `filed`: trades and creations by `file hour - hour of their time`
+//!   (`carry` and wakes assume -1 to 1).
 #[path = "../tests/snapref/mod.rs"]
 mod snapref;
 
@@ -42,6 +49,15 @@ fn pressure() -> Value {
             .and_then(|l| l.split_whitespace().find(|w| w.starts_with("avg10=")))
             .and_then(|w| w[6..].parse::<f64>().ok())
     )
+}
+
+/// Peak resident memory of this process so far (`VmHWM`, KiB).
+fn peak_rss_kb() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
 fn drop_cache(dir: &Path) -> Result<()> {
@@ -144,15 +160,37 @@ fn read(store: &Path, args: &[String]) -> Result<()> {
         let p0 = pressure();
         let t = Instant::now();
         let cpu0 = history_columns::compute::thread_cpu_ns();
-        let r = reader
-            .token_snapshots(&q)
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        if let Some(w) = opt(args, "--work-limit") {
+            history_columns::token_snap::read::test_limits(Some((
+                funrun_proto::snapshots::MAX_ROWS,
+                w.parse()?,
+            )));
+        }
+        let r = funrun_proto::snapshots::Control::free(|c| reader.token_snapshots(&q, c))
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
         let cpu = history_columns::compute::thread_cpu_ns() - cpu0;
+        let (rows, files, chunks, chunk_bytes, coverage) = (
+            r.length,
+            r.stats.hours,
+            r.stats.derived_hours,
+            r.stats.trades,
+            r.coverage.clone(),
+        );
+        let result_bytes = r.bytes();
+        // As the export answers it (`POST /v1/functions/snapshots`).
+        let text = r.into_json_text();
+        let json_bytes = text.len();
+        if let Some(path) = opt(args, "--dump") {
+            std::fs::write(path, &text)?;
+        }
+        drop(text);
         println!(
             "{}",
-            json!({"rows": r.length, "cpuMs": cpu as f64 / 1e6, "wallMs": t.elapsed().as_secs_f64() * 1e3,
-                "files": r.stats.hours, "chunks": r.stats.derived_hours, "chunkBytes": r.stats.trades,
-                "coverage": r.coverage, "pressure": [p0, pressure()]})
+            json!({"rows": rows, "cpuMs": cpu as f64 / 1e6, "wallMs": t.elapsed().as_secs_f64() * 1e3,
+                "files": files, "chunks": chunks, "chunkBytes": chunk_bytes,
+                "decompressed": history_columns::token_snap::read::test_last_work(),
+                "resultBytes": result_bytes, "jsonBytes": json_bytes, "peakRssKb": peak_rss_kb(),
+                "coverage": coverage, "pressure": [p0, pressure()]})
         );
     }
     Ok(())
@@ -161,11 +199,36 @@ fn read(store: &Path, args: &[String]) -> Result<()> {
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let (Some(cmd), Some(store)) = (a.get(1), a.get(2)) else {
-        bail!("usage: token_snap_bench check|read STORE ...");
+        bail!("usage: token_snap_bench check|read|filed STORE ...");
     };
     match cmd.as_str() {
         "check" => check(Path::new(store), &a[3..]),
         "read" => read(Path::new(store), &a[3..]),
+        "digest" => {
+            // The rows and creations of every current file, hour by hour
+            // (not the files: their footers hold the build generation).
+            use sha2::Digest;
+            let (rows, creations) = token_snap::dump(Path::new(store))?;
+            let mut by_hour: BTreeMap<i64, sha2::Sha256> = BTreeMap::new();
+            for d in &rows {
+                by_hour
+                    .entry(d.hour)
+                    .or_default()
+                    .update(format!("{d:?}\n"));
+            }
+            for c in &creations {
+                by_hour.entry(c.0).or_default().update(format!("{c:?}\n"));
+            }
+            for (h, d) in by_hour {
+                println!("{h} {:x}", d.finalize());
+            }
+            Ok(())
+        }
+        "filed" => {
+            let o = history_columns::testing::filing_offsets(Path::new(store))?;
+            println!("{}", json!({"fileHourMinusTimeHour": o}));
+            Ok(())
+        }
         _ => bail!("unknown command {cmd}"),
     }
 }

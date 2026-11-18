@@ -1065,14 +1065,35 @@ et à la fin de chaque heure où il trade ; ≈ 0,4 Mo par heure mesuré, ≈ 1,
 estimés à 60 jours) et `derived/snap-manifest.t2`, lus par
 `ctx.data.tokenSnapshots` / `creatorHistory` (docs/FUNCTIONS.md). Mêmes
 montages que `thp2-derived` (même sous-dossier `thp2/derived`, rien d'autre à
-créer), `cpus: 1.0`, `mem_limit: 1536m` (≈ 0,3 Go mesurés sur une journée ;
-l'état des tokens actifs des 6 dernières heures reste en mémoire), verrou
-`derived/snap.lock`. Une heure attend son `order.t2` (au plus 3 h) et son
-`cols.t2` (au plus 20 min). Au démarrage, l'état des tokens qui tradent est
-refait depuis leurs lectures (quelques secondes à quelques minutes selon les
-gros tokens) ; le premier démarrage construit toute la période conservée
-(≈ 30 min d'un cœur pour 60 jours). `thp2-snapshots status /data/thp2` :
-heures construites et octets.
+créer), `cpus: 1.0`, `mem_limit: 2g`, verrou `derived/snap.lock`. Une heure
+attend son `order.t2` (au plus 3 h) et son `cols.t2` (au plus 20 min).
+
+Mémoire : l'état des tokens actifs des 6 dernières heures (une position par
+portefeuille et par token, ≈ 19 octets, et un dictionnaire des portefeuilles,
+≈ 60 octets chacun, compacté dès qu'il dépasse 2 fois les portefeuilles
+encore utilisés). Mesuré sur une vraie journée (24 h, `cols.t2` présents) :
+≈ 0,2 Go en régime, 0,27 Go au plus haut (0,49 Go sans `cols.t2`). Estimé
+pour 60 jours : les tokens qui vivent des semaines gardent leurs positions
+(≈ 3 % des tokens tradent encore après 18 h, ≈ 900 traders chacun ; 6 000 à
+10 000 anciens tokens actifs par tranche de 6 h) : 5 à 19 millions de
+positions, soit 0,5 à 1,0 Go en régime et jusqu'à ≈ 1,3 Go au plus haut,
+d'où 2g. Un token réveillé (après un redémarrage, ou inactif depuis 6 h) est
+relu heure par heure, jamais tout son passé en mémoire.
+
+CPU : ≈ 1,6 s d'un cœur par heure construite (médiane mesurée ; surtout les
+tokens réveillés), ≈ 12 s pour la première heure après un redémarrage. Le
+premier démarrage construit toute la période conservée (≈ 40 min d'un cœur
+pour 60 jours).
+
+Reconstructions : une heure dont le `order.t2` change de **contenu** (un
+`order.t2` arrivé après les 3 h d'attente, ou réécrit autrement) et toutes
+les heures suivantes sont reconstruites (l'état des tokens en dépend) ; un
+`order.t2` réécrit à l'identique (autre fichier, même contenu) ne reconstruit
+rien. Pendant la reconstruction, les lectures s'arrêtent avant cette heure
+(`snapshotsUntilMs`, `complete: false`) : ≈ 1,6 s par heure à refaire, donc
+quelques secondes pour une heure récente, jusqu'à ≈ 40 min pour une heure
+vieille de 60 jours. `thp2-snapshots status /data/thp2` : heures construites
+et octets.
 
 **Avant le premier déploiement qui contient ce service** : réinstaller
 `scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut

@@ -61,6 +61,34 @@ pub mod token_snap;
 /// Test knobs.
 #[doc(hidden)]
 pub mod testing {
+    /// How many trades and creations each sealed hour files `d` hours
+    /// after the hour of their time (`file hour - floor(timeMs / 1 h)`):
+    /// the token snapshots' `carry` and wakes rely on `d` in `-1..=1`, as
+    /// token reads do.
+    pub fn filing_offsets(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<std::collections::BTreeMap<i64, u64>> {
+        const H: i64 = 3_600_000;
+        let mut a = crate::allhours::AllHours::open(dir)?;
+        let hours: Vec<i64> = a.store.hours.keys().copied().collect();
+        let mut out = std::collections::BTreeMap::new();
+        for hour in hours {
+            let Some(files) = a.files(hour)? else {
+                continue;
+            };
+            let x = a.read(&files, &|| false)?.unwrap();
+            let times = x
+                .pieces
+                .iter()
+                .flat_map(|p| p.time.iter().copied())
+                .chain(x.creates.iter().map(|c| c.time));
+            for t in times {
+                *out.entry(hour - t.div_euclid(H)).or_default() += 1;
+            }
+        }
+        Ok(out)
+    }
+
     /// SHA-256 (hex) of what every sealed hour of the store gives the
     /// derived files (`allhours`: every column of every trade, rejected
     /// times, creations, addresses by text), hours in order: the reader's
@@ -1244,8 +1272,9 @@ impl HistoryReader for ColumnsReader {
     fn token_snapshots(
         &self,
         query: &funrun_proto::snapshots::Query,
+        control: &funrun_proto::snapshots::Control<'_>,
     ) -> Result<funrun_proto::compute::ComputeResult, ReadError> {
-        token_snap::read::answer(self, &self.dir, query)
+        token_snap::read::answer(self, &self.dir, query, control)
     }
 
     fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {

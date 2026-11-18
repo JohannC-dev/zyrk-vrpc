@@ -1430,7 +1430,10 @@ export interface TokenSnapshotQuery {
   readonly carry?: boolean;
 }
 
-/** `ctx.data.creatorHistory`: the window of creations (the retention by default). */
+/**
+ * `ctx.data.creatorHistory`: the window of creations, 31 days at most (by
+ * default the 31 days before `untilMs`, now by default).
+ */
 export interface CreatorHistoryOptions {
   readonly sinceMs?: number;
   readonly untilMs?: number;

@@ -125,6 +125,9 @@ pub const DERIVED_BUILDING: &str = "cols.build.t2";
 pub fn remove_derived(dir: &Path, name: &str) {
     std::fs::remove_dir_all(dir.join(DERIVED_DIR).join(name)).ok();
 }
+/// `derived/<name>/snap.t2` being written (`thp2-snapshots`,
+/// `history_columns::token_snap`): swept as [`DERIVED_BUILDING`].
+pub const SNAP_BUILDING: &str = "snap.build.t2";
 /// Tables of index version 0 that `wallets.t2` replaces.
 pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_trades",

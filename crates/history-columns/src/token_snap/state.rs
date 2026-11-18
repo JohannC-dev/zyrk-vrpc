@@ -46,27 +46,52 @@ impl Hold {
 }
 
 /// Addresses to dense ids (wallets, quotes), compacted from time to time.
+/// Each address is held once (in `list`): the table maps its hash to its
+/// first id, `next` chains the ids of one hash (~60 bytes an address, not
+/// ~100 with the address in the table too).
 #[derive(Default)]
 pub(crate) struct Interner {
-    pub map: FxMap<Key, u32>,
+    map: FxMap<u64, u32>,
+    next: Vec<u32>,
     pub list: Vec<Key>,
 }
 impl Interner {
+    fn hash(k: &Key) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = Fx::default();
+        k.hash(&mut h);
+        h.finish()
+    }
     pub fn id(&mut self, k: &Key) -> u32 {
-        if let Some(&i) = self.map.get(k) {
-            return i;
+        let new = self.list.len() as u32;
+        match self.map.entry(Self::hash(k)) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(new);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let mut i = *e.get();
+                loop {
+                    if self.list[i as usize] == *k {
+                        return i;
+                    }
+                    match self.next[i as usize] {
+                        NONE => break,
+                        n => i = n,
+                    }
+                }
+                self.next[i as usize] = new;
+            }
         }
-        let i = self.list.len() as u32;
         self.list.push(k.clone());
-        self.map.insert(k.clone(), i);
-        i
+        self.next.push(NONE);
+        new
     }
     pub fn len(&self) -> usize {
         self.list.len()
     }
     pub fn bytes(&self) -> u64 {
         use crate::compute::eval::{table_bytes, vec_bytes};
-        vec_bytes(&self.list) + table_bytes(self.map.capacity(), std::mem::size_of::<(Key, u32)>())
+        vec_bytes(&self.list) + vec_bytes(&self.next) + table_bytes(self.map.capacity(), 12)
     }
 }
 
@@ -167,6 +192,11 @@ impl Tok {
         for (k, v) in old {
             self.holds.insert(f(k), v);
         }
+    }
+
+    /// Ids of the wallets with a position.
+    pub fn wallet_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.holds.keys().copied()
     }
 
     /// Wallets with a position (memory).

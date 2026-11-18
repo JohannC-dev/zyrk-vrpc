@@ -47,6 +47,18 @@ fn num(args: &[String], name: &str, default: u64) -> Result<u64> {
     })
 }
 
+/// Resident memory of the process now and at its peak (MiB).
+fn rss_mb() -> [Option<u64>; 2] {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let get = |k: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kb| kb / 1024)
+    };
+    [get("VmRSS:"), get("VmHWM:")]
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -73,7 +85,10 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
     b.cols_wait_ms = num(args, "--cols-wait-min", 20)? as i64 * 60_000;
     loop {
         let t = Instant::now();
-        let r = b.pass(now_ms(), max, &mut |line| eprintln!("{line}"));
+        let r = b.pass(now_ms(), max, &mut |mut line| {
+            line["rssMb"] = json!(rss_mb());
+            eprintln!("{line}")
+        });
         match r {
             Ok(st) => println!(
                 "{}",

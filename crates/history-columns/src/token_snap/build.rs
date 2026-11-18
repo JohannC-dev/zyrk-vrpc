@@ -12,8 +12,10 @@
 //!
 //! A pass ([`Builder::pass`]) finds the first hour whose file is missing or
 //! no longer matches the store (its manifest entry: revision, content
-//! hash, `order.t2`), drops what the manifest says about it and every later
-//! hour, then builds from there. An hour waits (the pass stops) until its
+//! hash, `order.t2` content: a copy with the same content keeps it, its
+//! metadata recorded), drops what the manifest says about it and every
+//! later hour, then builds from there. Tokens whose creation hour left the
+//! store (retention) are dropped first, as a restart would. An hour waits (the pass stops) until its
 //! `order.t2` is current (at most `order_wait_ms` after the hour's end) and
 //! its `cols.t2` too (at most `cols_wait_ms`; read from its blocks after).
 use super::file::{self, Creation, Entry, Manifest, Source, TokRows};
@@ -29,14 +31,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use token_history::thp2::{HourFiles, hour_row, rename_durable};
 
-/// A token's past, as its token reads give it.
-pub(crate) struct Past {
-    pub created: i64,
-    pub hour: i64,
-    pub creator: Option<Key>,
-    /// File hours from the creation's, in order: rejected operations, then
-    /// trades in sequence order.
-    pub hours: Vec<(i64, u64, Vec<PastTrade>)>,
+/// A token's past, as its token reads give it, a part at a time.
+pub(crate) enum Past<'a> {
+    /// Its first creation: time, file hour, creator.
+    Created {
+        created: i64,
+        hour: i64,
+        creator: Option<Key>,
+    },
+    /// A file hour from the creation's, in order: its rejected operations,
+    /// then its trades in sequence order.
+    Hour {
+        hour: i64,
+        skipped: u64,
+        trades: &'a [PastTrade],
+    },
 }
 pub(crate) struct PastTrade {
     pub time: i64,
@@ -52,9 +61,10 @@ pub(crate) struct PastTrade {
 
 /// Where a token's state comes back from.
 pub(crate) trait History {
-    /// The first creation of `mint` and its trades in the file hours from
-    /// the creation's to `before` (excluded); `None` without a creation.
-    fn past(&mut self, mint: &Key, before: i64) -> Result<Option<Past>>;
+    /// The first creation of `mint`, then its file hours from the
+    /// creation's to `before` (excluded), given to `each` one at a time
+    /// (a token's whole past is never held); `false` without a creation.
+    fn past(&mut self, mint: &Key, before: i64, each: &mut dyn FnMut(Past<'_>)) -> Result<bool>;
 }
 
 /// A token's past from token reads (`ctx.data`'s reads), the store's hours
@@ -62,6 +72,10 @@ pub(crate) trait History {
 pub(crate) struct TokenReads<'a> {
     pub reader: &'a dyn HistoryReader,
     pub first_ms: i64,
+    /// Longest window of one read ([`READ_WINDOW`]).
+    pub window: i64,
+    /// Reads made (tests).
+    pub reads: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 /// Longest window of one read (the reader's limit is 31 days).
@@ -99,6 +113,7 @@ impl TokenReads<'_> {
             let mut seen = 0;
             while seen < 3 {
                 let r = request(m, w, until, after, true);
+                self.reads.set(self.reads.get() + 1);
                 let Some(b) = self.reader.read_hour(&r).map_err(read_err)? else {
                     break;
                 };
@@ -136,23 +151,52 @@ impl TokenReads<'_> {
     }
 }
 
+/// File hours being read: rejected operations and trades (with their
+/// sequence keys).
+type Pending = std::collections::BTreeMap<i64, (u64, Vec<(Seq, PastTrade)>)>;
+
+/// Gives `each` the pending hours before `upto`, in order, each in its
+/// sequence order.
+fn flush(pending: &mut Pending, upto: i64, each: &mut dyn FnMut(Past<'_>)) {
+    while let Some(e) = pending.first_entry()
+        && *e.key() < upto
+    {
+        let (hour, (skipped, mut v)) = e.remove_entry();
+        v.sort_by_key(|x| x.0);
+        let trades: Vec<PastTrade> = v.into_iter().map(|x| x.1).collect();
+        each(Past::Hour {
+            hour,
+            skipped,
+            trades: &trades,
+        });
+    }
+}
+
 impl History for TokenReads<'_> {
-    fn past(&mut self, mint: &Key, before: i64) -> Result<Option<Past>> {
+    fn past(&mut self, mint: &Key, before: i64, each: &mut dyn FnMut(Past<'_>)) -> Result<bool> {
         let m = mint.text();
         let Some((hour, created, creator)) = self.creation(&m, before)? else {
-            return Ok(None);
+            return Ok(false);
         };
+        each(Past::Created {
+            created,
+            hour,
+            creator,
+        });
         // Trades of the file hours `[hour, before)`, read in windows of at
-        // most 30 days: an hour cut by two windows is merged back, in its
-        // sequence order.
-        let mut by_hour: std::collections::BTreeMap<i64, (u64, Vec<(Seq, PastTrade)>)> =
-            Default::default();
+        // most 30 days, given hour by hour. A token read takes file hour
+        // `h` for the trades timed in `[(h - 1) HOUR, (h + 2) HOUR)` only: once a
+        // window up to `until` is read, the hours up to `until / HOUR - 2`
+        // are whole (later windows never return them); an hour cut by two
+        // windows waits for the second, and is merged in its sequence order.
+        let mut pending = Pending::new();
         let (mut w, end) = ((hour - 2) * HOUR, (before + 1) * HOUR);
         while w < end {
-            let until = (w + READ_WINDOW).min(end);
+            let until = (w + self.window).min(end);
             let mut after = Some(hour - 1);
             loop {
                 let r = request(&m, w, until, after, false);
+                self.reads.set(self.reads.get() + 1);
                 let Some(b) = self.reader.read_hour(&r).map_err(read_err)? else {
                     break;
                 };
@@ -160,7 +204,8 @@ impl History for TokenReads<'_> {
                     break;
                 }
                 after = Some(b.hour);
-                let e = by_hour.entry(b.hour).or_default();
+                flush(&mut pending, b.hour.min(until.div_euclid(HOUR) - 1), each);
+                let e = pending.entry(b.hour).or_default();
                 e.0 += b.skipped as u64;
                 let o = b.order.as_ref();
                 for i in 0..b.len {
@@ -197,21 +242,11 @@ impl History for TokenReads<'_> {
                     ));
                 }
             }
+            flush(&mut pending, until.div_euclid(HOUR) - 1, each);
             w = until;
         }
-        let hours = by_hour
-            .into_iter()
-            .map(|(h, (skipped, mut v))| {
-                v.sort_by_key(|x| x.0);
-                (h, skipped, v.into_iter().map(|x| x.1).collect())
-            })
-            .collect();
-        Ok(Some(Past {
-            created,
-            hour,
-            creator,
-            hours,
-        }))
+        flush(&mut pending, i64::MAX, each);
+        Ok(true)
     }
 }
 
@@ -239,13 +274,20 @@ pub(crate) struct Tracker {
     quotes: Interner,
     scratch: Vec<i64>,
     pub idle_hours: i64,
-    hours_since_compact: u32,
+    /// Distinct wallets of the tokens held when last counted, and the
+    /// hours since.
+    live_wallets: usize,
+    hours_since_count: u32,
+    /// [`COMPACT_MIN`] (tests lower it).
+    compact_min: usize,
 }
 
-/// Wallet dictionary compacted when it holds this many times the wallets
-/// of the tokens held (and at least [`COMPACT_MIN`]).
-const COMPACT_FACTOR: usize = 3;
+/// Wallet dictionary compacted when it holds this many times the distinct
+/// wallets of the tokens held (and at least [`COMPACT_MIN`]); counted when
+/// it reaches that many times the last count, or every [`COUNT_HOURS`].
+const COMPACT_FACTOR: usize = 2;
 const COMPACT_MIN: usize = 1 << 20;
+const COUNT_HOURS: u32 = 12;
 /// Hours a mint seen without a creation is remembered.
 const UNTRACKED_HOURS: i64 = 72;
 
@@ -260,7 +302,9 @@ impl Tracker {
             quotes: Interner::default(),
             scratch: Vec::new(),
             idle_hours,
-            hours_since_compact: 0,
+            live_wallets: 0,
+            hours_since_count: 0,
+            compact_min: COMPACT_MIN,
         }
     }
 
@@ -292,35 +336,67 @@ impl Tracker {
             "untracked": self.untracked.len(), "bytes": bytes})
     }
 
-    /// A token woken from its past (state at the end of hour `before - 1`).
+    /// A token woken from its past (state at the end of hour `before - 1`),
+    /// its trades applied hour by hour as they are read.
     fn wake(&mut self, h: &mut dyn History, mint: &Key, before: i64) -> Result<Option<usize>> {
-        let Some(p) = h.past(mint, before)? else {
-            return Ok(None);
-        };
-        let creator = p.creator.as_ref().map_or(NONE, |c| self.wallets.id(c));
-        let mut t = Tok::new(mint.clone(), p.created, p.hour, creator);
-        for (hour, skipped, trades) in &p.hours {
-            t.skipped += skipped;
-            for x in trades {
-                let tr = Tr {
-                    seq: (0, 0),
-                    time: x.time,
-                    side: x.side,
-                    protocol: x.protocol,
-                    quote: self.quotes.id(&x.quote),
-                    quote_raw: x.quote_raw,
-                    token_raw: x.token_raw,
-                    quote_decimals: x.quote_decimals,
-                    token_decimals: x.token_decimals,
-                    trader: x.trader.as_ref().map_or(NONE, |w| self.wallets.id(w)),
-                };
-                t.apply(&tr, |_, _, _| {});
+        let (wallets, quotes) = (&mut self.wallets, &mut self.quotes);
+        let mut tok: Option<Tok> = None;
+        let found = h.past(mint, before, &mut |p| match p {
+            Past::Created {
+                created,
+                hour,
+                creator,
+            } => {
+                let creator = creator.as_ref().map_or(NONE, |c| wallets.id(c));
+                tok = Some(Tok::new(mint.clone(), created, hour, creator));
             }
-            if !trades.is_empty() {
-                t.last_hour = *hour;
+            Past::Hour {
+                hour,
+                skipped,
+                trades,
+            } => {
+                let Some(t) = tok.as_mut() else { return };
+                t.skipped += skipped;
+                for x in trades {
+                    let tr = Tr {
+                        seq: (0, 0),
+                        time: x.time,
+                        side: x.side,
+                        protocol: x.protocol,
+                        quote: quotes.id(&x.quote),
+                        quote_raw: x.quote_raw,
+                        token_raw: x.token_raw,
+                        quote_decimals: x.quote_decimals,
+                        token_decimals: x.token_decimals,
+                        trader: x.trader.as_ref().map_or(NONE, |w| wallets.id(w)),
+                    };
+                    t.apply(&tr, |_, _, _| {});
+                }
+                if !trades.is_empty() {
+                    t.last_hour = hour;
+                }
+            }
+        })?;
+        match tok {
+            Some(t) if found => Ok(Some(self.insert(t))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Drops the tokens created before `first` (an hour retention removed):
+    /// a token is tracked only from a creation in the stored hours, as
+    /// after a restart.
+    pub fn forget_before(&mut self, first: i64) {
+        for i in 0..self.toks.len() {
+            if self.toks[i]
+                .as_ref()
+                .is_some_and(|t| t.created_hour < first)
+            {
+                let t = self.toks[i].take().unwrap();
+                self.by_mint.remove(&t.mint);
+                self.free.push(i);
             }
         }
-        Ok(Some(self.insert(t)))
     }
 
     /// Runs file hour `hour`: its creations, then its trades (pieces with
@@ -481,17 +557,43 @@ impl Tracker {
         // token created before the store is not looked up every few hours.
         let old = hour - self.idle_hours.max(UNTRACKED_HOURS);
         self.untracked.retain(|_, h| *h >= old);
-        self.hours_since_compact += 1;
+        self.hours_since_count += 1;
         self.compact_if_needed();
         Ok(out)
+    }
+
+    /// Distinct wallets of the tokens held (creators and positions).
+    fn distinct_wallets(&self) -> usize {
+        let mut seen = vec![0u64; self.wallets.len().div_ceil(64)];
+        let mut n = 0;
+        let mut mark = |id: u32| {
+            if id != NONE {
+                let (w, b) = (id as usize / 64, 1u64 << (id % 64));
+                if seen[w] & b == 0 {
+                    seen[w] |= b;
+                    n += 1;
+                }
+            }
+        };
+        for t in self.toks.iter().flatten() {
+            mark(t.creator);
+            t.wallet_ids().for_each(&mut mark);
+        }
+        n
     }
 
     /// Rebuilds the wallet dictionary from the tokens held when most of its
     /// wallets belong to tokens gone.
     fn compact_if_needed(&mut self) {
-        let live: usize =
-            self.toks.iter().flatten().map(Tok::wallets).sum::<usize>() + self.by_mint.len();
-        if self.wallets.len() < COMPACT_MIN.max(COMPACT_FACTOR * live) {
+        let len = self.wallets.len();
+        if len < self.compact_min
+            || (len < COMPACT_FACTOR * self.live_wallets && self.hours_since_count < COUNT_HOURS)
+        {
+            return;
+        }
+        self.live_wallets = self.distinct_wallets();
+        self.hours_since_count = 0;
+        if len < COMPACT_FACTOR * self.live_wallets {
             return;
         }
         let old = std::mem::take(&mut self.wallets);
@@ -507,8 +609,8 @@ impl Tracker {
             t.creator = remap(t.creator, &mut new);
             t.remap_wallets(|id| remap(id, &mut new));
         }
+        self.live_wallets = new.len();
         self.wallets = new;
-        self.hours_since_compact = 0;
     }
 }
 
@@ -546,10 +648,32 @@ pub struct PassStats {
     pub bytes: u64,
 }
 
-/// `order.t2` id of an hour: its file when current (path metadata), else 0.
-fn order_id(dir: &Path, h: &StoreHour) -> [u8; 32] {
+/// The metadata of an hour's `order.t2` (or that there is none): what
+/// tells cheaply that the file is the one seen before.
+pub(crate) fn order_stat(dir: &Path, name: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
+    let mut h = Sha256::new();
+    match std::fs::metadata(token_history::order::order_path(dir, name)) {
+        Ok(m) => {
+            h.update([1]);
+            for v in [m.len(), m.dev(), m.ino()] {
+                h.update(v.to_le_bytes());
+            }
+            for v in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+                h.update(v.to_le_bytes());
+            }
+        }
+        Err(_) => h.update([0]),
+    }
+    h.finalize().into()
+}
+
+/// `order.t2` id of an hour: a hash of its file's content when current,
+/// else 0. The same order written again (a late copy, a rewrite) keeps it.
+pub(crate) fn order_content(dir: &Path, h: &StoreHour) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
     use token_history::order::{OrderFile, order_path, order_revision};
     let rev = order_revision(&h.name, h.rows, &h.receipt);
     let Ok(Some(f)) = OrderFile::open_hour(dir, &h.name) else {
@@ -558,16 +682,41 @@ fn order_id(dir: &Path, h: &StoreHour) -> [u8; 32] {
     if f.revision != rev {
         return [0; 32];
     }
-    let Ok(m) = std::fs::metadata(order_path(dir, &h.name)) else {
+    let Ok(mut file) = std::fs::File::open(order_path(dir, &h.name)) else {
         return [0; 32];
     };
-    let mut h = Sha256::new();
-    h.update(rev);
-    h.update(m.len().to_le_bytes());
-    h.update(m.ino().to_le_bytes());
-    h.update(m.mtime().to_le_bytes());
-    h.update(m.mtime_nsec().to_le_bytes());
-    h.finalize().into()
+    let mut d = Sha256::new();
+    d.update(rev);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => d.update(&buf[..n]),
+            Err(_) => return [0; 32],
+        }
+    }
+    d.finalize().into()
+}
+
+/// An hour's `order.t2` against its manifest entry.
+pub(crate) enum OrderCheck {
+    /// The file seen at the build.
+    Same,
+    /// Another file with the same content: its metadata now.
+    Rewritten([u8; 32]),
+    Changed,
+}
+
+pub(crate) fn order_check(dir: &Path, h: &StoreHour, e: &Entry) -> OrderCheck {
+    let stat = order_stat(dir, &h.name);
+    if stat == e.order_stat {
+        return OrderCheck::Same;
+    }
+    if order_content(dir, h) == e.order && order_stat(dir, &h.name) == stat {
+        OrderCheck::Rewritten(stat)
+    } else {
+        OrderCheck::Changed
+    }
 }
 
 /// The stored hours, ascending, with their revision and content hash.
@@ -691,7 +840,7 @@ impl Builder {
         let db = &self.all.store.db;
         let hours = store_hours(db)?;
         let man = Manifest::read(&self.dir).unwrap_or_default();
-        let valid = valid_prefix(&self.dir, &hours, &man, false);
+        let valid = valid_prefix(&hours, &man);
         let bytes: u64 = hours
             .iter()
             .map(|h| std::fs::metadata(file::path(&self.dir, &h.name)).map_or(0, |m| m.len()))
@@ -707,17 +856,24 @@ impl Builder {
         let hours = store_hours(&self.all.store.db)?;
         let bad = bad_hours(&self.all.store.db, &hours)?;
         let mut man = Manifest::read(&self.dir).unwrap_or_default();
-        let valid = valid_prefix(&self.dir, &hours, &man, true);
+        let (valid, rewritten) = valid_prefix_deep(&self.dir, &hours, &man);
         let mut st = PassStats {
             current: valid as u64,
             ..Default::default()
         };
-        // The manifest keeps the valid prefix only.
+        // The manifest keeps the valid prefix only, with the metadata of
+        // the `order.t2` files written again with the same content.
         let keep: Vec<Entry> = man
             .entries
             .iter()
             .filter(|e| hours[..valid].iter().any(|h| h.hour == e.hour))
-            .copied()
+            .map(|e| {
+                let mut e = *e;
+                if let Some((_, s)) = rewritten.iter().find(|r| r.0 == e.hour) {
+                    e.order_stat = *s;
+                }
+                e
+            })
             .collect();
         if keep != man.entries {
             man.entries = keep;
@@ -768,7 +924,10 @@ impl Builder {
                 // Resealed since the list: the next pass starts again.
                 break;
             }
-            let order = order_id(&self.dir, h);
+            // What this hour's `order.t2` is now; the file is not used if
+            // it changes before the build ends.
+            let order_stat0 = order_stat(&self.dir, &h.name);
+            let order = order_content(&self.dir, h);
             let t0 = Instant::now();
             let cpu0 = crate::compute::thread_cpu_ns();
             let Some((keys, creates, pieces, from_cols)) =
@@ -781,9 +940,12 @@ impl Builder {
                 .state
                 .get_or_insert_with(|| (h.hour - 1, Tracker::new(self.idle_hours)));
             tracker.idle_hours = self.idle_hours;
+            tracker.forget_before(hours[0].hour);
             let mut past = TokenReads {
                 reader: &self.reader,
                 first_ms: hours[0].hour * HOUR,
+                window: READ_WINDOW,
+                reads: Default::default(),
             };
             let out = tracker.hour(h.hour, &keys, &creates, &pieces, &mut past, &missing)?;
             drop((keys, creates, pieces));
@@ -808,7 +970,8 @@ impl Builder {
             rename_durable(&tmp, &target)?;
             let still = hour_row(&self.all.store.db, h.hour)?
                 .is_some_and(|r| r.revision() == h.revision)
-                && derived::content_hash(&self.all.store.db, h.hour)? == h.seal;
+                && derived::content_hash(&self.all.store.db, h.hour)? == h.seal
+                && order_stat(&self.dir, &h.name) == order_stat0;
             if !still {
                 std::fs::remove_file(&target).ok();
                 self.state = None;
@@ -820,6 +983,7 @@ impl Builder {
                 generation,
                 seal: src.seal_digest(),
                 order,
+                order_stat: order_stat0,
             });
             man.write(&self.dir)?;
             if let Some((last, _)) = self.state.as_mut() {
@@ -844,41 +1008,99 @@ impl Builder {
     }
 }
 
-/// How many store hours, from the first, have a current file: the manifest
-/// lists them in order with their seal, and (`deep`) their `order.t2` and
-/// file footer still match. Manifest entries before the first stored hour
-/// (retention) are ignored; one for an hour no longer stored stops it.
-pub(crate) fn valid_prefix(dir: &Path, hours: &[StoreHour], man: &Manifest, deep: bool) -> usize {
+/// The manifest entries of the store's hours, from the first, while they
+/// list them in order with their seal. Entries before the first stored
+/// hour (retention) are ignored; one for an hour no longer stored stops it.
+pub(crate) fn prefix_entries<'a>(hours: &[StoreHour], man: &'a Manifest) -> Vec<&'a Entry> {
     let Some(first) = hours.first() else {
-        return 0;
+        return Vec::new();
     };
-    let mut e = man
-        .entries
+    man.entries
         .iter()
         .filter(|e| e.hour >= first.hour)
-        .peekable();
+        .zip(hours)
+        .take_while(|(x, h)| x.hour == h.hour && x.seal == file::seal_digest(&h.revision, h.seal))
+        .map(|x| x.0)
+        .collect()
+}
+
+/// How many store hours, from the first, the manifest lists in order with
+/// their seal (a reader checks the rest as it reads, see `read`).
+pub(crate) fn valid_prefix(hours: &[StoreHour], man: &Manifest) -> usize {
+    prefix_entries(hours, man).len()
+}
+
+/// [`valid_prefix`], each file's footer and `order.t2` checked too; and the
+/// hours whose `order.t2` was written again with the same content (their
+/// metadata now).
+pub(crate) fn valid_prefix_deep(
+    dir: &Path,
+    hours: &[StoreHour],
+    man: &Manifest,
+) -> (usize, Vec<(i64, [u8; 32])>) {
+    let mut rewritten = Vec::new();
     let mut n = 0;
-    for h in hours {
-        let Some(x) = e.next() else {
-            break;
-        };
-        if x.hour != h.hour || x.seal != file::seal_digest(&h.revision, h.seal) {
+    for (x, h) in prefix_entries(hours, man).into_iter().zip(hours) {
+        let ok = file::footer(&file::path(dir, &h.name))
+            .ok()
+            .flatten()
+            .is_some_and(|s| {
+                s.generation == x.generation
+                    && s.revision == h.revision
+                    && s.seal == h.seal
+                    && s.order == x.order
+            });
+        if !ok {
             break;
         }
-        if deep {
-            let ok = file::footer(&file::path(dir, &h.name))
-                .ok()
-                .flatten()
-                .is_some_and(|s| {
-                    s.generation == x.generation && s.revision == h.revision && s.seal == h.seal
-                });
-            if !ok || order_id(dir, h) != x.order {
-                break;
-            }
+        match order_check(dir, h, x) {
+            OrderCheck::Same => {}
+            OrderCheck::Rewritten(s) => rewritten.push((h.hour, s)),
+            OrderCheck::Changed => break,
         }
         n += 1;
     }
-    n
+    (n, rewritten)
+}
+
+/// A token's past as a wake reads it, windows of `window_ms`: per part,
+/// the reads made before it was given, its file hour (`None`: the
+/// creation) and its trades `(time, side, token raw)` (tests).
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn test_past(
+    dir: &Path,
+    mint: &str,
+    before: i64,
+    window_ms: i64,
+) -> Result<(Vec<(u64, Option<i64>, Vec<(i64, u8, u64)>)>, u64)> {
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let first = store_hours(&token_history::thp2::Store::open(dir)?.db)?
+        .first()
+        .map_or(0, |h| h.hour);
+    let mut t = TokenReads {
+        reader: &reader,
+        first_ms: first * HOUR,
+        window: window_ms,
+        reads: Default::default(),
+    };
+    let mut parts = Vec::new();
+    let counter = t.reads.clone();
+    t.past(&Key::of(mint), before, &mut |p| {
+        let n = counter.get();
+        match p {
+            Past::Created { .. } => parts.push((n, None, Vec::new())),
+            Past::Hour { hour, trades, .. } => parts.push((
+                n,
+                Some(hour),
+                trades
+                    .iter()
+                    .map(|x| (x.time, x.side, x.token_raw))
+                    .collect(),
+            )),
+        }
+    })?;
+    Ok((parts, t.reads.get()))
 }
 
 /// Rows of a file: test and tool access.
@@ -888,4 +1110,57 @@ pub(crate) fn rows_of(f: &file::SnapFile) -> Result<Vec<TokRows>> {
         v.extend(f.chunk(i)?);
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tokens sharing their wallets: the dictionary is compacted against
+    /// the distinct wallets held, not the positions.
+    #[test]
+    fn the_wallet_dictionary_compacts_against_the_distinct_wallets_held() {
+        let mut t = Tracker::new(6);
+        t.compact_min = 0;
+        let w: Vec<Key> = (0..400)
+            .map(|i| Key::Text(format!("w{i}").into()))
+            .collect();
+        for k in &w {
+            t.wallets.id(k);
+        }
+        let q = t.quotes.id(&Key::Text("q".into()));
+        // 3 tokens, each with a position for the same 100 wallets: 300
+        // positions, 100 distinct wallets, 400 in the dictionary.
+        for m in 0..3 {
+            let mut tok = Tok::new(Key::Text(format!("m{m}").into()), 0, 0, NONE);
+            for i in 300..400u32 {
+                let tr = Tr {
+                    seq: (0, 0),
+                    time: 1,
+                    side: 0,
+                    protocol: 0,
+                    quote: q,
+                    quote_raw: 1,
+                    token_raw: 1,
+                    quote_decimals: 9,
+                    token_decimals: 6,
+                    trader: i,
+                };
+                tok.apply(&tr, |_, _, _| {});
+            }
+            t.insert(tok);
+        }
+        t.compact_if_needed();
+        assert_eq!(t.wallets.len(), 100);
+        for tok in t.toks.iter().flatten() {
+            let mut held: Vec<Key> = tok
+                .wallet_ids()
+                .map(|i| t.wallets.list[i as usize].clone())
+                .collect();
+            held.sort();
+            let mut want = w[300..].to_vec();
+            want.sort();
+            assert_eq!(held, want);
+        }
+    }
 }

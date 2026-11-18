@@ -1597,6 +1597,8 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
                 continue;
             }
             for b in [
+                // And `snap.build.t2` of `thp2-snapshots`.
+                token_history::thp2::SNAP_BUILDING,
                 token_history::thp2::DERIVED_BUILDING,
                 token_history::derived_summary::BUILDING,
             ] {

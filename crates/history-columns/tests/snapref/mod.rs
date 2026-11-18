@@ -5,7 +5,7 @@
 //! `examples/token_snap_bench.rs` (real hours).
 #![allow(dead_code)]
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter, market_flags as mf};
-use history_columns::token_snap::{Dumped, F, NF, age_ms, ages_crossed};
+use history_columns::token_snap::{Dumped, F, NF};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug)]
@@ -227,6 +227,26 @@ pub fn state(
     r
 }
 
+/// The snapshot ages in ms, written from their definition (1, 2, 5, 10,
+/// 30 min, 1 h, 1 h 30, 2 h, then every 30 min), not from the
+/// implementation's: as many as 70 days hold.
+pub fn ages() -> Vec<i64> {
+    const MIN: i64 = 60_000;
+    let mut v: Vec<i64> = [1, 2, 5, 10, 30, 60, 90].iter().map(|m| m * MIN).collect();
+    let mut a = 120 * MIN;
+    while a <= 70 * 24 * 60 * MIN {
+        v.push(a);
+        a += 30 * MIN;
+    }
+    v
+}
+
+/// Index of the last age at most `ms` old.
+fn last_age(ages: &[i64], ms: i64) -> Option<u32> {
+    let n = ages.partition_point(|&a| a <= ms);
+    (n > 0).then(|| n as u32 - 1)
+}
+
 /// The rows each token should have, by `(hour, mint)`, in order.
 pub fn expected(
     reader: &dyn HistoryReader,
@@ -234,6 +254,7 @@ pub fn expected(
     bad: &BTreeSet<i64>,
 ) -> BTreeMap<(i64, String), Dumped> {
     let mut out = BTreeMap::new();
+    let ages = ages();
     for m in mints {
         let (Some((hc, created, creator)), trades, skipped) = read(reader, m) else {
             continue;
@@ -266,7 +287,7 @@ pub fn expected(
         let mut next_age = 0u32;
         for j in 0..seqd.len() {
             let (t, e) = (&seqd[j].0, seqd[j].1);
-            if let Some(last) = ages_crossed(e - created)
+            if let Some(last) = last_age(&ages, e - created)
                 && last >= next_age
             {
                 let row = state(
@@ -294,7 +315,7 @@ pub fn expected(
                 push(t.hour, row);
             }
         }
-        assert!(age_ms(next_age) > 0);
+        assert!((next_age as usize) < ages.len());
     }
     out
 }

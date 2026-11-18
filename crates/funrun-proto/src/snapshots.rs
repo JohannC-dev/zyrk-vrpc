@@ -10,6 +10,13 @@ pub mod codes {
     pub const INVALID: &str = "invalid_argument";
     /// More rows than [`super::MAX_ROWS`]: narrow the window or the ages.
     pub const RESULT_LIMIT: &str = "snapshot_result_limit";
+    /// More snapshot bytes to decompress than [`super::MAX_WORK_BYTES`].
+    pub const WORK_LIMIT: &str = "query_work_limit";
+    /// The caller stopped the call ([`super::Control::cancelled`]).
+    pub const CANCELLED: &str = "cancelled";
+    /// A creator query's wallet read went over the caller's read budget
+    /// ([`super::Control::read`]).
+    pub const READ_LIMIT: &str = "read_limit";
     /// This reader has no snapshots.
     pub const UNSUPPORTED: &str = "snapshots_unsupported";
 }
@@ -18,10 +25,37 @@ pub mod codes {
 pub const MAX_WINDOW_MS: i64 = 31 * 86_400_000;
 /// Mints of one query.
 pub const MAX_MINTS: usize = 1_000;
-/// Rows of one answer.
-pub const MAX_ROWS: usize = 500_000;
+/// Rows of one answer (as `ctx.compute`'s result rows), counted as they
+/// are produced; with `latest` or `carry`, every token followed counts as
+/// one. Measured on a real day: the answer ~0.5 KB a row, its JSON text
+/// ~0.5 KB more, ~1 KB a row at the peak of an export: ≤ ~100 MB.
+pub const MAX_ROWS: usize = 100_000;
+/// Snapshot bytes one answer may decompress: ~10 s of work (~110 MB/s
+/// measured, decoding included; a real day's files are ~14 MB
+/// decompressed): beyond, `query_work_limit`.
+pub const MAX_WORK_BYTES: u64 = 1 << 30;
 /// Ages of one query.
 pub const MAX_AGES: usize = 256;
+
+/// How a call is driven.
+pub struct Control<'a> {
+    /// Checked between chunks and hours of work: `true` stops the call
+    /// ([`codes::CANCELLED`]).
+    pub cancelled: &'a (dyn Fn() -> bool + Sync),
+    /// Called with each history batch the call reads (a creator query
+    /// reads the wallet's creations, as `walletTrades` would): `false`
+    /// stops the call ([`codes::READ_LIMIT`]), the batch counted.
+    pub read: &'a (dyn Fn(&crate::columns::HourBatch) -> bool + Sync),
+}
+impl Control<'_> {
+    /// Never stopped, nothing counted.
+    pub fn free<T>(f: impl FnOnce(&Control<'_>) -> T) -> T {
+        f(&Control {
+            cancelled: &|| false,
+            read: &|_| true,
+        })
+    }
+}
 
 /// Which tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,8 +66,9 @@ pub enum Tokens {
         until: i64,
     },
     Mints(Vec<String>),
-    /// Created by this wallet (signer of the creation) in `[since, until)`:
-    /// one row per token (its latest state), plus its `ages`.
+    /// Created by this wallet (signer of the creation) in `[since, until)`,
+    /// a window of at most [`MAX_WINDOW_MS`] (by default the 31 days before
+    /// `untilMs`): one row per token (its latest state), plus its `ages`.
     Creator {
         wallet: String,
         since: i64,
@@ -140,10 +175,12 @@ pub fn parse(v: &Value, now_ms: i64) -> Result<Query, ReadError> {
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .ok_or_else(|| invalid("creator must be a wallet address"))?;
-        let since = time(v, "sinceMs")?.unwrap_or(0);
         let until = time(v, "untilMs")?.unwrap_or(now_ms + 1);
-        if until <= since {
-            return Err(invalid("untilMs must be after sinceMs"));
+        let since = time(v, "sinceMs")?.unwrap_or(until - MAX_WINDOW_MS);
+        if until <= since || until - since > MAX_WINDOW_MS {
+            return Err(invalid(
+                "a creator query is a window of at most 31 days (untilMs > sinceMs; by default the 31 days before untilMs)",
+            ));
         }
         Tokens::Creator {
             wallet: w.into(),
@@ -271,7 +308,7 @@ mod tests {
             q.tokens,
             Tokens::Creator {
                 wallet: "w".into(),
-                since: 0,
+                since: 11 - MAX_WINDOW_MS,
                 until: 11
             }
         );
@@ -284,6 +321,7 @@ mod tests {
             json!({"mints": ["a"], "ages": [180000]}),
             json!({"mints": ["a"], "sinceMs": 1}),
             json!({"creator": "w", "latest": false}),
+            json!({"creator": "w", "sinceMs": 0, "untilMs": MAX_WINDOW_MS + 1}),
             json!({"mints": ["a"], "other": 1}),
             json!({"mints": ["a"], "carry": true}),
         ] {

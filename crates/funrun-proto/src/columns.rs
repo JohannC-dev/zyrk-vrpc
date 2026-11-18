@@ -968,6 +968,7 @@ pub trait HistoryReader: Send + Sync {
     fn token_snapshots(
         &self,
         _query: &crate::snapshots::Query,
+        _control: &crate::snapshots::Control<'_>,
     ) -> Result<crate::compute::ComputeResult, ReadError> {
         Err(ReadError {
             code: crate::snapshots::codes::UNSUPPORTED.into(),

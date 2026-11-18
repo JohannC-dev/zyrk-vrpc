@@ -15,7 +15,7 @@ mod support;
 use anyhow::Result;
 use funrun_proto::columns::HistoryReader;
 use funrun_proto::compute::Column;
-use history_columns::token_snap::{self, Dumped, F, NF, age_ms, build::Builder};
+use history_columns::token_snap::{self, Dumped, F, NF, build::Builder};
 use history_columns::{ColumnsReader, Live};
 use serde_json::{Value, json};
 use snapref::*;
@@ -248,6 +248,11 @@ fn rows(hour: i64) -> Vec<Value> {
 /// An on-chain order for `hour`: transactions reversed within groups of 5
 /// rows (rows of one slot change order).
 fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
+    order_file_with(dir, hour, 5)
+}
+
+/// Transactions reversed within groups of `group` rows.
+fn order_file_with(dir: &std::path::Path, hour: i64, group: u32) -> Result<()> {
     use token_history::order::{RowOrder, flags, order_hour_dir, order_revision, write_order_file};
     let name = token_history::thp2::hour_name(hour * H);
     let rows = token_history::thp2::Store::open(dir)?
@@ -258,7 +263,7 @@ fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
     let orders: Vec<RowOrder> = (0..rows)
         .map(|r| RowOrder {
             flags: flags::KNOWN | flags::BY_SIGNATURE,
-            tx: (r / 5) * 5 + (4 - r % 5),
+            tx: (r / group) * group + (group - 1 - r % group),
             events: vec![1, 0],
         })
         .collect();
@@ -424,6 +429,16 @@ fn a_changed_hour_rebuilds_it_and_every_later_one() -> Result<()> {
     // A new order for H0 + 2: that hour and the later ones are built again,
     // the state of the builder before it dropped.
     order_file(dir, H0 + 2)?;
+    // Until then, readers stop before it (its files and the later ones
+    // were built with the order before).
+    let r = snapshots(
+        &ColumnsReader::open(dir, Live::Off)?,
+        json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}, "latest": true}),
+        0,
+    )
+    .unwrap();
+    assert_eq!(r.coverage["snapshotsUntilMs"], json!((H0 + 2) * H));
+    assert!(!r.complete);
     let st = b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
     assert_eq!(st.built, 6);
     assert_eq!(
@@ -442,15 +457,12 @@ fn a_changed_hour_rebuilds_it_and_every_later_one() -> Result<()> {
     reseal_from(dir, src.dir.path(), H0 + 3, true, Some("again"))?;
     let (got, _) = token_snap::dump(dir)?;
     assert!(got.iter().all(|d| d.hour < H0 + 3));
-    let r = reader
-        .token_snapshots(
-            &funrun_proto::snapshots::parse(
-                &json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}),
-                0,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+    let r = snapshots(
+        &reader,
+        json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}),
+        0,
+    )
+    .unwrap();
     assert_eq!(r.coverage["snapshotsUntilMs"], json!((H0 + 3) * H));
     assert!(!r.complete);
     b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
@@ -464,6 +476,16 @@ fn a_changed_hour_rebuilds_it_and_every_later_one() -> Result<()> {
         .execute("DELETE FROM hours WHERE hour=?1", [H0 + 4])?;
     assert!(token_snap::dump(dir)?.0.iter().all(|d| d.hour < H0 + 4));
     Ok(())
+}
+
+/// `HistoryReader::token_snapshots` of a query, never stopped.
+fn snapshots(
+    reader: &ColumnsReader,
+    q: Value,
+    now: i64,
+) -> Result<funrun_proto::compute::ComputeResult, funrun_proto::columns::ReadError> {
+    let q = funrun_proto::snapshots::parse(&q, now).unwrap();
+    funrun_proto::snapshots::Control::free(|c| reader.token_snapshots(&q, c))
 }
 
 fn col<'a>(r: &'a funrun_proto::compute::ComputeResult, n: &str) -> &'a Column {
@@ -489,11 +511,7 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     fill(dir, 6, u64::MAX)?;
     let reader = ColumnsReader::open(dir, Live::Off)?;
     let want = expected(&reader, &every_mint(), &bad_hours(dir));
-    let q = |v: Value| {
-        reader
-            .token_snapshots(&funrun_proto::snapshots::parse(&v, (H0 + 9) * H).unwrap())
-            .unwrap()
-    };
+    let q = |v: Value| snapshots(&reader, v, (H0 + 9) * H).unwrap();
     // Every age of every token created in the window, as the rows say.
     let r = q(json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}}));
     assert!(r.complete);
@@ -505,7 +523,7 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
                 for k in first..=first + row[F::SPAN] as u32 {
                     ages.entry(d.mint.clone())
                         .or_default()
-                        .push(age_ms(k) as f64);
+                        .push(snapref::ages()[k as usize] as f64);
                 }
             }
         }
@@ -586,5 +604,288 @@ fn reads_give_the_rows_at_the_ages_asked() -> Result<()> {
     assert_eq!(r.length, 2);
     assert_eq!(f64s(&r, "buys")[0], 0.0);
     assert!(f64s(&r, "buys")[1] > 0.0);
+    Ok(())
+}
+
+fn window_query(latest: bool) -> Value {
+    json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}, "latest": latest})
+}
+
+/// An `order.t2` written again with the same content (a late copy, a
+/// rewrite) rebuilds nothing; one with another content stops the readers
+/// at its hour and rebuilds from it.
+#[test]
+fn the_same_order_written_again_rebuilds_nothing() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let s = store()?;
+    let dir = s.dir.path();
+    let (mut b, _) = fill(dir, 6, u64::MAX)?;
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let before = snapshots(&reader, window_query(true), 0).unwrap();
+    let path = token_history::order::order_path(dir, &token_history::thp2::hour_name((H0 + 3) * H));
+    let ino = std::fs::metadata(&path)?.ino();
+    order_file(dir, H0 + 3)?;
+    assert_ne!(std::fs::metadata(&path)?.ino(), ino, "a new file");
+    let r = snapshots(&reader, window_query(true), 0).unwrap();
+    assert!(r.complete);
+    assert_eq!(r.to_json()["columns"], before.to_json()["columns"]);
+    let st = b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
+    assert_eq!((st.built, st.rebuilt_from), (0, None));
+    // A new process too (the manifest now holds the new file's metadata).
+    assert_eq!(fill(dir, 6, u64::MAX)?.1, 0);
+    // Another order: readers stop at its hour until it is rebuilt.
+    order_file_with(dir, H0 + 3, 3)?;
+    let r = snapshots(&reader, window_query(true), 0).unwrap();
+    assert_eq!(r.coverage["snapshotsUntilMs"], json!((H0 + 3) * H));
+    assert!(!r.complete);
+    let st = b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
+    assert_eq!(st.built, 5);
+    compare(
+        &expected(&reader, &every_mint(), &bad_hours(dir)),
+        &built(dir),
+        "another order",
+    );
+    Ok(())
+}
+
+/// A file missing (a rebuild racing, derived files removed before the
+/// index) ends the hours served there: no row of it or later, and the
+/// answer says so.
+#[test]
+fn a_missing_file_ends_the_hours_served() -> Result<()> {
+    let s = store()?;
+    let dir = s.dir.path();
+    fill(dir, 6, u64::MAX)?;
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let all = snapshots(&reader, window_query(true), 0).unwrap();
+    assert!(all.complete);
+    let name = token_history::thp2::hour_name((H0 + 4) * H);
+    std::fs::remove_file(dir.join("derived").join(&name).join(token_snap::FILE))?;
+    let r = snapshots(&reader, window_query(true), 0).unwrap();
+    assert_eq!(r.coverage["snapshotsUntilMs"], json!((H0 + 4) * H));
+    assert!(!r.complete);
+    // Mint 1's rows of H0 + 6 are not given: its latest state is the one
+    // of H0 + 1.
+    let at = |r: &funrun_proto::compute::ComputeResult| {
+        let (tok, kind, asof) = (texts(r, "token"), texts(r, "kind"), f64s(r, "asOfMs"));
+        (0..r.length)
+            .find(|&i| {
+                tok[i].as_deref() == Some(mint(1).as_str()) && kind[i].as_deref() == Some("latest")
+            })
+            .map(|i| asof[i])
+            .unwrap()
+    };
+    assert!(at(&all) >= ((H0 + 6) * H) as f64);
+    assert!(at(&r) < ((H0 + 2) * H) as f64);
+    assert!(
+        f64s(&r, "asOfMs")
+            .iter()
+            .all(|&t| t < ((H0 + 4) * H) as f64)
+    );
+    Ok(())
+}
+
+/// Rows are counted as they are produced (with `latest`, each token
+/// followed counts): a read over the limit stops before reading the rest.
+/// Decompression has its own limit, and the caller can stop a read.
+#[test]
+fn reads_stop_at_their_limits_as_they_go() -> Result<()> {
+    use funrun_proto::snapshots::Control;
+    let s = store()?;
+    let dir = s.dir.path();
+    fill(dir, 6, u64::MAX)?;
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let q = json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 9) * H}, "ages": [], "latest": true});
+    let full = snapshots(&reader, q.clone(), 0).unwrap();
+    assert_eq!(full.length, 5);
+    let all_work = token_snap::read::test_last_work();
+    let limited = |rows: usize, work: u64, q: &Value| {
+        token_snap::read::test_limits(Some((rows, work)));
+        let r = snapshots(&reader, q.clone(), 0);
+        token_snap::read::test_limits(None);
+        r
+    };
+    let e = limited(2, u64::MAX, &q).unwrap_err();
+    assert_eq!(e.code, "snapshot_result_limit");
+    assert!(token_snap::read::test_last_work() < all_work / 2);
+    // Every age of every token: the age rows count.
+    let ages = window_query(false);
+    let n = snapshots(&reader, ages.clone(), 0).unwrap().length;
+    let all_work = token_snap::read::test_last_work();
+    assert_eq!(limited(n, u64::MAX, &ages).unwrap().length, n);
+    assert_eq!(
+        limited(n / 4, u64::MAX, &ages).unwrap_err().code,
+        "snapshot_result_limit"
+    );
+    assert!(token_snap::read::test_last_work() < all_work);
+    // Decompressed bytes.
+    let e = limited(usize::MAX, all_work / 3, &ages).unwrap_err();
+    assert_eq!(e.code, "query_work_limit");
+    assert!(token_snap::read::test_last_work() < all_work);
+    // Cancelled.
+    let parsed = funrun_proto::snapshots::parse(&ages, 0).unwrap();
+    let calls = std::sync::atomic::AtomicU64::new(0);
+    let control = Control {
+        cancelled: &|| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2,
+        read: &|_| true,
+    };
+    let e = reader.token_snapshots(&parsed, &control).unwrap_err();
+    assert_eq!(e.code, "cancelled");
+    assert!(token_snap::read::test_last_work() < all_work);
+    Ok(())
+}
+
+/// A creator query reads the creator's wallet through `Control::read`
+/// (the caller's read budget) and stops when told; its window is at most
+/// 31 days.
+#[test]
+fn a_creator_query_counts_and_stops_its_wallet_read() -> Result<()> {
+    use funrun_proto::snapshots::Control;
+    let s = store()?;
+    let dir = s.dir.path();
+    fill(dir, 6, u64::MAX)?;
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let now = (H0 + 9) * H;
+    let q = funrun_proto::snapshots::parse(&json!({"creator": wallet(101)}), now).unwrap();
+    let batches = std::sync::atomic::AtomicU64::new(0);
+    let count = Control {
+        cancelled: &|| false,
+        read: &|b| {
+            assert!(b.len > 0 || b.hour > 0);
+            batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        },
+    };
+    let r = reader.token_snapshots(&q, &count).unwrap();
+    assert_eq!(texts(&r, "token"), vec![Some(mint(1))]);
+    assert!(batches.into_inner() > 0);
+    let over = Control {
+        cancelled: &|| false,
+        read: &|_| false,
+    };
+    assert_eq!(
+        reader.token_snapshots(&q, &over).unwrap_err().code,
+        "read_limit"
+    );
+    // Stopped after its first batch: wallet 3 trades every hour.
+    let q3 = funrun_proto::snapshots::parse(&json!({"creator": wallet(3)}), now).unwrap();
+    let all = std::sync::atomic::AtomicU64::new(0);
+    let read_all = Control {
+        cancelled: &|| false,
+        read: &|_| {
+            all.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        },
+    };
+    assert_eq!(reader.token_snapshots(&q3, &read_all).unwrap().length, 0);
+    assert!(all.into_inner() > 3);
+    let seen = std::sync::atomic::AtomicU64::new(0);
+    let stopped = Control {
+        cancelled: &|| seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        read: &|_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        },
+    };
+    assert_eq!(
+        reader.token_snapshots(&q3, &stopped).unwrap_err().code,
+        "cancelled"
+    );
+    assert_eq!(seen.into_inner(), 1);
+    assert!(
+        funrun_proto::snapshots::parse(
+            &json!({"creator": wallet(101), "sinceMs": 0, "untilMs": 40 * 24 * H}),
+            now
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Given mints are found in the files whatever creation time another read
+/// gives (a hint only).
+#[test]
+fn given_mints_are_found_whatever_their_hint() -> Result<()> {
+    let s = store()?;
+    let dir = s.dir.path();
+    fill(dir, 6, u64::MAX)?;
+    let created = (H0 + 1) * H + 10 * MIN;
+    let read = |hint: Option<i64>| {
+        token_snap::read::test_read_points(dir, &[(mint(1).as_str(), hint)], None, true).unwrap()
+    };
+    let right = read(Some(created));
+    assert!(right.length > 2);
+    for wrong in [created + 5 * H, created - 3 * H, 0] {
+        assert_eq!(
+            read(Some(wrong)).to_json()["columns"],
+            right.to_json()["columns"],
+            "hint {wrong}"
+        );
+    }
+    // No hint (`token_info` finds no creation when the mint's first row
+    // is not its `create`): looked for in every hour.
+    assert_eq!(read(None).to_json()["columns"], right.to_json()["columns"]);
+    let unknown =
+        token_snap::read::test_read_points(dir, &[(wallet(7).as_str(), None)], None, true)?;
+    assert_eq!(unknown.length, 0);
+    Ok(())
+}
+
+/// When retention removes a token's creation hour, the builder stops
+/// following it: hours built after are the same whether its state was in
+/// memory or not (a restart).
+#[test]
+fn a_token_whose_creation_left_the_store_is_dropped() -> Result<()> {
+    let drop_first = |dir: &std::path::Path| -> Result<()> {
+        rusqlite::Connection::open(dir.join("index.sqlite"))?
+            .execute("DELETE FROM hours WHERE hour=?1", [H0])?;
+        Ok(())
+    };
+    // Kept in memory: H0 .. H0 + 3 built, then H0 leaves, then the rest.
+    let s = store()?;
+    let dir = s.dir.path();
+    let (mut b, n) = fill(dir, 1000, 4)?;
+    assert_eq!(n, 4);
+    drop_first(dir)?;
+    b.pass(i64::MAX / 4, u64::MAX, &mut |_| {})?;
+    // Built from scratch without H0.
+    let f = store()?;
+    drop_first(f.dir.path())?;
+    fill(f.dir.path(), 1000, u64::MAX)?;
+    let later = |m: BTreeMap<(i64, String), Dumped>| -> BTreeMap<(i64, String), Dumped> {
+        m.into_iter().filter(|(k, _)| k.0 >= H0 + 4).collect()
+    };
+    let (kept, fresh) = (later(built(dir)), later(built(f.dir.path())));
+    assert!(!fresh.is_empty());
+    assert!(
+        !fresh.keys().any(|k| k.1 == mint(0)),
+        "mint 0 was created at H0"
+    );
+    compare(&fresh, &kept, "after retention");
+    Ok(())
+}
+
+/// A part of a token's past as a wake gives it (`build::test_past`).
+type Part = (u64, Option<i64>, Vec<(i64, u8, u64)>);
+
+/// A wake reads a token's past hour by hour and gives each hour as soon
+/// as it is whole, never the whole past at once; windows cutting hours
+/// give the same hours.
+#[test]
+fn a_wake_gives_the_past_hour_by_hour() -> Result<()> {
+    let s = store()?;
+    let dir = s.dir.path();
+    let (parts, reads) = token_snap::build::test_past(dir, &mint(0), H0 + 9, 30 * 24 * H)?;
+    assert_eq!(parts[0].1, None, "the creation first");
+    let hours: Vec<i64> = parts.iter().filter_map(|p| p.1).collect();
+    assert!(hours.len() >= 6, "{hours:?}");
+    assert!(hours.windows(2).all(|w| w[0] < w[1]));
+    // The first hour is given long before the last read.
+    assert!(parts[1].0 + 3 < reads, "{:?} of {reads}", parts[1].0);
+    for window in [H, 2 * H, 3 * H + 17] {
+        let (cut, _) = token_snap::build::test_past(dir, &mint(0), H0 + 9, window)?;
+        let strip = |p: &[Part]| p.iter().map(|x| (x.1, x.2.clone())).collect::<Vec<_>>();
+        assert_eq!(strip(&cut), strip(&parts), "window {window}");
+    }
     Ok(())
 }
