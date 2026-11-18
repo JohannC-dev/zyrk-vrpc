@@ -127,14 +127,17 @@ struct Input {
 }
 
 /// `order.t2` of a sealed hour joined to its trades by row.
-struct Order {
+pub(crate) struct Order {
     /// `None`: no current file (every trade `unknownNotCovered`).
     reader: Option<token_history::order::OrderReader>,
     /// First row of each block.
     starts: hour::FxMap<u32, u32>,
 }
 impl Order {
-    fn open(dir: &std::path::Path, files: &token_history::thp2::HourFiles) -> Result<Order> {
+    pub(crate) fn open(
+        dir: &std::path::Path,
+        files: &token_history::thp2::HourFiles,
+    ) -> Result<Order> {
         use token_history::order::{OrderFile, OrderReader, order_revision};
         let row = &files.row;
         let rev = order_revision(&row.name, row.rows, &row.receipt);
@@ -149,7 +152,7 @@ impl Order {
     /// Fills the order columns of a piece of a sealed hour as a read with
     /// `withOrder` gives them: the flags and transaction of the trade's
     /// row, the rank of its operation's event.
-    fn fill(&mut self, p: &mut Piece) -> Result<()> {
+    pub(crate) fn fill(&mut self, p: &mut Piece) -> Result<()> {
         use token_history::order::{NO_EVENT, NO_TX};
         p.order_flags.clear();
         p.order_tx.clear();

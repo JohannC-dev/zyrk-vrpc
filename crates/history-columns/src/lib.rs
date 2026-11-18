@@ -56,6 +56,7 @@ mod row;
 mod sealed;
 mod slim;
 pub mod snapshot;
+pub mod token_snap;
 
 /// Test knobs.
 #[doc(hidden)]
@@ -1238,6 +1239,13 @@ impl HistoryReader for ColumnsReader {
         control: &funrun_proto::compute::Control<'_>,
     ) -> Result<Vec<funrun_proto::compute::ComputeResult>, ReadError> {
         self.compute_plans(plans, control)
+    }
+
+    fn token_snapshots(
+        &self,
+        query: &funrun_proto::snapshots::Query,
+    ) -> Result<funrun_proto::compute::ComputeResult, ReadError> {
+        token_snap::read::answer(self, &self.dir, query)
     }
 
     fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {
