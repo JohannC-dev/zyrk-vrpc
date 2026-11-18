@@ -120,17 +120,107 @@ fn bucket(mint: &str) -> usize {
     (Sha256::digest(mint.as_bytes())[0] as usize) % BUCKETS
 }
 
-type Dict = Mutex<(HashMap<Vec<u8>, u32>, Vec<Vec<u8>>)>;
-fn dict_id(d: &Dict, key: Vec<u8>) -> u32 {
-    let mut g = d.lock().unwrap();
-    let (map, list) = &mut *g;
-    if let Some(id) = map.get(&key) {
-        return *id;
+/// Address dictionary (key -> id, id -> key). Ids are offsets in `addrs.bin`:
+/// 32-byte keys live once, in `flat` (same layout as the file), and `table`
+/// holds only the ids of the live ones (about 37 B per address in all, against
+/// some 300 B with a map of owned keys plus a list of them). Other keys (not
+/// addresses, rare) sit in `long` with zeros in `flat`, as in the file. A
+/// removed key keeps its bytes (ids are offsets); seen again, it gets a new id.
+#[derive(Default)]
+pub(crate) struct AddrDict {
+    flat: Vec<u8>,
+    table: hashbrown::HashTable<u32>,
+    long: HashMap<Vec<u8>, u32>,
+    long_ids: HashMap<u32, Vec<u8>>,
+    hasher: std::hash::RandomState,
+}
+impl AddrDict {
+    fn hash(&self, key: &[u8]) -> u64 {
+        use std::hash::BuildHasher;
+        self.hasher.hash_one(key)
     }
-    let id = list.len() as u32;
-    list.push(key.clone());
-    map.insert(key, id);
-    id
+    fn slot(&self, id: u32) -> &[u8] {
+        &self.flat[id as usize * 32..id as usize * 32 + 32]
+    }
+    fn len(&self) -> usize {
+        self.flat.len() / 32
+    }
+    fn get_id(&self, key: &[u8]) -> Option<u32> {
+        if key.len() != 32 {
+            return self.long.get(key).copied();
+        }
+        let flat = &self.flat;
+        self.table
+            .find(self.hash(key), |&id| {
+                &flat[id as usize * 32..id as usize * 32 + 32] == key
+            })
+            .copied()
+    }
+    /// Records `key` at `id` (the key must not be live already).
+    fn insert_at(&mut self, key: &[u8], id: u32) {
+        if key.len() != 32 {
+            self.long.insert(key.to_vec(), id);
+            self.long_ids.insert(id, key.to_vec());
+            return;
+        }
+        let h = self.hash(key);
+        let (flat, hasher) = (&self.flat, &self.hasher);
+        self.table.insert_unique(h, id, |&i| {
+            use std::hash::BuildHasher;
+            hasher.hash_one(&flat[i as usize * 32..i as usize * 32 + 32])
+        });
+    }
+    fn id_or_insert(&mut self, key: &[u8]) -> u32 {
+        if let Some(id) = self.get_id(key) {
+            return id;
+        }
+        let id = self.len() as u32;
+        self.flat
+            .extend_from_slice(if key.len() == 32 { key } else { &[0u8; 32] });
+        self.insert_at(key, id);
+        id
+    }
+    fn remove(&mut self, key: &[u8]) {
+        if key.len() != 32 {
+            if let Some(id) = self.long.remove(key) {
+                self.long_ids.remove(&id);
+            }
+            return;
+        }
+        let flat = &self.flat;
+        if let Ok(e) = self.table.find_entry(self.hash(key), |&id| {
+            &flat[id as usize * 32..id as usize * 32 + 32] == key
+        }) {
+            e.remove();
+        }
+    }
+    /// The key of `id` (also of a removed key), if `id` exists.
+    fn key(&self, id: u32) -> Option<&[u8]> {
+        if id as usize >= self.len() {
+            return None;
+        }
+        Some(
+            self.long_ids
+                .get(&id)
+                .map_or(self.slot(id), |k| k.as_slice()),
+        )
+    }
+    /// Live `(key, id)` pairs, in no order.
+    fn entries(&self) -> impl Iterator<Item = (&[u8], u32)> {
+        self.table
+            .iter()
+            .map(|&id| (self.slot(id), id))
+            .chain(self.long.iter().map(|(k, &id)| (k.as_slice(), id)))
+    }
+    /// `addrs.bin` bytes from id `from` on.
+    fn flat_from(&self, from: usize) -> &[u8] {
+        &self.flat[from * 32..]
+    }
+}
+
+type Dict = Mutex<AddrDict>;
+fn dict_id(d: &Dict, key: Vec<u8>) -> u32 {
+    d.lock().unwrap().id_or_insert(&key)
 }
 
 fn build_hour(src: &Path, out: &Path, name: &str, o: &Opts, dict: &Dict) -> Result<HourResult> {
@@ -306,8 +396,11 @@ fn seal_hour(
             let back =
                 packed2::decode_with(&zstd::stream::decode_all(compressed.as_slice())?, &|id| {
                     let g = dict.lock().unwrap();
-                    let k = g.1.get(id as usize).context("dictionary id")?;
-                    ensure!(k.len() == 32, "dictionary id is not an address");
+                    let k = g.key(id).context("dictionary id")?;
+                    ensure!(
+                        !g.long_ids.contains_key(&id),
+                        "dictionary id is not an address"
+                    );
                     Ok(bs58::encode(k).into_string())
                 })?;
             ensure!(back.len() == original.len(), "block row count");
@@ -401,7 +494,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let names_ref = &names;
     let o_ref = &o;
     let errors = Mutex::new(Vec::<String>::new());
-    let dict: Dict = Mutex::new((HashMap::new(), Vec::new()));
+    let dict: Dict = Mutex::new(AddrDict::default());
     let dict_ref = &dict;
     let mut mint_set = std::collections::HashSet::new();
     let mut wallet_file_bytes = 0u64;
@@ -502,9 +595,9 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let mint_count = mint_set.len();
     ensure!(errors.is_empty(), "build failed: {errors:?}");
     let t = db.unchecked_transaction()?;
-    let (keys, list) = dict.into_inner().unwrap();
+    let dict = dict.into_inner().unwrap();
     {
-        let mut v: Vec<_> = keys.iter().collect();
+        let mut v: Vec<_> = dict.entries().collect();
         v.sort_unstable();
         let mut st = t.prepare("INSERT INTO keys VALUES(?1,?2)")?;
         for (k, id) in v {
@@ -514,16 +607,12 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     // addrs.bin: 32 bytes per id, direct offset. Frames only reference 32-byte
     // keys; a non-address key (e.g. empty mint) is written as zeros and never
     // decoded from a frame. Zeros are also the real System Program address.
-    let mut flat = Vec::with_capacity(list.len() * 32);
-    for k in &list {
-        flat.extend_from_slice(if k.len() == 32 { k } else { &[0u8; 32] });
-    }
-    fs::write(out.join("addrs.bin"), &flat)?;
+    fs::write(out.join("addrs.bin"), dict.flat_from(0))?;
     File::open(out.join("addrs.bin"))?.sync_all()?;
     let report = json!({
         "format": "THP2", "source": src, "hours": names.len(), "rows": rows,
         "block_rows": o.block_rows, "max_block_rows": o.max_block_rows, "zstd_level": o.level, "sig_bytes_per_row": o.sig_bytes,
-        "mints": mint_count, "dictionary_keys": list.len(), "wallet_file_bytes": wallet_file_bytes,
+        "mints": mint_count, "dictionary_keys": dict.len(), "wallet_file_bytes": wallet_file_bytes,
         "ops_without_trader": unattributed.ops_without_trader,
         "create_initial_buy_without_breakdown": unattributed.create_initial_buy_without_breakdown,
         "data_bytes": data_bytes, "sig_bytes": sig_bytes, "reduced_before_zstd_bytes": reduced_bytes,
@@ -534,10 +623,11 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     db.execute_batch("VACUUM")?;
     drop(db);
     fs::remove_dir(out.join("tmp")).ok();
-    let index_bytes = fs::metadata(out.join("index.sqlite"))?.len() + flat.len() as u64;
+    let index_bytes =
+        fs::metadata(out.join("index.sqlite"))?.len() + dict.flat_from(0).len() as u64;
     let mut report = report;
     report["index_bytes"] = index_bytes.into();
-    report["addrs_bin_bytes"] = flat.len().into();
+    report["addrs_bin_bytes"] = dict.flat_from(0).len().into();
     report["total_bytes"] = (data_bytes + sig_bytes + wallet_file_bytes + index_bytes).into();
     report["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
     fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
@@ -934,32 +1024,39 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
             "note": "incremental store; sizes are those of the files on disk"});
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&r)?)?;
     }
-    let mut map = HashMap::new();
-    let mut list: Vec<Vec<u8>>;
+    // ids are offsets in addrs.bin. Ids of tokens pruned from the lookup
+    // table leave holes; the committed length is the highest id + 1.
+    let n: Option<u32> = db.query_row("SELECT max(id) FROM keys", [], |r| r.get(0))?;
+    let n = n.map_or(0, |m| m as usize + 1);
+    let mut d = AddrDict {
+        flat: fs::read(dir.join("addrs.bin")).unwrap_or_default(),
+        ..Default::default()
+    };
+    ensure!(
+        d.flat.len() >= n * 32,
+        "addrs.bin shorter than the dictionary"
+    );
+    d.flat.truncate(n * 32);
+    d.flat.shrink_to_fit();
+    let live: usize = db.query_row("SELECT count(*) FROM keys", [], |r| r.get(0))?;
+    d.table.reserve(live, |_| 0);
     {
-        let mut st = db.prepare("SELECT addr,id FROM keys ORDER BY id")?;
+        let mut st = db.prepare("SELECT addr,id FROM keys")?;
         let mut q = st.query([])?;
-        // Ids are offsets in addrs.bin. Ids of tokens pruned from the lookup
-        // table leave holes; the committed length is the highest id + 1.
         while let Some(r) = q.next()? {
             let (k, id): (Vec<u8>, u32) = (r.get(0)?, r.get(1)?);
-            map.insert(k, id);
-        }
-        let n: Option<u32> = db.query_row("SELECT max(id) FROM keys", [], |r| r.get(0))?;
-        let n = n.map_or(0, |m| m as usize + 1);
-        let flat = fs::read(dir.join("addrs.bin")).unwrap_or_default();
-        ensure!(
-            flat.len() >= n * 32,
-            "addrs.bin shorter than the dictionary"
-        );
-        list = flat[..n * 32].chunks(32).map(<[u8]>::to_vec).collect();
-        for (k, id) in &map {
-            if k.len() != 32 {
-                list[*id as usize] = k.clone();
+            if k.len() == 32 {
+                ensure!(
+                    d.slot(id) == k.as_slice(),
+                    "addrs.bin differs from keys at id {id}"
+                );
+            } else {
+                d.flat[id as usize * 32..id as usize * 32 + 32].fill(0);
             }
+            d.insert_at(&k, id);
         }
     }
-    let n = list.len();
+    let list_len = d.len();
     let f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -971,7 +1068,8 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     );
     f.set_len(n as u64 * 32)?;
     f.sync_all()?;
-    Ok((db, Mutex::new((map, list)), n))
+    debug_assert_eq!(list_len, n);
+    Ok((db, Mutex::new(d), n))
 }
 
 /// Adds one sealed hour to the store. Its files, `wallets.t2` included, are
@@ -1000,12 +1098,14 @@ fn append_hour(
         tokens.push((dict_id(dict, address_key(mint)), e, curves));
     }
     tokens.sort_unstable_by_key(|x| x.0);
-    let fresh: Vec<Vec<u8>> = dict.lock().unwrap().1[*persisted..].to_vec();
+    let (fresh, flat): (Vec<Vec<u8>>, Vec<u8>) = {
+        let g = dict.lock().unwrap();
+        let keys = (*persisted..g.len())
+            .map(|id| g.key(id as u32).unwrap().to_vec())
+            .collect();
+        (keys, g.flat_from(*persisted).to_vec())
+    };
     if !fresh.is_empty() {
-        let mut flat = Vec::with_capacity(fresh.len() * 32);
-        for k in &fresh {
-            flat.extend_from_slice(if k.len() == 32 { k } else { &[0u8; 32] });
-        }
         use std::io::Seek;
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -1668,7 +1768,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
             let mut g = dict.lock().unwrap();
             for k in chunk {
                 st.execute([k])?;
-                g.0.remove(*k);
+                g.remove(k);
             }
         }
         commit(t, "pruned keys")?;
@@ -2488,6 +2588,67 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
+mod addr_dict_tests {
+    use super::*;
+
+    #[test]
+    fn ids_keys_removal_and_long_keys() {
+        let mut d = AddrDict::default();
+        let a = [7u8; 32];
+        let z = [0u8; 32];
+        assert_eq!(d.id_or_insert(&a), 0);
+        assert_eq!(d.id_or_insert(b"x"), 1);
+        assert_eq!(d.id_or_insert(&z), 2);
+        assert_eq!(d.id_or_insert(&a), 0);
+        assert_eq!(d.id_or_insert(b"x"), 1);
+        assert_eq!(d.id_or_insert(&z), 2);
+        assert_eq!(d.key(1), Some(&b"x"[..]));
+        assert_eq!(d.flat_from(1), &[0u8; 64][..]);
+        for i in 0..10_000u32 {
+            let mut k = [1u8; 32];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(d.id_or_insert(&k), 3 + i);
+        }
+        // Removed: the bytes stay at their id, a new id when seen again.
+        d.remove(&a);
+        d.remove(b"x");
+        assert_eq!(d.key(0), Some(&a[..]));
+        assert_eq!(d.get_id(&a), None);
+        assert_eq!(d.id_or_insert(&a), 10_003);
+        assert_eq!(d.id_or_insert(b"x"), 10_004);
+        let mut e: Vec<_> = d.entries().map(|(k, id)| (k.to_vec(), id)).collect();
+        e.sort();
+        assert_eq!(e.len(), 10_003);
+        assert!(e.contains(&(a.to_vec(), 10_003)) && !e.contains(&(a.to_vec(), 0)));
+    }
+
+    #[test]
+    fn reopen_restores_the_dictionary() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let d = tmp.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        let rows = storage_v2_tests::rows(base, 30, 0);
+        storage_v2_tests::add(d, &db, &dict, &mut persisted, base, &rows)?;
+        let before: Vec<_> = {
+            let g = dict.lock().unwrap();
+            let mut v: Vec<_> = g.entries().map(|(k, id)| (k.to_vec(), id)).collect();
+            v.sort();
+            v
+        };
+        assert!(!before.is_empty());
+        drop((db, dict));
+        let (_db, dict2, n) = open_rw(d)?;
+        assert_eq!(n, persisted);
+        let g = dict2.lock().unwrap();
+        let mut after: Vec<_> = g.entries().map(|(k, id)| (k.to_vec(), id)).collect();
+        after.sort();
+        assert_eq!(before, after);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod storage_v2_tests {
     use super::*;
     use rusqlite::OptionalExtension;
@@ -2498,7 +2659,7 @@ mod storage_v2_tests {
     }
     /// Wallet 3 is in every row (active from 20 rows), wallets 1 and 2 in
     /// every other one; every 5th operation of wallet 3 is rejected.
-    fn rows(hour: i64, n: u64, variant: u64) -> Vec<Value> {
+    pub(super) fn rows(hour: i64, n: u64, variant: u64) -> Vec<Value> {
         (0..n)
             .map(|i| {
                 let buy = !(i + variant).is_multiple_of(3);
@@ -2523,7 +2684,7 @@ mod storage_v2_tests {
             hours: usize::MAX,
         }
     }
-    fn add(
+    pub(super) fn add(
         dir: &Path,
         db: &Connection,
         dict: &Dict,

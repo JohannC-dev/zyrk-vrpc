@@ -2231,6 +2231,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "funrun-proto",
+ "hashbrown 0.17.1",
  "history-columns",
  "libc",
  "pump-decode",
