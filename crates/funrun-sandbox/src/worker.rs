@@ -206,6 +206,13 @@ pub fn worker_loop(
                     .send(crate::server::Event::Worker(WorkerEvent::Finished {
                         worker: index,
                     }));
+                // After `Finished` (a copy compiles in about a millisecond):
+                // the next execution waits for it here, on this isolate,
+                // rather than going to another one (whose heap would add to
+                // the account's memory). Unbilled: its clock starts later.
+                if let Some(e) = engine.as_mut() {
+                    e.sync_safe_copy(&bundle, &shared.tiering);
+                }
             }
             WorkerMsg::Load(bundle, limits) => {
                 let result = load_bundle(&mut engine, &shared, &slot, &tx, &bundle, &limits);
@@ -280,8 +287,6 @@ fn after_run(
     }
     if recycle {
         recycle_engine(engine, shared, slot, bundle);
-    } else if let Some(e) = engine.as_mut() {
-        e.sync_safe_copy(bundle, &shared.tiering);
     }
     if asked {
         slot.squeeze_done();
