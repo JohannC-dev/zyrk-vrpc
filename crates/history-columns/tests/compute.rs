@@ -1126,3 +1126,132 @@ fn a_token_read_counts_its_memory_as_it_reads() -> Result<()> {
     );
     Ok(())
 }
+
+/// Everything a call returns but its timings (and, without `sources`, the
+/// hours by source), for comparisons.
+fn outcome(
+    r: &Result<Vec<ComputeResult>, funrun_proto::columns::ReadError>,
+    sources: bool,
+) -> Value {
+    match r {
+        Err(e) => json!({"error": e.code}),
+        Ok(v) => json!(
+            v.iter()
+                .map(|x| {
+                    let s = &x.stats;
+                    let by_source =
+                        sources.then(|| [s.derived_hours, s.sealed_hours, s.open_hours]);
+                    json!([
+                        x.length, x.skipped, x.complete, x.coverage, x.keys, x.measures, s.hours,
+                        by_source, s.passes, s.trades, s.groups
+                    ])
+                })
+                .collect::<Vec<_>>()
+        ),
+    }
+}
+
+/// The reads that spare the disk give what whole reads give, bit for bit:
+/// token reads from the derived files (`derived_reads`), and hour scans of
+/// plans whose mints are known (`tokens`, `created`) that read only the
+/// chunks of the blocks those mints' postings name and the pages of keys
+/// those chunks name (`compute_blocks`); plans alone and together, with
+/// and without traders, and once a chunk or a page of keys is corrupt
+/// (that hour then read from its blocks).
+#[test]
+fn partial_reads_give_the_same_results() -> Result<()> {
+    use history_columns::ReadOptions;
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in H0..OPEN {
+        b.build(h, false)?;
+    }
+    let new = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?
+        .with_options(ReadOptions::default());
+    let old =
+        ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?.with_options(ReadOptions {
+            derived_reads: false,
+            compute_blocks: false,
+            ..ReadOptions::default()
+        });
+    let now = OPEN * H + 50 * MIN;
+    let many: Vec<String> = (0..70).map(|k| mint(k * 3 % 70)).collect();
+    let mut g = Rng(0x0dd_ba11_cafe);
+    let mut sets: Vec<Vec<Plan>> = Vec::new();
+    for i in 0..160 {
+        let mut v = random_plan(&mut g);
+        match i % 5 {
+            // More than `TOKEN_READS_MAX` tokens (most not in the store):
+            // hours scanned over the blocks of the few that are.
+            1 => v["tokens"] = json!(many),
+            2 => {
+                v.as_object_mut().unwrap().remove("tokens");
+                v["created"] = json!({"since": H0 * H + H / 2, "until": OPEN * H});
+            }
+            3 => {
+                v["tokens"] = json!([mint(g.below(8)), mint(3)]);
+                if g.below(2) == 0 {
+                    v["created"] = json!({"since": H0 * H, "until": OPEN * H});
+                }
+            }
+            4 => v["tokens"] = json!([mint(1), mint(g.below(8))]),
+            _ => {}
+        }
+        let mut plans = pc::parse(&v, now).unwrap_or_else(|e| panic!("plan {i}: {e}: {v}"));
+        if i % 7 == 0
+            && let Some(last) = sets.last()
+        {
+            // With another plan: the call's mints are their union.
+            plans.push(last[0].clone());
+        }
+        sets.push(plans);
+    }
+    // A hour whose file is corrupt where a partial read does not read is
+    // still read from it (the whole read falls back): same results, other
+    // hours by source.
+    let compare = |what: &str, sources: bool| -> Result<()> {
+        for (i, plans) in sets.iter().enumerate() {
+            for threads in [1, 3] {
+                let (a, w) = (run(&new, plans, threads), run(&old, plans, threads));
+                assert_eq!(
+                    outcome(&a, sources),
+                    outcome(&w, sources),
+                    "{what}, plans {i}: {plans:?}"
+                );
+                if let (Ok(a), Ok(w)) = (&a, &w) {
+                    for (x, y) in a.iter().zip(w) {
+                        assert!(bits(&x.columns, &y.columns), "{what}, plans {i}: {plans:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    let (slim, opened) = (
+        new.derived_hours(),
+        history_columns::derived::OPENED_BLOCKS.load(Relaxed),
+    );
+    compare("current files", true)?;
+    // Both new ways were taken.
+    assert!(new.derived_hours() > slim, "token reads from derived files");
+    assert!(
+        history_columns::derived::OPENED_BLOCKS.load(Relaxed) > opened,
+        "hours read for some blocks"
+    );
+    assert_eq!(old.derived_hours(), 0);
+    // A byte of the first chunk, then of the first page of keys, flipped.
+    let name = token_history::thp2::hour_name((H0 + 1) * H);
+    let file = f.dir.join("derived").join(&name).join("cols.t2");
+    let clean = std::fs::read(&file)?;
+    let secs = history_columns::derived::sections(&f.dir, &name).unwrap();
+    let (_, keys_at, _) = secs.iter().find(|s| s.0 == "keys").copied().unwrap();
+    for at in [5usize, keys_at as usize + 3] {
+        let mut bytes = clean.clone();
+        bytes[at] ^= 0x20;
+        std::fs::write(&file, &bytes)?;
+        compare(&format!("byte {at} flipped"), false)?;
+    }
+    std::fs::write(&file, &clean)?;
+    Ok(())
+}

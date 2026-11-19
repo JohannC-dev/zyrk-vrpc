@@ -20,13 +20,13 @@ pub(crate) mod anchor;
 pub(crate) mod eval;
 pub(crate) mod hour;
 
-use crate::{ColumnsReader, HOUR, Index, Target, allhours, batch::Scan, derived, row};
+use crate::{ColumnsReader, HOUR, Index, Target, allhours, batch::Scan, derived, row, sealed};
 use anyhow::{Context, Result};
 use eval::{CPlan, Creation, Creations, Groups, HourPlan, Shared, StageValues};
 use funrun_proto::columns::{BatchSource, ReadError, ReadRequest, Scope, SideFilter};
 use funrun_proto::compute::{self as pc, ComputeResult, Control, Plan, Stats, Window};
 use hour::{Create, Key, Keys, Piece};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -83,6 +83,46 @@ pub(crate) fn call_error(e: anyhow::Error) -> ReadError {
 pub const TOKEN_READS_MAX: usize = 64;
 /// Trades of an open hour per piece.
 const OPEN_PIECE: usize = 1 << 16;
+
+/// The columns of a token read that [`Piece::push_rows`] takes (all
+/// pre-decoded: [`column::FAST`]), `trader` aside (only when a plan reads it:
+/// [`reads_trader`]).
+const TOKEN_COLUMNS: u64 = {
+    use funrun_proto::columns::column::*;
+    TIME_MS
+        | SIDE
+        | PROTOCOL
+        | QUOTE_MINT
+        | QUOTE_RAW
+        | TOKEN_RAW
+        | TOKEN_DECIMALS
+        | QUOTE_DECIMALS
+        | LINE
+        | OP
+        | M_FLAGS
+        | SLOT
+};
+const _: () = assert!(
+    (TOKEN_COLUMNS | funrun_proto::columns::column::TRADER) & !funrun_proto::columns::column::FAST
+        == 0
+);
+
+/// Whether `p` reads the trader of a trade: groups by it, filters or
+/// measures it, `isCreator` (the trader against the creator), anchors (their
+/// items carry it).
+fn reads_trader(p: &Plan) -> bool {
+    p.anchors.is_some()
+        || p.group_by.iter().any(|k| matches!(k, pc::GroupKey::Trader))
+        || p.needs(pc::Field::Trader)
+        || p.needs(pc::Field::IsCreator)
+}
+
+/// A plan scanning hours over at most this many mints its tokens can be
+/// (its `tokens`, and those created in its `created` window) per hour of the
+/// call, and at most [`BLOCK_FILTER_MAX`] in all, reads of each hour's
+/// derived file only the chunks of the blocks the mints' postings name.
+const BLOCK_FILTER_PER_HOUR: usize = 128;
+const BLOCK_FILTER_MAX: usize = 8192;
 
 /// CPU time of the calling thread, ns.
 pub fn thread_cpu_ns() -> u64 {
@@ -180,6 +220,47 @@ impl Order {
     }
 }
 
+/// The blocks of sealed hours where some mints have trades (their postings),
+/// with what each hour was when they were read: used for an hour only while
+/// it is still that seal.
+struct HourBlocks {
+    hours: HashMap<i64, ([u8; 32], derived::Content, BTreeSet<u32>)>,
+}
+impl HourBlocks {
+    /// The blocks of the hour `files` planned, whose content hash is `seal`
+    /// (`None`: sealed again since, or not known).
+    fn of(
+        &self,
+        files: &token_history::thp2::HourFiles,
+        seal: derived::Content,
+    ) -> Option<&BTreeSet<u32>> {
+        let (revision, s, blocks) = self.hours.get(&files.hour)?;
+        (*revision == files.revision && *s == seal).then_some(blocks)
+    }
+}
+
+/// Every mint whose trades some plan can count (`HourPlan::tok`: in its
+/// `tokens`, created in its `created` window); `None`: any mint can be.
+fn passing_mints(plans: &[Plan], creations: &Creations) -> Option<Vec<String>> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for p in plans {
+        let created = |k: &Key| creations.first_in(k, p.creation_window()).is_some();
+        match (&p.tokens, p.created) {
+            (Some(t), None) => out.extend(t.iter().cloned()),
+            (Some(t), Some(_)) => out.extend(t.iter().filter(|m| created(&Key::of(m))).cloned()),
+            (None, Some(_)) => out.extend(
+                creations
+                    .by_mint
+                    .keys()
+                    .filter(|k| created(k))
+                    .map(Key::text),
+            ),
+            (None, None) => return None,
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
 /// Hours read by a call, by source.
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -222,6 +303,11 @@ struct Run<'a> {
     order: bool,
     /// A plan reads `signalFlags`.
     signals: bool,
+    /// A plan reads the trader ([`reads_trader`]).
+    trader: bool,
+    /// The blocks of the sealed hours the plans of the call can need
+    /// (`None`: every block).
+    blocks: Option<HourBlocks>,
     abort: AtomicBool,
     error: Mutex<Option<anyhow::Error>>,
     count: Mutex<Count>,
@@ -419,12 +505,14 @@ impl ColumnsReader {
                 v.into_values().collect()
             }
         };
-        let run = Run {
+        let mut run = Run {
             control,
             order: plans
                 .iter()
                 .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
             signals: plans.iter().any(|p| p.needs(pc::Field::SignalFlags)),
+            trader: plans.iter().any(reads_trader),
+            blocks: None,
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
             count: Mutex::new(Count::default()),
@@ -453,6 +541,23 @@ impl ColumnsReader {
             run.memory(0)?;
             // Hours read again by the next pass: counted once.
             *run.count.lock().unwrap() = Count::default();
+        }
+        // The blocks the next passes can need, once the creations are known.
+        if tokens.is_none() && self.options.compute_blocks {
+            let sealed_hours: Vec<i64> = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Sealed(h) => Some(*h),
+                    _ => None,
+                })
+                .collect();
+            if let Some(mints) = passing_mints(plans, &creations)
+                && mints.len() <= (sealed_hours.len() * BLOCK_FILTER_PER_HOUR).min(BLOCK_FILTER_MAX)
+                && !sealed_hours.is_empty()
+            {
+                // Postings that cannot be read: every block, as before.
+                run.blocks = self.hour_blocks(&mints, &sealed_hours).ok();
+            }
         }
         // 2. Stages.
         let mut stage_values: Vec<StageValues> = Vec::new();
@@ -808,9 +913,14 @@ impl ColumnsReader {
                     signals: None,
                 }));
             }
-        } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
-            .and_then(|d| d.check(&files, seal).map(|_| d))
-            .inspect_err(|u| derived::report(&files.name, u))
+        } else if let Ok(d) = match run.blocks.as_ref().and_then(|b| b.of(&files, seal)) {
+            Some(blocks) => {
+                derived::DerivedHour::open_blocks(&self.dir, &files.name, blocks, run.trader)
+            }
+            None => derived::DerivedHour::open(&self.dir, &files.name),
+        }
+        .and_then(|d| d.check(&files, seal).map(|_| d))
+        .inspect_err(|u| derived::report(&files.name, u))
             && let Ok(mut keys) = d.keys().inspect_err(|e| {
                 derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
             })
@@ -962,6 +1072,49 @@ impl ColumnsReader {
         })
     }
 
+    /// The blocks of sealed hours `hours` where `mints` have trades, from
+    /// their postings and the hours' rows, read in one read transaction.
+    fn hour_blocks(&self, mints: &[String], hours: &[i64]) -> Result<HourBlocks> {
+        let c = self.conn(None)?;
+        let s = &c.store;
+        let (first, last) = (
+            hours.iter().min().copied().unwrap_or(0),
+            hours.iter().max().copied().unwrap_or(0),
+        );
+        let days = (first.div_euclid(24), last.div_euclid(24));
+        let read = token_history::thp2::in_read_tx(&s.db, || {
+            let version: i64 = s.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            let mut hours_of: HashMap<i64, ([u8; 32], derived::Content, BTreeSet<u32>)> =
+                HashMap::new();
+            for &h in hours {
+                if let Some(row) = token_history::thp2::hour_row(&s.db, h)? {
+                    hours_of.insert(
+                        h,
+                        (
+                            row.revision(),
+                            derived::content_hash(&s.db, h)?,
+                            BTreeSet::new(),
+                        ),
+                    );
+                }
+            }
+            for m in mints {
+                let Some(id) = s.id(m)? else { continue };
+                let p = sealed::TokenPostings::read(&s.db, version, id, days)?;
+                for (h, blocks) in &p.hours {
+                    if let Some(x) = hours_of.get_mut(h) {
+                        x.2.extend(blocks);
+                    }
+                }
+            }
+            Ok(HourBlocks { hours: hours_of })
+        });
+        if read.is_ok() {
+            self.give(c);
+        }
+        read
+    }
+
     /// One token over the call's window, read as `ctx.data` reads it: one
     /// piece per hour (plain reads), or its creations (reads with events).
     /// What it holds so far is published in `slot` after every hour read,
@@ -981,6 +1134,10 @@ impl ColumnsReader {
         let mut after = None;
         let mut held = 0u64;
         let far = Instant::now() + Duration::from_secs(365 * 86_400);
+        // Creations need the events, the on-chain order its own columns
+        // (and its `market.flags` chain bits follow it): both read whole, as
+        // every read with derived reads off (`ReadOptions::derived_reads`).
+        let fast = self.options.derived_reads && !creations_only && !run.order;
         while !run.stopped() {
             let r = ReadRequest {
                 scope: Scope::Token(mint.to_owned()),
@@ -993,11 +1150,18 @@ impl ColumnsReader {
                 // Trades are a plain read's (a read with events makes the
                 // operations of some event rows, a migration's buy, events);
                 // creations come from a read with events.
-                with_market: true,
+                with_market: !fast,
                 with_events: creations_only,
                 with_order: run.order && !creations_only,
                 with_tx: false,
-                columns: None,
+                // Only the columns a piece takes (`Piece::push_rows`): the
+                // read is then served from the derived files when current
+                // (`crate::slim`, same values), else from the blocks.
+                columns: fast.then_some(if run.trader {
+                    TOKEN_COLUMNS | funrun_proto::columns::column::TRADER
+                } else {
+                    TOKEN_COLUMNS
+                }),
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
             let Some(b) = got.batch else { break };
@@ -1184,6 +1348,10 @@ impl Work for PlansWork<'_> {
                 for i in 0..d.chunks() {
                     if run.stopped() {
                         break;
+                    }
+                    // Not read: none of its trades can pass a plan.
+                    if !d.has(i) {
+                        continue;
                     }
                     let mut p = d.piece(i, keys)?;
                     flags(*h, &mut p)?;

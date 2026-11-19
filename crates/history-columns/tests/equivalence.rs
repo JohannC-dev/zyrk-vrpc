@@ -263,6 +263,7 @@ fn per_hour() -> ReadOptions {
         wallet_days: false,
         read_ahead: None,
         derived_reads: true,
+        compute_blocks: true,
     }
 }
 

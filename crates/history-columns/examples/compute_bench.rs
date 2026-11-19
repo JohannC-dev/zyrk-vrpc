@@ -71,8 +71,21 @@ fn digest(r: &[pc::ComputeResult]) -> String {
         h.update(&rows);
         let s = &x.stats;
         h.update(
-            json!([x.length, x.skipped, x.complete, x.coverage, x.keys, x.measures,
-                s.hours, s.derived_hours, s.sealed_hours, s.open_hours, s.passes, s.trades, s.groups])
+            json!([
+                x.length,
+                x.skipped,
+                x.complete,
+                x.coverage,
+                x.keys,
+                x.measures,
+                s.hours,
+                s.derived_hours,
+                s.sealed_hours,
+                s.open_hours,
+                s.passes,
+                s.trades,
+                s.groups
+            ])
             .to_string(),
         );
     }

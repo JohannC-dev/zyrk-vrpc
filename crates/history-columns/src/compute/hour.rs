@@ -150,6 +150,18 @@ impl Keys {
         self.list.push(k);
         i
     }
+    /// Indexes the keys pushed by [`Keys::push_unique`] that are `known`
+    /// (one flag per key of the list): the others are placeholders, never
+    /// found by [`Keys::get`]. Instead of [`Keys::index`], on keys not
+    /// indexed yet.
+    pub fn index_known(&mut self, known: &[bool]) {
+        debug_assert!(self.map.is_empty() && known.len() == self.list.len());
+        for (i, k) in self.list.iter().enumerate() {
+            if known[i] {
+                self.map.entry(k.clone()).or_insert(i as u32);
+            }
+        }
+    }
     /// Indexes keys pushed by [`Keys::push_unique`].
     pub fn index(&mut self) {
         for (i, k) in self.list.iter().enumerate().skip(self.map.len()) {
@@ -320,7 +332,8 @@ impl Piece {
             self.quote_decimals.push(b.quote_decimals[i]);
             self.line.push(b.line[i]);
             self.op.push(b.op[i]);
-            let tr = b.trader[i];
+            // A read without `trader` (no plan reads it): none.
+            let tr = b.trader.get(i).copied().unwrap_or(-1);
             self.trader.push(if tr < 0 {
                 NONE
             } else {
