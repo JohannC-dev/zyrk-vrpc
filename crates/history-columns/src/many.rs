@@ -101,6 +101,9 @@ struct State {
     live: BTreeSet<i64>,
     /// The row of each sealed hour planned with postings, at the plan.
     rows: HashMap<i64, HourRow>,
+    /// The content hash of each of those hours, read with its row: blocks
+    /// laid out again under the same row are not the planned ones.
+    seals: HashMap<i64, crate::derived::Content>,
     /// The hour being read, its entries, the position of the next one.
     at: Option<i64>,
     current: Vec<(usize, Entry)>,
@@ -243,6 +246,7 @@ impl ColumnsReader {
             sealed,
             live,
             rows: HashMap::new(),
+            seals: HashMap::new(),
             at: None,
             current: Vec::new(),
             pos: 0,
@@ -374,6 +378,10 @@ impl ColumnsReader {
                             token_history::thp2::hour_row(&s.db, hour).map_err(read_error)?
                     {
                         st.rows.insert(hour, row);
+                        st.seals.insert(
+                            hour,
+                            crate::derived::content_hash(&s.db, hour).map_err(read_error)?,
+                        );
                     }
                     Entry::Sealed(b.iter().copied().collect())
                 } else if plan.live.hours.contains(&hour) {
@@ -552,13 +560,16 @@ impl ColumnsReader {
         // read by each token's own read.
         let planned = st.rows.get(&hour);
         let now = token_history::thp2::hour_row(&st.conn.store.db, hour).map_err(read_error)?;
+        let seal = st.seals.get(&hour).copied();
         let part = match (planned, &now) {
             (Some(planned), Some(now)) if planned == now => Some(
                 self.derived_hour(&st.conn.store.db, hour, planned)
                     .inspect_err(|u| derived::report(&planned.name, u)),
             ),
             _ => None,
-        };
+        }
+        // The file's seal is today's: it must be the plan's too.
+        .filter(|p| p.as_ref().is_ok_and(|p| Some(p.seal) == seal));
         let (row, p) = match (now, part) {
             (Some(row), Some(Ok(p))) => (row, p),
             _ => {
@@ -608,8 +619,15 @@ impl ColumnsReader {
             let scan = match scan {
                 Some(s) if same => s,
                 _ => {
+                    // Own reads count as work: past the call's share, the
+                    // next tokens are taken up in the next step (the call
+                    // returns, its stop checked between steps).
+                    *work += 1;
                     if let Some(b) = self.own_hour(req, token, hour)? {
                         st.queue.push_back(ManyBatch { token, batch: b });
+                    }
+                    if *work >= STEP_READS {
+                        return Ok(k + 1);
                     }
                     continue;
                 }
