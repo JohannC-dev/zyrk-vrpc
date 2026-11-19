@@ -102,6 +102,76 @@ isolate that reached its heap limit, or whose heap limit changes, is dropped
 and recreated. Garbage of earlier contexts stays in the heap until the next
 GC; it is unreachable from JavaScript.
 
+### Adaptive Safe mode (V8 efficiency mode per function)
+
+`src/tiering.rs`. V8's flags are unchanged (`engine::V8_FLAGS`, TurboFan
+threshold 16000). Before each execution the worker gives its isolate one
+of two priorities (`v8::Isolate::SetPriority`, not wrapped by the `v8`
+crate: raw FFI to `librusty_v8.a`):
+
+- **Normal** (`kUserBlocking`, V8's default): exactly what ran before;
+- **Safe** (`kUserVisible`, V8's efficiency mode): TurboFan held back,
+  functions stay in Maglev. Long scans OSR-compiled again in each execution
+  (fresh context) win; code that needs TurboFan loses.
+
+Each `(bundle hash, function)` of the account's process learns which one is
+faster, and runs it:
+
+- executions run Normal first; small functions (Normal median CPU < 3 ms)
+  never leave Normal;
+- then one Safe probe at a time, only while every Normal sample seen is
+  below 50 % of the execution's CPU and wall limits; a probe is billed at
+  most what Normal would have cost (its same-size Normal sample, else the
+  cheapest Normal cost of its class); a probe never reported (worker gone)
+  is forgotten after the longest its execution could last;
+- a probe is compared only with a Normal execution of the same size
+  (arguments of about the same length, history read within 10 %), in both
+  orders (Safe after Normal and Normal after Safe, so that a run of the
+  same work being cheaper the second time cancels out); with 3 pairs of
+  each order, Safe only if the geometric mean of the two medians is ≤ 0.93;
+  ties stay Normal. Costs are CPU per MiB read for executions that read
+  history, CPU otherwise; the class (reading or not) with the most CPU
+  decides, and a key is learned again (twice at most) when the other class
+  overtakes it (an `onWorker` that polls for a while, then scans);
+- no periodic re-check: a key decided Safe is learned again only on drift
+  (its Safe median cost 15 % above the learned one, after 32 Safe runs and
+  10 minutes); a Safe execution hitting a limit turns the key Normal for
+  good; 32 probes without enough pairs: Normal for 10 minutes, then the
+  learning goes on (pairs kept). A new bundle version is a new key;
+- Safe executions run their own compiled copy of the bundle in the
+  isolate (same source and name, different host-defined options: another
+  script for V8's compilation cache, same stack traces, compiled from the
+  same code cache), so tiering decisions V8 caches on Normal functions never
+  leak into a Safe execution nor the reverse. No cleanup, no GC, no code
+  cache drop in the execution path;
+- at most 512 keys per process, least recently used evicted one at a time;
+  the state is shared by the workers under one mutex.
+
+Each decision is one line on the sandbox's stderr (relayed to funrun's
+log): `funrun-sandbox: adaptive-safe <hash> <function>: Safe|Normal (normal
+…, safe …, safe/normal … = … after Normal x … after Safe, n+m pairs, k
+probes)`.
+
+**Kill switch**: `FUNRUN_ADAPTIVE_SAFE=0` (or `off`, `false`, `no`) on the
+funrun service (forwarded to the sandboxes): no `SetPriority` call at all,
+exactly the behaviour before. Default: on.
+
+Measured 2026-11-19 (`taskset -c 2-5`, CPU pressure ≤ 20 % before each run,
+3 rounds, medians):
+
+| Workload | today | feature | |
+| --- | --- | --- | --- |
+| real prod `swr-pipeline` replay, `onWorker` scans (86 % of prod CPU), CPU per MiB read, after learning | 113.0 ms | 110.2 ms (−14 % in the round where it learned Safe, = today in the 2 where its 32 probes did not give enough pairs) | learning: −6.6 % |
+| real prod `zyrkv2` replay (analyze, backtest, reality, paper), after learning | 57.6 s | 56.8 s (all learned Normal) | learning: −2.9 % |
+| `examples/adaptive_safe_bench.rs` `osr_scan` (scan of `bench/build-fresh.mjs`) | 54.8 ms | 47.5 ms (Safe) | −13 % |
+| 300 functions × 1000 calls / 50 × 3000 / hybrid / `poly_deopt` / long object loop | 21.1 / 6.26 / 56.2 / 8.06 / 43.1 ms | 20.9 / 6.23 / 54.5 / 7.78 / 40.1 ms (all Normal) | noise |
+| tiny handler | 0.58 ms | 0.51 ms (never probed) | noise |
+| `rss8` (8 streams, recycling on): CPU per execution / peak RSS | 9.19 ms / 987 MiB | 9.22 ms / 987 MiB | = |
+
+Sandbox peak RSS in the replays: −1 % (swr) and +1 % (zyrkv2). The Safe
+copy of a bundle costs memory: +20 MiB peak on the 300-function `hybrid`
+bench (probes, then Normal).
+
 ## Limits and codes
 
 All in `ExecLimits`; codes are stable (`src/codes.rs`).

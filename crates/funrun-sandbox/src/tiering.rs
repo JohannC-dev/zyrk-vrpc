@@ -37,12 +37,15 @@
 //! 3. A probe is billed at most what Normal would have cost
 //!    ([`AdaptiveSafe::record`]): the cost of its matching Normal sample,
 //!    else the cheapest Normal cost of its class (per MiB read when it reads).
-//! 4. With [`Tuning::samples`] pairs in the deciding class, the median of
-//!    their ratios decides: Safe only if at most [`Tuning::win_ratio`]; ties
-//!    and losses stay Normal (a new bundle version is a new key). A first
-//!    pair far slower ([`Tuning::abort_ratio`]), a probe hitting a limit, or
-//!    [`Tuning::max_probes`] probes without enough pairs end the learning at
-//!    once (Normal).
+//! 4. With [`Tuning::pairs`] pairs of each order (Safe after Normal, Normal
+//!    after Safe: a cost that changes from one run of the same work to the
+//!    next cancels out) in the deciding class, the geometric mean of the two
+//!    medians decides: Safe only if at most [`Tuning::win_ratio`]; ties and
+//!    losses stay Normal (a new bundle version is a new key). Pairs far
+//!    slower ([`Tuning::abort_ratio`]) or a probe hitting a limit end the
+//!    learning at once (Normal). After [`Tuning::max_probes`] probes without
+//!    enough pairs the key runs Normal for [`Tuning::drift_interval`], then
+//!    learns on.
 //! 5. A key decided Safe is learned again only on drift: its recent Safe
 //!    median cost [`Tuning::drift_ratio`] above the learned one, after
 //!    [`Tuning::drift_runs`] Safe executions and [`Tuning::drift_interval`].
@@ -118,8 +121,10 @@ pub fn set_priority(isolate: &mut v8::Isolate, mode: TierMode) {
 /// The numbers of the learning (defaults: [`Tuning::default`]).
 #[derive(Clone, Debug)]
 pub struct Tuning {
-    /// Normal samples, then Safe/Normal pairs, needed in the deciding class.
+    /// Normal samples needed in the deciding class before probing.
     pub samples: usize,
+    /// Safe/Normal pairs of each order needed in the deciding class.
+    pub pairs: usize,
     /// Below this Normal median CPU a key is never probed.
     pub min_cpu_ms: f64,
     /// Probe only while the slowest Normal sample (CPU, wall) is below this
@@ -127,10 +132,10 @@ pub struct Tuning {
     pub limit_fraction: f64,
     /// Safe is chosen when the median Safe/Normal ratio is at most this.
     pub win_ratio: f64,
-    /// A first pair of the deciding class above this ratio ends the
-    /// learning (Normal).
+    /// With 2 pairs of each order, all above this ratio: Normal at once.
     pub abort_ratio: f64,
-    /// Probes of one learning at most.
+    /// Probes of one round of learning at most; then the key runs Normal
+    /// for [`Tuning::drift_interval`] and learns on (its pairs kept).
     pub max_probes: u32,
     /// A key decided Safe is learned again when its recent Safe median cost
     /// is above this times the learned one...
@@ -150,11 +155,12 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             samples: 3,
+            pairs: 3,
             min_cpu_ms: 3.0,
             limit_fraction: 0.5,
             win_ratio: 0.93,
             abort_ratio: 1.5,
-            max_probes: 24,
+            max_probes: 32,
             drift_ratio: 1.15,
             drift_interval: Duration::from_secs(600),
             drift_runs: 32,
@@ -176,7 +182,8 @@ pub enum NormalReason {
     SafeNotFaster,
     /// A Safe probe or execution hit a limit (for good).
     SafeHitLimit,
-    /// [`Tuning::max_probes`] probes without enough pairs.
+    /// [`Tuning::max_probes`] probes without enough pairs: Normal for
+    /// [`Tuning::drift_interval`], then learning on.
     Inconclusive,
 }
 
@@ -548,7 +555,7 @@ fn log(entry: &Entry, code_hash: &str, function: &str, what: &str) {
     let class = entry.learned.as_ref().map_or(entry.deciding(), |l| l.class);
     let c = &entry.classes[class];
     eprintln!(
-        "funrun-sandbox: adaptive-safe {} {function}: {what} (normal {}, safe {} {}, safe/normal {} over {}+{} pairs, {} probes)",
+        "funrun-sandbox: adaptive-safe {} {function}: {what} (normal {}, safe {} {}, safe/normal {} = {} after Normal x {} after Safe, {}+{} pairs, {} probes)",
         short(code_hash),
         fmt(c.normal_cost()),
         fmt(entry
@@ -562,6 +569,8 @@ fn log(entry: &Entry, code_hash: &str, function: &str, what: &str) {
             "CPU ms"
         },
         fmt(entry.learned.as_ref().and_then(|l| l.ratio).or(c.ratio(1))),
+        fmt(c.after_normal.median()),
+        fmt(c.after_safe.median()),
         c.after_normal.len(),
         c.after_safe.len(),
         entry.probes,
@@ -639,6 +648,16 @@ impl AdaptiveSafe {
             Phase::Safe => {
                 self.stats.runs_safe.fetch_add(1, Ordering::Relaxed);
                 return Ticket::SAFE;
+            }
+            Phase::Normal(NormalReason::Inconclusive)
+                if entry
+                    .learned
+                    .as_ref()
+                    .is_some_and(|l| now.duration_since(l.at) >= t.drift_interval) =>
+            {
+                entry.phase = Phase::Learning;
+                entry.probes = 0;
+                entry.learned = None;
             }
             Phase::Normal(_) => return Ticket::NORMAL,
             Phase::Learning => {}
@@ -878,9 +897,9 @@ impl AdaptiveSafe {
         let t = &self.tuning;
         let deciding = entry.deciding();
         let c = &entry.classes[deciding];
-        let phase = if c.pairs() >= 2 && c.all_above(t.abort_ratio) {
+        let phase = if c.ratio(2).is_some() && c.all_above(t.abort_ratio) {
             Phase::Normal(NormalReason::SafeNotFaster)
-        } else if let Some(ratio) = c.ratio(t.samples) {
+        } else if let Some(ratio) = c.ratio(t.pairs) {
             if ratio <= t.win_ratio {
                 Phase::Safe
             } else {
@@ -900,7 +919,9 @@ impl AdaptiveSafe {
         entry.phase = phase;
         entry.probe = None;
         entry.safe_runs = 0;
-        entry.classes[deciding].safe = Window::default();
+        if phase != Phase::Normal(NormalReason::Inconclusive) {
+            entry.classes[deciding].safe = Window::default();
+        }
         if phase == Phase::Safe {
             self.stats.decided_safe.fetch_add(1, Ordering::Relaxed);
             log(entry, code_hash, function, "Safe");
@@ -1076,12 +1097,10 @@ mod tests {
     fn order_effects_cancel_out() {
         let a = on();
         let now = Instant::now();
-        let mut runs = 0u32;
-        for _ in 0..80 {
+        for i in 1..=80 {
             // Each run of the same work 1 % cheaper than the one before,
             // Safe exactly as fast as Normal.
-            runs += 1;
-            run(&a, "f", |_| 100.0 * 0.99f64.powi(runs as i32), now);
+            run(&a, "f", |_| 100.0 * 0.99f64.powi(i), now);
         }
         let view = &a.snapshot()[0];
         assert_eq!(
@@ -1118,7 +1137,8 @@ mod tests {
             a.phase("h", "backtest"),
             Some(Phase::Normal(NormalReason::SafeNotFaster))
         );
-        assert_eq!(TieringStats::get(&a.stats.probes), 1);
+        // Two pairs of each order: two probes.
+        assert_eq!(TieringStats::get(&a.stats.probes), 2);
     }
 
     /// Different wallets: a probe is compared with the same wallet only.
@@ -1403,6 +1423,14 @@ mod tests {
             Some(Phase::Normal(NormalReason::Inconclusive))
         );
         assert_eq!(TieringStats::get(&a.stats.probes), 5);
+        // Normal for a while, then learning on (with what it has).
+        let later = now + Duration::from_secs(599);
+        for _ in 0..20 {
+            assert_eq!(a.begin_at("h", "f", BOUNDS, later), Ticket::NORMAL);
+        }
+        let later = now + Duration::from_secs(600);
+        next_probe(&a, "f", BOUNDS, later);
+        assert_eq!(a.phase("h", "f"), Some(Phase::Learning));
     }
 
     #[test]

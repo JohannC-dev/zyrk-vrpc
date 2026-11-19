@@ -383,6 +383,12 @@ pour ne jamais déployer rust sans funrun).
    faite ; le lanceur local du SDK suit la même variable de son propre
    processus : la poser de la même façon des deux côtés.
 
+   `FUNRUN_ADAPTIVE_SAFE` (par défaut `1`, posée dans le compose) : chaque
+   fonction d'un programme apprend si le mode « efficacité » de V8 la rend
+   plus rapide et l'utilise alors (`crates/funrun-sandbox/README.md`,
+   « Adaptive Safe mode »). `0` : coupé, chaque exécution exactement comme
+   avant ; un redémarrage du service suffit.
+
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
    l'orchestrateur seul ; les sandboxes n'y ont jamais accès). Il contient un
