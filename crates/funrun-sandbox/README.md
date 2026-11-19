@@ -185,8 +185,9 @@ Measured 2026-11-19 (`taskset -c 2-5`, CPU pressure ≤ 20 % before each run,
 | `rss8` (8 streams, recycling on): CPU per execution / peak RSS | 9.19 ms / 987 MiB | 9.22 ms / 987 MiB | = |
 
 Sandbox peak RSS in the replays: −7 % (swr) and −5 % (zyrkv2). The Safe
-copy of a bundle costs memory: +20 MiB peak on the 300-function `hybrid`
-bench (probes, then Normal).
+copy of a bundle costs memory while it is kept (up to +20 MiB peak seen on
+the 300-function `hybrid` bench before copies were dropped once no key
+runs Safe; −4 MiB after). `rss8` was measured before the review fixes.
 
 ## Limits and codes
 
