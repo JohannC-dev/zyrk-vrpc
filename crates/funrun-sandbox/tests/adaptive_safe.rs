@@ -5,7 +5,8 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use funrun_sandbox::tiering::{AdaptiveSafe, NormalReason, Phase, TieringStats, Tuning};
+use funrun_sandbox::headroom::SandboxStats;
+use funrun_sandbox::tiering::{AdaptiveSafe, NormalReason, Phase, TierMode, TieringStats, Tuning};
 use funrun_sandbox::{MemoryHistory, SandboxConfig};
 use serde_json::{Value, json};
 
@@ -102,20 +103,23 @@ function hotKernel(arr) {
             for (let r = 0; r < 4000; r++) acc += hotKernel(arr);
             return acc;
         },
-        tiny: async (ctx, args) => (args.q ?? 1) * 2
+        tiny: async (ctx, args) => (args.q ?? 1) * 2,
+        boom: async () => { function inner() { throw new Error("boom"); } inner(); }
         "#,
     )
 }
 
-fn sandbox(tiering: &Arc<AdaptiveSafe>) -> Fake {
+fn sandbox(tiering: &Arc<AdaptiveSafe>) -> (Fake, Arc<SandboxStats>) {
+    let stats = Arc::new(SandboxStats::default());
     let config = SandboxConfig {
         workers: 1,
         tiering: tiering.clone(),
+        stats: stats.clone(),
         ..SandboxConfig::default()
     };
     let mut fake = Fake::with_config(Arc::new(MemoryHistory::default()), config);
     fake.load("b", &bundle()).unwrap();
-    fake
+    (fake, stats)
 }
 
 /// Runs `function` `n` times: (results, billed CPU, probe or not).
@@ -133,7 +137,7 @@ fn runs(fake: &mut Fake, t: &AdaptiveSafe, function: &str, n: usize) -> Vec<(Val
 #[test]
 fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
     let tiering = Arc::new(AdaptiveSafe::new(true, Tuning::default()));
-    let mut fake = sandbox(&tiering);
+    let (mut fake, stats) = sandbox(&tiering);
 
     // Tiny: never probed, never Safe.
     for q in 0..20 {
@@ -145,7 +149,7 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
 
     // Many functions + hot kernel: Safe is far slower, the key stays Normal;
     // every probe is billed at most the Normal median.
-    let many = runs(&mut fake, &tiering, "many", 14);
+    let many = runs(&mut fake, &tiering, "many", 30);
     assert!(many.windows(2).all(|w| w[0].0 == w[1].0));
     assert_eq!(
         tiering.phase("b", "many"),
@@ -165,7 +169,7 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
 
     // Long scan in the same bundle: learns Safe, same results, fresh
     // context each time.
-    let scan = runs(&mut fake, &tiering, "scan", 16);
+    let scan = runs(&mut fake, &tiering, "scan", 40);
     assert!(scan.windows(2).all(|w| w[0].0 == w[1].0));
     assert_eq!(scan[0].0["before"], json!("undefined"));
     assert_eq!(scan[0].0["rows"], json!(150_000));
@@ -175,7 +179,7 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
         .find(|v| v.function == "scan")
         .unwrap();
     assert_eq!(view.phase, Phase::Safe, "{view:?}");
-    assert!(view.learned_safe.unwrap() <= 0.93 * view.learned_normal.unwrap());
+    assert!(view.learned_ratio.unwrap() <= 0.93, "{view:?}");
     // After learning, the scan runs Safe; the other keys keep their mode.
     let safe_runs = TieringStats::get(&tiering.stats.runs_safe);
     runs(&mut fake, &tiering, "scan", 2);
@@ -185,13 +189,33 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
     assert_eq!(fake.run("b", "tiny", json!({ "q": 2 })).ok(), &json!(4));
     assert_eq!(TieringStats::get(&tiering.stats.probes), probes);
     assert_eq!(TieringStats::get(&tiering.stats.decided_safe), 1);
+    assert_eq!(SandboxStats::get(&stats.cache_rejected), 0);
     fake.shutdown();
+}
+
+/// Safe executions run their own copy of the bundle: compiled from the same
+/// code cache, the same stack traces.
+#[test]
+fn the_safe_copy_keeps_stack_traces_and_the_code_cache() {
+    let failure = |tiering: AdaptiveSafe| {
+        let (mut fake, stats) = sandbox(&Arc::new(tiering));
+        let failure = fake.run("b", "boom", json!({})).failure().clone();
+        assert_eq!(fake.run("b", "tiny", json!({ "q": 3 })).ok(), &json!(6));
+        assert_eq!(SandboxStats::get(&stats.cache_rejected), 0);
+        assert!(SandboxStats::get(&stats.cache_hits) >= 1);
+        fake.shutdown();
+        failure
+    };
+    let normal = failure(AdaptiveSafe::new(false, Tuning::default()));
+    let safe = failure(AdaptiveSafe::forced(TierMode::Safe));
+    assert!(normal.message.contains("program.js:"), "{}", normal.message);
+    assert_eq!(normal, safe);
 }
 
 #[test]
 fn off_never_calls_set_priority() {
     let tiering = Arc::new(AdaptiveSafe::new(false, Tuning::default()));
-    let mut fake = sandbox(&tiering);
+    let (mut fake, _) = sandbox(&tiering);
     for function in ["tiny", "many", "scan", "many", "scan"] {
         for _ in 0..6 {
             fake.run("b", function, json!({})).ok();

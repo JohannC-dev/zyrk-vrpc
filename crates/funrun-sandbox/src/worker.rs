@@ -427,10 +427,16 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         .max(current)
 }
 
+/// Compiled bundles of an isolate, by hash and mode: Safe executions
+/// (`crate::tiering`) run their own copy of the bundle (its own functions,
+/// type feedback and tiering decisions), so that Normal executions of the
+/// same isolate never change how a Safe one runs, nor the reverse.
+type Scripts = HashMap<(String, TierMode), v8::Global<v8::UnboundScript>>;
+
 /// Field order matters: handles are dropped before the isolate, the isolate
 /// before the guard its callback points to.
 struct Engine {
-    scripts: HashMap<String, v8::Global<v8::UnboundScript>>,
+    scripts: Scripts,
     bootstrap: Option<v8::Global<v8::UnboundScript>>,
     isolate: v8::OwnedIsolate,
     guard: Box<HeapGuard>,
@@ -524,8 +530,8 @@ impl Engine {
         {
             *bootstrap = Some(v8::Global::new(scope, script));
         }
-        if !scripts.contains_key(&bundle.hash) {
-            compile_bundle(scope, scripts, bundle, *code_cache, stats);
+        if !scripts.contains_key(&(bundle.hash.clone(), TierMode::Normal)) {
+            compile_bundle(scope, scripts, bundle, *code_cache, stats, TierMode::Normal);
         }
     }
 
@@ -537,7 +543,7 @@ impl Engine {
         if bundle.refreshed.load(Ordering::Relaxed) {
             return;
         }
-        let Some(global) = self.scripts.get(&bundle.hash) else {
+        let Some(global) = self.scripts.get(&(bundle.hash.clone(), TierMode::Normal)) else {
             return;
         };
         v8::scope!(let scope, &mut self.isolate);
@@ -854,6 +860,7 @@ fn run_execution(
             cpu_ms: usage.cpu_ms,
             wall_ms: usage.wall_ms,
             read_bytes: usage.read_bytes,
+            input_bytes: args_text.len() as u64,
         },
     );
     (outcome, usage, after)
@@ -1039,6 +1046,7 @@ fn run_in_context(
         guard,
         code_cache,
         stats,
+        mode,
         ..
     } = engine;
     let guard: &HeapGuard = guard;
@@ -1100,9 +1108,10 @@ fn run_in_context(
     };
 
     // Program bundle: compiled once per isolate (from its code cache).
-    let program = match scripts.get(&bundle.hash) {
+    let key = (bundle.hash.clone(), *mode);
+    let program = match scripts.get(&key) {
         Some(script) => Some(v8::Local::new(tc, script)),
-        None => compile_bundle(tc, scripts, bundle, *code_cache, stats),
+        None => compile_bundle(tc, scripts, bundle, *code_cache, stats, *mode),
     };
     let evaluated = program.and_then(|p| p.bind_to_current_context(tc).run(tc));
     if evaluated.is_none() {
@@ -1123,7 +1132,7 @@ fn run_in_context(
             match text {
                 Some(text) => {
                     if !bundle.has_cache()
-                        && let Some(script) = scripts.get(&bundle.hash)
+                        && let Some(script) = scripts.get(&key)
                     {
                         let script = v8::Local::new(tc, script);
                         if let Some(cache) = script.create_code_cache() {
@@ -1367,13 +1376,15 @@ fn js_str<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8:
 /// dropped: the next one produced replaces it).
 fn compile_bundle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    scripts: &mut HashMap<String, v8::Global<v8::UnboundScript>>,
+    scripts: &mut Scripts,
     bundle: &Bundle,
     use_cache: bool,
     stats: &SandboxStats,
+    mode: TierMode,
 ) -> Option<v8::Local<'s, v8::UnboundScript>> {
     let cache = if use_cache { bundle.cache() } else { None };
-    let (compiled, rejected) = compile_checked(scope, &bundle.code, "program.js", cache.as_deref());
+    let (compiled, rejected) =
+        compile_checked(scope, &bundle.code, "program.js", cache.as_deref(), mode);
     let counter = match (&cache, rejected) {
         (None, _) => &stats.cache_misses,
         (Some(_), false) => &stats.cache_hits,
@@ -1387,7 +1398,7 @@ fn compile_bundle<'s>(
         if scripts.len() >= MAX_SCRIPTS {
             scripts.clear();
         }
-        scripts.insert(bundle.hash.clone(), v8::Global::new(scope, script));
+        scripts.insert((bundle.hash.clone(), mode), v8::Global::new(scope, script));
     }
     compiled
 }
@@ -1398,21 +1409,30 @@ fn compile<'s>(
     name: &str,
     cache: Option<&[u8]>,
 ) -> Option<v8::Local<'s, v8::UnboundScript>> {
-    compile_checked(scope, code, name, cache).0
+    compile_checked(scope, code, name, cache, TierMode::Normal).0
 }
 
 /// Also says whether V8 rejected `cache` (another V8 version or flags, a
-/// different source).
+/// different source). A Safe copy differs from the Normal one only by its
+/// host-defined options (`[1]`), part of the key of V8's compilation cache:
+/// another script for V8, the same name and positions in stack traces.
 fn compile_checked<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &str,
     name: &str,
     cache: Option<&[u8]>,
+    mode: TierMode,
 ) -> (Option<v8::Local<'s, v8::UnboundScript>>, bool) {
     let (Some(source), Some(name)) = (v8::String::new(scope, code), v8::String::new(scope, name))
     else {
         return (None, false);
     };
+    let host_options = (mode == TierMode::Safe).then(|| {
+        let options = v8::PrimitiveArray::new(scope, 1);
+        let one = v8::Integer::new(scope, 1);
+        options.set(scope, 0, one.into());
+        v8::Local::<v8::Data>::from(options)
+    });
     let origin = v8::ScriptOrigin::new(
         scope,
         name.into(),
@@ -1424,7 +1444,7 @@ fn compile_checked<'s>(
         false,
         false,
         false,
-        None,
+        host_options,
     );
     match cache {
         Some(bytes) => {

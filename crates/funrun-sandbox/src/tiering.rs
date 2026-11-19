@@ -7,38 +7,44 @@
 //! - **Normal** = `Isolate::SetPriority(kUserBlocking)`, V8's default: what
 //!   every execution did before this module;
 //! - **Safe** = `Isolate::SetPriority(kUserVisible)`: V8's efficiency mode,
-//!   which holds TurboFan back (functions stay in Maglev). Long scans that
-//!   keep re-optimizing win (swr-pipeline `onWorker` −14 %), code that needs
-//!   TurboFan loses (zyrkv2 `backtest` +10–38 %): hence the learning.
+//!   which holds TurboFan back (functions stay in Maglev). Long scans
+//!   OSR-compiled in each execution win, code that needs TurboFan loses:
+//!   hence the learning.
 //!
 //! Switching between the two needs no cleanup (no code cache drop, no GC):
 //! both run with the same process flags, so compiled code and code caches
 //! stay valid.
 //!
-//! Learning, per key (numbers in [`Tuning`]). Samples are kept in two
-//! classes, executions that read history (cost = CPU per MiB read) and the
-//! others (cost = CPU); the class with the most CPU so far decides (a busy
-//! `onWorker` that scans, not its many idle polls).
+//! Learning, per key (numbers in [`Tuning`]):
+//! - Samples are kept in two classes: executions that read history (cost =
+//!   CPU per MiB read) and the others (cost = CPU). The class with the most
+//!   CPU so far decides (a busy `onWorker` that scans, not its many idle
+//!   polls); when that changes after a decision, the key is learned again
+//!   (at most [`MAX_CLASS_SWITCHES`] times).
+//! - A Safe sample is compared only with a Normal sample of the same size
+//!   (arguments of about the same length, history reads within 10 %): the
+//!   same wallet or the same poll, not a small one against a big one.
 //! 1. Executions run Normal until the deciding class has [`Tuning::samples`]
-//!    successful Normal samples (the first execution of a key is a warm-up,
-//!    not sampled).
-//! 2. Then Safe probes, one at a time per key (the others run Normal), only
-//!    while the deciding class's Normal median CPU is at least
+//!    Normal samples (the first execution of a key is a warm-up, not
+//!    sampled).
+//! 2. Then Safe probes, one at a time per key (the others run Normal), while
+//!    the deciding class's Normal median CPU is at least
 //!    [`Tuning::min_cpu_ms`] (small functions stay Normal) and the slowest
 //!    Normal sample of every class is below [`Tuning::limit_fraction`] of the
 //!    execution's CPU and wall limits (a slower probe still finishes). A
 //!    probe never reported (worker gone) is forgotten after the longest its
 //!    execution could last.
-//! 3. A probe is billed at most the Normal median CPU of its class
-//!    ([`AdaptiveSafe::record`]): never more than today.
-//! 4. With [`Tuning::samples`] Safe samples in the deciding class, the medians
-//!    are compared: Safe only if at most [`Tuning::win_ratio`] of Normal; ties
-//!    and losses stay Normal for good (a new bundle version is a new key). A
-//!    first probe of the deciding class far slower ([`Tuning::abort_ratio`]),
-//!    a probe hitting a limit or [`Tuning::max_probes`] probes without an
-//!    answer end the learning at once (Normal).
-//! 5. A key decided Safe is learned again (step 1) only on drift: its recent
-//!    Safe median [`Tuning::drift_ratio`] above the learned one, after
+//! 3. A probe is billed at most what Normal would have cost
+//!    ([`AdaptiveSafe::record`]): the cost of its matching Normal sample,
+//!    else the cheapest Normal cost of its class (per MiB read when it reads).
+//! 4. With [`Tuning::samples`] pairs in the deciding class, the median of
+//!    their ratios decides: Safe only if at most [`Tuning::win_ratio`]; ties
+//!    and losses stay Normal (a new bundle version is a new key). A first
+//!    pair far slower ([`Tuning::abort_ratio`]), a probe hitting a limit, or
+//!    [`Tuning::max_probes`] probes without enough pairs end the learning at
+//!    once (Normal).
+//! 5. A key decided Safe is learned again only on drift: its recent Safe
+//!    median cost [`Tuning::drift_ratio`] above the learned one, after
 //!    [`Tuning::drift_runs`] Safe executions and [`Tuning::drift_interval`].
 //!    A Safe execution that hits a limit turns the key Normal for good.
 //!
@@ -52,6 +58,9 @@ use std::time::{Duration, Instant};
 
 /// `0`, `off`, `false` or `no` turns adaptive Safe mode off (default on).
 pub const ADAPTIVE_SAFE_ENV: &str = "FUNRUN_ADAPTIVE_SAFE";
+
+/// Relearnings because the deciding class changed, per key at most.
+pub const MAX_CLASS_SWITCHES: u32 = 2;
 
 /// [`ADAPTIVE_SAFE_ENV`]: on unless set to `0`, `off`, `false` or `no`.
 pub fn enabled_from_env() -> bool {
@@ -79,7 +88,7 @@ unsafe extern "C" {
 }
 
 /// How one execution runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TierMode {
     /// `kUserBlocking`, V8's default for a new isolate (today's behaviour).
     Normal,
@@ -109,22 +118,22 @@ pub fn set_priority(isolate: &mut v8::Isolate, mode: TierMode) {
 /// The numbers of the learning (defaults: [`Tuning::default`]).
 #[derive(Clone, Debug)]
 pub struct Tuning {
-    /// Normal and Safe samples needed in the deciding class.
+    /// Normal samples, then Safe/Normal pairs, needed in the deciding class.
     pub samples: usize,
     /// Below this Normal median CPU a key is never probed.
     pub min_cpu_ms: f64,
     /// Probe only while the slowest Normal sample (CPU, wall) is below this
     /// fraction of the execution's limits.
     pub limit_fraction: f64,
-    /// Safe is chosen when its median cost is at most this times Normal's.
+    /// Safe is chosen when the median Safe/Normal ratio is at most this.
     pub win_ratio: f64,
-    /// A first Safe sample of the deciding class costing more than this
-    /// times Normal's median ends the learning (Normal).
+    /// A first pair of the deciding class above this ratio ends the
+    /// learning (Normal).
     pub abort_ratio: f64,
-    /// Probes of one learning at most (they may land in the other class).
+    /// Probes of one learning at most.
     pub max_probes: u32,
-    /// A key decided Safe is learned again when its recent Safe median is
-    /// above this times the learned one...
+    /// A key decided Safe is learned again when its recent Safe median cost
+    /// is above this times the learned one...
     pub drift_ratio: f64,
     /// ...at least this long after the decision...
     pub drift_interval: Duration,
@@ -155,18 +164,19 @@ impl Default for Tuning {
     }
 }
 
-/// Samples kept per class and mode (the medians are over these).
+/// Values kept per window (medians are over these).
 const WINDOW: usize = 7;
+/// Normal samples kept per class (to find one of the same size).
+const NORMALS: usize = 16;
 
-/// Why a key stays Normal for good.
+/// Why a key stays Normal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormalReason {
     /// Safe was not at least [`Tuning::win_ratio`] cheaper.
     SafeNotFaster,
-    /// A Safe probe or execution hit a limit.
+    /// A Safe probe or execution hit a limit (for good).
     SafeHitLimit,
-    /// [`Tuning::max_probes`] probes without enough samples of the deciding
-    /// class.
+    /// [`Tuning::max_probes`] probes without enough pairs.
     Inconclusive,
 }
 
@@ -221,6 +231,9 @@ pub struct Sample {
     pub cpu_ms: f64,
     pub wall_ms: f64,
     pub read_bytes: u64,
+    /// Length of the JSON arguments (with `read_bytes`, the size of the
+    /// work: samples are compared at the same size).
+    pub input_bytes: u64,
 }
 
 impl Sample {
@@ -229,13 +242,26 @@ impl Sample {
         usize::from(self.read_bytes > 0)
     }
 
+    fn mib(&self) -> f64 {
+        self.read_bytes as f64 / 1_048_576.0
+    }
+
     /// CPU per MiB read when the execution read history, else CPU.
     fn cost(&self) -> f64 {
         if self.read_bytes > 0 {
-            self.cpu_ms / (self.read_bytes as f64 / 1_048_576.0)
+            self.cpu_ms / self.mib()
         } else {
             self.cpu_ms
         }
+    }
+
+    /// The same size of work as `other`.
+    fn same_size(&self, other: &Sample) -> bool {
+        let (a, b) = (self.input_bytes, other.input_bytes);
+        let input = a.abs_diff(b) <= (a.max(b) / 50).max(16);
+        let (r, s) = (self.read_bytes as f64, other.read_bytes as f64);
+        let reads = (r == 0.0 && s == 0.0) || (r > 0.0 && s > 0.0 && (r / s - 1.0).abs() <= 0.1);
+        input && reads
     }
 }
 
@@ -246,6 +272,20 @@ pub struct ExecBounds {
     pub wall_ms: u64,
     /// Longest the execution can last (wall limit plus read waits given back).
     pub max_duration_ms: u64,
+}
+
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut v: Vec<f64> = values.collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    })
 }
 
 #[derive(Default, Debug)]
@@ -264,33 +304,86 @@ impl Window {
     }
 
     fn median(&self) -> Option<f64> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let mut v: Vec<f64> = self.0.iter().copied().collect();
-        v.sort_by(f64::total_cmp);
-        let n = v.len();
-        Some(if n % 2 == 1 {
-            v[n / 2]
-        } else {
-            (v[n / 2 - 1] + v[n / 2]) / 2.0
-        })
-    }
-
-    fn max(&self) -> Option<f64> {
-        self.0.iter().copied().reduce(f64::max)
+        median(self.0.iter().copied())
     }
 }
 
 /// Samples of one class.
 #[derive(Default, Debug)]
 struct Class {
-    normal: Window,
-    normal_cpu: Window,
-    normal_wall: Window,
+    /// Recent Normal samples.
+    normal: VecDeque<Sample>,
+    /// Recent Safe probes, and whether a later Normal sample paired with it.
+    probes: VecDeque<(Sample, bool)>,
+    /// Safe/Normal cost ratios of same-size pairs (learning), Safe after
+    /// Normal...
+    after_normal: Window,
+    /// ...and Normal after Safe: a cost that falls (or rises) from one run to
+    /// the next of the same work cancels out between the two.
+    after_safe: Window,
+    /// Safe costs: of the probes (learning), then of Safe executions.
     safe: Window,
     /// CPU of its samples so far (which class decides).
     weight: f64,
+}
+
+fn push_bounded<T>(q: &mut VecDeque<T>, v: T) {
+    if q.len() == NORMALS {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+impl Class {
+    fn pairs(&self) -> usize {
+        self.after_normal.len() + self.after_safe.len()
+    }
+
+    /// Safe/Normal with at least `each` pairs of each order: the geometric
+    /// mean of the two medians.
+    fn ratio(&self, each: usize) -> Option<f64> {
+        if self.after_normal.len() < each || self.after_safe.len() < each {
+            return None;
+        }
+        Some((self.after_normal.median()? * self.after_safe.median()?).sqrt())
+    }
+
+    /// Every pair so far above `limit`.
+    fn all_above(&self, limit: f64) -> bool {
+        self.after_normal
+            .0
+            .iter()
+            .chain(self.after_safe.0.iter())
+            .all(|r| *r > limit)
+    }
+
+    fn normal_cost(&self) -> Option<f64> {
+        median(self.normal.iter().map(Sample::cost))
+    }
+
+    fn normal_cpu(&self) -> Option<f64> {
+        median(self.normal.iter().map(|s| s.cpu_ms))
+    }
+
+    /// The most recent Normal sample of the same size as `s`.
+    fn matching(&self, s: &Sample) -> Option<&Sample> {
+        self.normal.iter().rev().find(|n| n.same_size(s))
+    }
+
+    /// What `s` would have cost in Normal, at most: its matching sample's
+    /// cost, else the cheapest Normal cost of the class (at its size when it
+    /// reads); `None` with no Normal sample.
+    fn normal_estimate(&self, s: &Sample) -> Option<f64> {
+        let cost = match self.matching(s) {
+            Some(n) => n.cost(),
+            None => self.normal.iter().map(Sample::cost).reduce(f64::min)?,
+        };
+        Some(if s.read_bytes > 0 {
+            cost * s.mib()
+        } else {
+            cost
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -302,8 +395,10 @@ struct InFlight {
 #[derive(Debug)]
 struct Learned {
     class: usize,
-    normal: f64,
-    safe: f64,
+    /// Safe/Normal of the pairs ([`Class::ratio`]).
+    ratio: Option<f64>,
+    /// Median Safe cost of the probes.
+    safe: Option<f64>,
     at: Instant,
 }
 
@@ -314,8 +409,12 @@ struct Entry {
     warm: bool,
     classes: [Class; 2],
     probe: Option<InFlight>,
+    /// The last execution begun was a probe: the next one is Normal (pairs
+    /// of both orders).
+    after_probe: bool,
     probes: u32,
     learned: Option<Learned>,
+    class_switches: u32,
     /// Safe executions since the decision.
     safe_runs: u64,
     last_used: u64,
@@ -328,8 +427,10 @@ impl Entry {
             warm: false,
             classes: Default::default(),
             probe: None,
+            after_probe: false,
             probes: 0,
             learned: None,
+            class_switches: 0,
             safe_runs: 0,
             last_used: 0,
         }
@@ -340,22 +441,23 @@ impl Entry {
         usize::from(self.classes[1].weight > self.classes[0].weight)
     }
 
-    /// Restarts the learning (drift), the warm-up kept.
-    fn relearn(&mut self) {
+    /// Learns again (the warm-up and the weights kept); `keep_normal` keeps
+    /// the Normal samples as the baseline.
+    fn relearn(&mut self, keep_normal: bool) {
         self.phase = Phase::Learning;
-        self.classes = Default::default();
+        for c in &mut self.classes {
+            if !keep_normal {
+                c.normal.clear();
+            }
+            c.probes.clear();
+            c.after_normal = Window::default();
+            c.after_safe = Window::default();
+            c.safe = Window::default();
+        }
         self.probe = None;
         self.probes = 0;
+        self.learned = None;
         self.safe_runs = 0;
-    }
-
-    /// The CPU to bill for a probe of `class` that used `cpu_ms`: at most
-    /// the Normal median of its class (as measured when it has none).
-    fn bill(&self, class: usize, cpu_ms: f64) -> f64 {
-        self.classes[class]
-            .normal_cpu
-            .median()
-            .map_or(cpu_ms, |m| cpu_ms.min(m))
     }
 }
 
@@ -371,11 +473,10 @@ pub struct KeyView {
     pub normal_cost: Option<f64>,
     pub safe_cost: Option<f64>,
     pub normal_samples: usize,
-    pub safe_samples: usize,
+    pub pairs: usize,
     pub probes: u32,
-    /// Medians at the decision.
-    pub learned_normal: Option<f64>,
-    pub learned_safe: Option<f64>,
+    /// At the decision: Safe/Normal of the pairs ([`Class::ratio`]).
+    pub learned_ratio: Option<f64>,
 }
 
 /// Counters, for tests, benches and logs.
@@ -425,12 +526,46 @@ impl Default for AdaptiveSafe {
     }
 }
 
+/// Heads or tails from `n` (splitmix64): deterministic, unrelated to the
+/// period of a key's calls.
+fn coin(n: u64) -> bool {
+    let mut z = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) & 1 == 0
+}
+
 fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
-fn fmt_cost(v: Option<f64>) -> String {
+fn fmt(v: Option<f64>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:.3}"))
+}
+
+/// One line on the sandbox's stderr (relayed to the service's log).
+fn log(entry: &Entry, code_hash: &str, function: &str, what: &str) {
+    let class = entry.learned.as_ref().map_or(entry.deciding(), |l| l.class);
+    let c = &entry.classes[class];
+    eprintln!(
+        "funrun-sandbox: adaptive-safe {} {function}: {what} (normal {}, safe {} {}, safe/normal {} over {}+{} pairs, {} probes)",
+        short(code_hash),
+        fmt(c.normal_cost()),
+        fmt(entry
+            .learned
+            .as_ref()
+            .and_then(|l| l.safe)
+            .or(c.safe.median())),
+        if class == 1 {
+            "CPU ms per MiB read"
+        } else {
+            "CPU ms"
+        },
+        fmt(entry.learned.as_ref().and_then(|l| l.ratio).or(c.ratio(1))),
+        c.after_normal.len(),
+        c.after_safe.len(),
+        entry.probes,
+    );
 }
 
 impl AdaptiveSafe {
@@ -508,6 +643,9 @@ impl AdaptiveSafe {
             Phase::Normal(_) => return Ticket::NORMAL,
             Phase::Learning => {}
         }
+        // At least one Normal execution after a probe, then a coin: both
+        // orders of pairs, whatever the period of the calls.
+        let after_probe = std::mem::take(&mut entry.after_probe);
         if let Some(p) = &entry.probe {
             if now < p.deadline {
                 return Ticket::NORMAL;
@@ -520,24 +658,24 @@ impl AdaptiveSafe {
                 short(code_hash)
             );
         }
+        if after_probe || !coin(tick) {
+            return Ticket::NORMAL;
+        }
         let deciding = &entry.classes[entry.deciding()];
         if deciding.normal.len() < t.samples
-            || deciding
-                .normal_cpu
-                .median()
-                .is_none_or(|m| m < t.min_cpu_ms)
+            || deciding.normal_cpu().is_none_or(|m| m < t.min_cpu_ms)
         {
             return Ticket::NORMAL;
         }
-        let max = |w: fn(&Class) -> &Window| {
+        let slowest = |f: fn(&Sample) -> f64| {
             entry
                 .classes
                 .iter()
-                .filter_map(|c| w(c).max())
+                .flat_map(|c| c.normal.iter().map(f))
                 .fold(0.0, f64::max)
         };
-        if max(|c| &c.normal_cpu) >= t.limit_fraction * bounds.cpu_ms as f64
-            || max(|c| &c.normal_wall) >= t.limit_fraction * bounds.wall_ms as f64
+        if slowest(|s| s.cpu_ms) >= t.limit_fraction * bounds.cpu_ms as f64
+            || slowest(|s| s.wall_ms) >= t.limit_fraction * bounds.wall_ms as f64
         {
             return Ticket::NORMAL;
         }
@@ -550,6 +688,7 @@ impl AdaptiveSafe {
                 + t.probe_grace,
         });
         entry.probes += 1;
+        entry.after_probe = true;
         self.stats.probes.fetch_add(1, Ordering::Relaxed);
         self.stats.runs_safe.fetch_add(1, Ordering::Relaxed);
         Ticket {
@@ -559,7 +698,8 @@ impl AdaptiveSafe {
     }
 
     /// What the execution of `ticket` measured; returns the CPU to bill
-    /// (`sample.cpu_ms`, or less for a probe slower than Normal).
+    /// (`sample.cpu_ms`, or less for a probe slower than Normal would have
+    /// been).
     pub fn record(
         &self,
         code_hash: &str,
@@ -583,18 +723,19 @@ impl AdaptiveSafe {
         sample: Sample,
         now: Instant,
     ) -> f64 {
-        let t = &self.tuning;
         let mut guard = self.lock();
         let Some(entry) = guard
             .keys
             .get_mut(&(code_hash.to_string(), function.to_string()))
         else {
-            // Evicted meanwhile: nothing to learn, and no baseline left.
+            // Evicted meanwhile: nothing to learn, no baseline to bill.
             return sample.cpu_ms;
         };
         let class = sample.class();
         let billed = if ticket.is_probe() {
-            let billed = entry.bill(class, sample.cpu_ms);
+            let billed = entry.classes[class]
+                .normal_estimate(&sample)
+                .map_or(sample.cpu_ms, |n| sample.cpu_ms.min(n));
             self.stats
                 .probe_unbilled_us
                 .fetch_add(((sample.cpu_ms - billed) * 1e3) as u64, Ordering::Relaxed);
@@ -605,137 +746,169 @@ impl AdaptiveSafe {
         if ticket.is_probe() && entry.probe.as_ref().is_some_and(|p| p.id == ticket.probe) {
             entry.probe = None;
         }
-        let log = |entry: &Entry, what: &str| {
-            let (class, normal, safe) = match &entry.learned {
-                Some(l) => (l.class, Some(l.normal), Some(l.safe)),
-                None => {
-                    let c = entry.deciding();
-                    (
-                        c,
-                        entry.classes[c].normal.median(),
-                        entry.classes[c].safe.median(),
-                    )
-                }
-            };
-            eprintln!(
-                "funrun-sandbox: adaptive-safe {} {function}: {what} (normal {}, safe {} {}, {} probes)",
-                short(code_hash),
-                fmt_cost(normal),
-                fmt_cost(safe),
-                if class == 1 {
-                    "CPU ms per MiB read"
-                } else {
-                    "CPU ms"
-                },
-                entry.probes,
-            );
-        };
+        self.learn(entry, code_hash, function, ticket, ended, sample, now);
+        billed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn learn(
+        &self,
+        entry: &mut Entry,
+        code_hash: &str,
+        function: &str,
+        ticket: Ticket,
+        ended: Ended,
+        sample: Sample,
+        now: Instant,
+    ) {
+        let t = &self.tuning;
+        let log = |entry: &Entry, what: &str| log(entry, code_hash, function, what);
         if ticket.mode == TierMode::Safe && ended == Ended::Limit {
-            if !matches!(entry.phase, Phase::Normal(_)) {
+            if entry.phase != Phase::Normal(NormalReason::SafeHitLimit) {
                 entry.phase = Phase::Normal(NormalReason::SafeHitLimit);
                 entry.probe = None;
                 self.stats.decided_normal.fetch_add(1, Ordering::Relaxed);
                 log(entry, "Normal for good (a Safe execution hit a limit)");
             }
-            return billed;
+            return;
         }
         if ended != Ended::Ok {
-            return billed;
+            return;
         }
         if !entry.warm {
             entry.warm = true;
-            return billed;
+            return;
         }
-        let cost = sample.cost();
+        let class = sample.class();
+        entry.classes[class].weight += sample.cpu_ms;
         match (ticket.mode, entry.phase) {
-            (TierMode::Normal, Phase::Learning) => {
+            (TierMode::Normal, Phase::Learning | Phase::Normal(_)) => {
+                let learning = entry.phase == Phase::Learning;
                 let c = &mut entry.classes[class];
-                c.normal.push(cost);
-                c.normal_cpu.push(sample.cpu_ms);
-                c.normal_wall.push(sample.wall_ms);
-                c.weight += sample.cpu_ms;
+                if learning
+                    && let Some(probe) = c
+                        .probes
+                        .iter_mut()
+                        .rev()
+                        .find(|(p, paired)| !paired && p.same_size(&sample))
+                {
+                    probe.1 = true;
+                    let ratio = probe.0.cost() / sample.cost();
+                    c.after_safe.push(ratio);
+                }
+                push_bounded(&mut c.normal, sample);
+                if learning && self.decide(entry, code_hash, function, false, now) {
+                    return;
+                }
             }
             (TierMode::Safe, Phase::Learning) if ticket.is_probe() => {
                 let c = &mut entry.classes[class];
-                c.safe.push(cost);
-                c.weight += sample.cpu_ms;
-                let deciding = entry.deciding();
-                let c = &entry.classes[deciding];
-                let decided = match c.normal.median() {
-                    Some(normal) if class == deciding => {
-                        if c.safe.len() == 1 && cost > t.abort_ratio * normal {
-                            Some((Phase::Normal(NormalReason::SafeNotFaster), normal))
-                        } else if c.safe.len() >= t.samples && c.normal.len() >= t.samples {
-                            let safe = c.safe.median().unwrap_or(f64::INFINITY);
-                            Some(if safe <= t.win_ratio * normal {
-                                (Phase::Safe, normal)
-                            } else {
-                                (Phase::Normal(NormalReason::SafeNotFaster), normal)
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let decided = decided.or_else(|| {
-                    (entry.probes >= t.max_probes).then(|| {
-                        (
-                            Phase::Normal(NormalReason::Inconclusive),
-                            c.normal.median().unwrap_or(0.0),
-                        )
-                    })
-                });
-                if let Some((phase, normal)) = decided {
-                    entry.learned = Some(Learned {
-                        class: deciding,
-                        normal,
-                        safe: entry.classes[deciding].safe.median().unwrap_or(f64::NAN),
-                        at: now,
-                    });
-                    entry.phase = phase;
-                    entry.probe = None;
-                    entry.safe_runs = 0;
-                    entry.classes[deciding].safe = Window::default();
-                    if phase == Phase::Safe {
-                        self.stats.decided_safe.fetch_add(1, Ordering::Relaxed);
-                        log(entry, "Safe");
-                    } else {
-                        self.stats.decided_normal.fetch_add(1, Ordering::Relaxed);
-                        log(entry, "Normal");
-                    }
+                c.safe.push(sample.cost());
+                if let Some(n) = c.matching(&sample) {
+                    let ratio = sample.cost() / n.cost();
+                    c.after_normal.push(ratio);
+                }
+                push_bounded(&mut c.probes, (sample, false));
+                if self.decide(entry, code_hash, function, true, now) {
+                    return;
                 }
             }
             (TierMode::Safe, Phase::Safe) => {
                 entry.safe_runs += 1;
                 let Some(learned) = &entry.learned else {
-                    return billed;
+                    return;
                 };
-                if class != learned.class {
-                    return billed;
-                }
-                let c = &mut entry.classes[class];
-                c.safe.push(cost);
-                let recent = c.safe.median().unwrap_or(0.0);
-                if c.safe.len() >= t.samples
-                    && recent > t.drift_ratio * learned.safe
-                    && entry.safe_runs >= t.drift_runs
-                    && now.duration_since(learned.at) >= t.drift_interval
+                if class == learned.class
+                    && let Some(learned_safe) = learned.safe
                 {
-                    eprintln!(
-                        "funrun-sandbox: adaptive-safe {} {function}: Safe drifted ({} -> {}), learning again",
-                        short(code_hash),
-                        fmt_cost(Some(learned.safe)),
-                        fmt_cost(Some(recent)),
-                    );
-                    entry.relearn();
-                    self.stats.relearns.fetch_add(1, Ordering::Relaxed);
+                    let at = learned.at;
+                    let c = &mut entry.classes[class];
+                    c.safe.push(sample.cost());
+                    let recent = c.safe.median().unwrap_or(0.0);
+                    if c.safe.len() >= t.samples
+                        && recent > t.drift_ratio * learned_safe
+                        && entry.safe_runs >= t.drift_runs
+                        && now.duration_since(at) >= t.drift_interval
+                    {
+                        eprintln!(
+                            "funrun-sandbox: adaptive-safe {} {function}: Safe drifted ({} -> {}), learning again",
+                            short(code_hash),
+                            fmt(Some(learned_safe)),
+                            fmt(Some(recent)),
+                        );
+                        entry.relearn(false);
+                        self.stats.relearns.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                 }
             }
             // A late sample from an earlier phase: not used.
             _ => {}
         }
-        billed
+        // Decided on one class, the other one now has the most CPU.
+        if let Some(learned) = &entry.learned
+            && entry.phase != Phase::Normal(NormalReason::SafeHitLimit)
+            && learned.class != entry.deciding()
+            && entry.class_switches < MAX_CLASS_SWITCHES
+        {
+            entry.class_switches += 1;
+            entry.relearn(true);
+            self.stats.relearns.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "funrun-sandbox: adaptive-safe {} {function}: executions {} history now take the most CPU, learning again",
+                short(code_hash),
+                if entry.deciding() == 1 {
+                    "reading"
+                } else {
+                    "not reading"
+                },
+            );
+        }
+    }
+
+    /// After a new pair or probe in learning: decides when it can (`true`).
+    fn decide(
+        &self,
+        entry: &mut Entry,
+        code_hash: &str,
+        function: &str,
+        probe: bool,
+        now: Instant,
+    ) -> bool {
+        let t = &self.tuning;
+        let deciding = entry.deciding();
+        let c = &entry.classes[deciding];
+        let phase = if c.pairs() >= 2 && c.all_above(t.abort_ratio) {
+            Phase::Normal(NormalReason::SafeNotFaster)
+        } else if let Some(ratio) = c.ratio(t.samples) {
+            if ratio <= t.win_ratio {
+                Phase::Safe
+            } else {
+                Phase::Normal(NormalReason::SafeNotFaster)
+            }
+        } else if probe && entry.probes >= t.max_probes {
+            Phase::Normal(NormalReason::Inconclusive)
+        } else {
+            return false;
+        };
+        entry.learned = Some(Learned {
+            class: deciding,
+            ratio: c.ratio(1),
+            safe: c.safe.median(),
+            at: now,
+        });
+        entry.phase = phase;
+        entry.probe = None;
+        entry.safe_runs = 0;
+        entry.classes[deciding].safe = Window::default();
+        if phase == Phase::Safe {
+            self.stats.decided_safe.fetch_add(1, Ordering::Relaxed);
+            log(entry, code_hash, function, "Safe");
+        } else {
+            self.stats.decided_normal.fetch_add(1, Ordering::Relaxed);
+            log(entry, code_hash, function, "Normal");
+        }
+        true
     }
 
     /// Every key, for tests, benches and logs.
@@ -752,13 +925,12 @@ impl AdaptiveSafe {
                     function: f.clone(),
                     phase: e.phase,
                     reads: class == 1,
-                    normal_cost: c.normal.median(),
-                    safe_cost: c.safe.median(),
+                    normal_cost: c.normal_cost(),
+                    safe_cost: e.learned.as_ref().and_then(|l| l.safe).or(c.safe.median()),
                     normal_samples: c.normal.len(),
-                    safe_samples: c.safe.len(),
+                    pairs: c.pairs(),
                     probes: e.probes,
-                    learned_normal: e.learned.as_ref().map(|l| l.normal),
-                    learned_safe: e.learned.as_ref().map(|l| l.safe),
+                    learned_ratio: e.learned.as_ref().and_then(|l| l.ratio),
                 }
             })
             .collect();
@@ -791,6 +963,14 @@ mod tests {
             cpu_ms,
             wall_ms: cpu_ms + 1.0,
             read_bytes: 0,
+            input_bytes: 100,
+        }
+    }
+
+    fn reads(cpu_ms: f64, read_bytes: u64) -> Sample {
+        Sample {
+            read_bytes,
+            ..sample(cpu_ms)
         }
     }
 
@@ -811,7 +991,7 @@ mod tests {
     }
 
     fn learn(a: &AdaptiveSafe, f: &str, normal: f64, safe: f64, now: Instant) -> Vec<Ticket> {
-        (0..12)
+        (0..60)
             .map(|_| {
                 run(
                     a,
@@ -822,6 +1002,18 @@ mod tests {
                 .0
             })
             .collect()
+    }
+
+    /// Begins executions (not reported: Normal ones leave nothing behind)
+    /// until one is a probe.
+    fn next_probe(a: &AdaptiveSafe, f: &str, bounds: ExecBounds, now: Instant) -> Ticket {
+        for _ in 0..64 {
+            let t = a.begin_at("h", f, bounds, now);
+            if t.is_probe() {
+                return t;
+            }
+        }
+        panic!("no probe");
     }
 
     #[test]
@@ -856,22 +1048,48 @@ mod tests {
     }
 
     #[test]
-    fn needs_three_samples_of_each_and_learns_safe() {
+    fn needs_three_pairs_of_each_order_and_learns_safe() {
         let a = on();
         let now = Instant::now();
         let tickets = learn(&a, "scan", 100.0, 80.0, now);
-        // Warm-up + 3 Normal samples, then 3 probes, then Safe.
-        let modes: Vec<_> = tickets.iter().map(|t| t.mode).collect();
-        assert_eq!(&modes[..4], &[TierMode::Normal; 4]);
-        assert!(tickets[4..7].iter().all(|t| t.is_probe()));
+        // Warm-up + 3 Normal samples first.
+        assert!(tickets[..4].iter().all(|t| *t == Ticket::NORMAL));
+        // Never two probes in a row.
+        assert!(
+            tickets
+                .windows(2)
+                .all(|w| !(w[0].is_probe() && w[1].is_probe()))
+        );
+        let decided = tickets.iter().position(|t| *t == Ticket::SAFE).unwrap();
+        assert!(tickets[decided..].iter().all(|t| *t == Ticket::SAFE));
+        let probes = TieringStats::get(&a.stats.probes);
+        assert!((3..=6).contains(&probes), "{probes}");
         assert_eq!(a.phase("h", "scan"), Some(Phase::Safe));
-        assert!(tickets[7..].iter().all(|t| *t == Ticket::SAFE));
-        assert_eq!(TieringStats::get(&a.stats.probes), 3);
+        let view = &a.snapshot()[0];
+        assert!((view.learned_ratio.unwrap() - 0.8).abs() < 1e-12);
+        assert_eq!(view.safe_cost, Some(80.0));
+    }
+
+    /// A cost that falls on each repetition of the same work (warm caches)
+    /// does not make Safe look faster: the two orders of pairs cancel it.
+    #[test]
+    fn order_effects_cancel_out() {
+        let a = on();
+        let now = Instant::now();
+        let mut runs = 0u32;
+        for _ in 0..80 {
+            // Each run of the same work 1 % cheaper than the one before,
+            // Safe exactly as fast as Normal.
+            runs += 1;
+            run(&a, "f", |_| 100.0 * 0.99f64.powi(runs as i32), now);
+        }
         let view = &a.snapshot()[0];
         assert_eq!(
-            (view.learned_normal, view.learned_safe),
-            (Some(100.0), Some(80.0))
+            view.phase,
+            Phase::Normal(NormalReason::SafeNotFaster),
+            "{view:?}"
         );
+        assert!((view.learned_ratio.unwrap() - 1.0).abs() < 0.01, "{view:?}");
     }
 
     #[test]
@@ -892,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn far_slower_first_probe_ends_learning() {
+    fn far_slower_first_pairs_end_learning() {
         let a = on();
         let now = Instant::now();
         learn(&a, "backtest", 100.0, 160.0, now);
@@ -903,30 +1121,57 @@ mod tests {
         assert_eq!(TieringStats::get(&a.stats.probes), 1);
     }
 
+    /// Different wallets: a probe is compared with the same wallet only.
     #[test]
-    fn probes_are_billed_at_most_the_normal_median() {
+    fn pairs_are_of_the_same_size() {
+        let a = on();
+        let now = Instant::now();
+        // Wallet w reads w MiB; Normal costs 100 ms/MiB on small wallets and
+        // 20 on big ones; Safe is 10 % slower on each.
+        let cost = |w: u64, m: TierMode| {
+            let base = if w < 3 { 100.0 } else { 20.0 };
+            base * w as f64 * if m == TierMode::Safe { 1.1 } else { 1.0 }
+        };
+        for _ in 0..12 {
+            for w in 1..=5u64 {
+                let t = a.begin_at("h", "backtest", BOUNDS, now);
+                let s = reads(cost(w, t.mode), w * MIB);
+                let billed = a.record_at("h", "backtest", t, Ended::Ok, s, now);
+                assert!(billed <= cost(w, TierMode::Normal) + 1e-9);
+            }
+        }
+        let view = &a.snapshot()[0];
+        assert_eq!(
+            view.phase,
+            Phase::Normal(NormalReason::SafeNotFaster),
+            "{view:?}"
+        );
+        assert!((view.learned_ratio.unwrap() - 1.1).abs() < 1e-9, "{view:?}");
+    }
+
+    #[test]
+    fn probes_are_billed_at_most_what_normal_costs() {
         let a = on();
         let now = Instant::now();
         let mut probes = 0;
-        for _ in 0..12 {
+        for _ in 0..40 {
             let (t, billed) = run(
                 &a,
                 "slow",
                 |m| if m == TierMode::Safe { 120.0 } else { 100.0 },
                 now,
             );
-            if t.is_probe() {
-                probes += 1;
-                assert_eq!(billed, 100.0);
-            } else {
-                assert_eq!(billed, 100.0);
-            }
+            probes += u64::from(t.is_probe());
+            assert_eq!(billed, 100.0);
         }
-        assert_eq!(probes, 3);
-        assert_eq!(TieringStats::get(&a.stats.probe_unbilled_us), 60_000);
+        assert!(probes >= 3);
+        assert_eq!(
+            TieringStats::get(&a.stats.probe_unbilled_us),
+            probes * 20_000
+        );
         // Faster probes are billed as measured.
         let a = on();
-        for _ in 0..12 {
+        for _ in 0..40 {
             let (t, billed) = run(
                 &a,
                 "fast",
@@ -942,6 +1187,17 @@ mod tests {
                 }
             );
         }
+        // A probe of a size never seen: the class's cheapest cost at its size.
+        let a = on();
+        for cpu in [100.0, 100.0, 130.0, 100.0] {
+            let t = a.begin_at("h", "scan", BOUNDS, now);
+            a.record_at("h", "scan", t, Ended::Ok, reads(cpu, MIB), now);
+        }
+        let t = next_probe(&a, "scan", BOUNDS, now);
+        assert_eq!(
+            a.record_at("h", "scan", t, Ended::Ok, reads(500.0, 4 * MIB), now),
+            400.0
+        );
     }
 
     #[test]
@@ -953,27 +1209,28 @@ mod tests {
             wall_ms: 60_000,
             max_duration_ms: 60_000,
         };
-        let tight = bounds(100);
-        for _ in 0..10 {
-            let t = a.begin_at("h", "big", tight, now);
+        for _ in 0..20 {
+            let t = a.begin_at("h", "big", bounds(100), now);
             assert_eq!(t, Ticket::NORMAL);
             a.record_at("h", "big", t, Ended::Ok, sample(70.0), now);
         }
         // Below 50 % of the CPU limit: probed...
-        let tight = bounds(141);
-        let t = a.begin_at("h", "big", tight, now);
-        assert!(t.is_probe());
+        let t = next_probe(&a, "big", bounds(141), now);
         a.record_at("h", "big", t, Ended::Failed, sample(1.0), now);
-        // ...but one slow Normal sample (76 ms >= 75) is enough to hold back.
+        // ...but one slow Normal sample (76 ms >= 70.5) is enough to hold back.
         a.record_at("h", "big", Ticket::NORMAL, Ended::Ok, sample(76.0), now);
-        assert_eq!(a.begin_at("h", "big", tight, now), Ticket::NORMAL);
+        for _ in 0..20 {
+            assert_eq!(a.begin_at("h", "big", bounds(141), now), Ticket::NORMAL);
+        }
         let wall_tight = ExecBounds {
             cpu_ms: 10_000,
             wall_ms: 150,
             max_duration_ms: 150,
         };
-        assert_eq!(a.begin_at("h", "big", wall_tight, now), Ticket::NORMAL);
-        assert!(a.begin_at("h", "big", BOUNDS, now).is_probe());
+        for _ in 0..20 {
+            assert_eq!(a.begin_at("h", "big", wall_tight, now), Ticket::NORMAL);
+        }
+        next_probe(&a, "big", BOUNDS, now);
     }
 
     #[test]
@@ -983,25 +1240,29 @@ mod tests {
         for _ in 0..4 {
             run(&a, "f", |_| 50.0, now);
         }
-        let p1 = a.begin_at("h", "f", BOUNDS, now);
-        assert!(p1.is_probe());
+        let p1 = next_probe(&a, "f", BOUNDS, now);
         // Others run Normal while it is in flight.
-        let n = a.begin_at("h", "f", BOUNDS, now);
-        assert_eq!(n, Ticket::NORMAL);
-        a.record_at("h", "f", n, Ended::Ok, sample(50.0), now);
+        for _ in 0..20 {
+            let n = a.begin_at("h", "f", BOUNDS, now);
+            assert_eq!(n, Ticket::NORMAL);
+            a.record_at("h", "f", n, Ended::Ok, sample(50.0), now);
+        }
         // Its worker never reports: after its longest duration, a new probe.
         let later = now + Duration::from_millis(BOUNDS.max_duration_ms) + Duration::from_secs(29);
-        assert_eq!(a.begin_at("h", "f", BOUNDS, later), Ticket::NORMAL);
+        for _ in 0..20 {
+            assert_eq!(a.begin_at("h", "f", BOUNDS, later), Ticket::NORMAL);
+        }
         let later = later + Duration::from_secs(2);
-        let p2 = a.begin_at("h", "f", BOUNDS, later);
-        assert!(p2.is_probe());
+        let p2 = next_probe(&a, "f", BOUNDS, later);
         assert_ne!(p1, p2);
         assert_eq!(TieringStats::get(&a.stats.probe_timeouts), 1);
         // The late report of the lost probe does not clear the new one.
         a.record_at("h", "f", p1, Ended::Ok, sample(40.0), later);
-        assert_eq!(a.begin_at("h", "f", BOUNDS, later), Ticket::NORMAL);
+        for _ in 0..20 {
+            assert_eq!(a.begin_at("h", "f", BOUNDS, later), Ticket::NORMAL);
+        }
         a.record_at("h", "f", p2, Ended::Ok, sample(40.0), later);
-        assert!(a.begin_at("h", "f", BOUNDS, later).is_probe());
+        next_probe(&a, "f", BOUNDS, later);
     }
 
     #[test]
@@ -1011,7 +1272,7 @@ mod tests {
         for _ in 0..4 {
             run(&a, "f", |_| 50.0, now);
         }
-        let p = a.begin_at("h", "f", BOUNDS, now);
+        let p = next_probe(&a, "f", BOUNDS, now);
         let billed = a.record_at("h", "f", p, Ended::Limit, sample(10_000.0), now);
         assert_eq!(billed, 50.0);
         assert_eq!(
@@ -1022,10 +1283,10 @@ mod tests {
         for _ in 0..4 {
             run(&a, "g", |_| 50.0, now);
         }
-        let p = a.begin_at("h", "g", BOUNDS, now);
+        let p = next_probe(&a, "g", BOUNDS, now);
         a.record_at("h", "g", p, Ended::Failed, sample(1.0), now);
         assert_eq!(a.phase("h", "g"), Some(Phase::Learning));
-        assert!(a.begin_at("h", "g", BOUNDS, now).is_probe());
+        next_probe(&a, "g", BOUNDS, now);
     }
 
     #[test]
@@ -1052,9 +1313,8 @@ mod tests {
         assert_eq!(TieringStats::get(&a.stats.relearns), 1);
         // Learning again: Normal first (no warm-up again), then probes.
         let tickets = learn(&a, "f", 100.0, 120.0, late);
-        let modes: Vec<_> = tickets[..3].iter().map(|t| t.mode).collect();
-        assert_eq!(modes, [TierMode::Normal; 3]);
-        assert!(tickets[3].is_probe());
+        assert!(tickets[..3].iter().all(|t| *t == Ticket::NORMAL));
+        assert!(tickets.iter().any(|t| t.is_probe()));
         assert_eq!(
             a.phase("h", "f"),
             Some(Phase::Normal(NormalReason::SafeNotFaster))
@@ -1076,53 +1336,51 @@ mod tests {
         assert_eq!(a.begin_at("h", "f", BOUNDS, now), Ticket::NORMAL);
     }
 
-    /// A worker that polls often (no reads, ~10 ms, neutral) and sometimes
-    /// scans (reads, seconds): the scans decide.
+    /// A worker that polls (no reads, ~10 ms, neutral) long before it scans
+    /// (reads, seconds, Safe faster): learned Normal on the polls, then
+    /// again on the scans once they take the most CPU.
     #[test]
     fn the_class_with_the_most_cpu_decides() {
         let a = on();
         let now = Instant::now();
-        let mut billed_scans = Vec::new();
-        for i in 0..200 {
+        let exec = |scan: bool| {
             let t = a.begin_at("h", "onWorker", BOUNDS, now);
-            let scan = i % 5 == 4;
             let s = match (scan, t.mode) {
                 (false, TierMode::Normal) => sample(10.0),
                 (false, TierMode::Safe) => sample(10.2),
                 // 2 MiB at 1000 ms/MiB Normal, 860 Safe.
-                (true, TierMode::Normal) => Sample {
-                    cpu_ms: 2000.0,
-                    wall_ms: 2100.0,
-                    read_bytes: 2 * MIB,
-                },
-                (true, TierMode::Safe) => Sample {
-                    cpu_ms: 1720.0,
-                    wall_ms: 1800.0,
-                    read_bytes: 2 * MIB,
-                },
+                (true, TierMode::Normal) => reads(2000.0, 2 * MIB),
+                (true, TierMode::Safe) => reads(1720.0, 2 * MIB),
             };
             let billed = a.record_at("h", "onWorker", t, Ended::Ok, s, now);
-            if t.is_probe() && !scan {
-                assert_eq!(
-                    billed, 10.0,
-                    "a slower idle probe is billed its Normal median"
-                );
+            if t.is_probe() {
+                assert!(billed <= if scan { 2000.0 } else { 10.0 });
             }
-            if scan {
-                billed_scans.push(billed);
-            }
+        };
+        for _ in 0..60 {
+            exec(false);
         }
-        assert_eq!(a.phase("h", "onWorker"), Some(Phase::Safe));
+        assert_eq!(
+            a.phase("h", "onWorker"),
+            Some(Phase::Normal(NormalReason::SafeNotFaster))
+        );
+        for i in 0..200 {
+            exec(i % 3 == 0);
+        }
+        assert_eq!(
+            a.phase("h", "onWorker"),
+            Some(Phase::Safe),
+            "{:?}",
+            a.snapshot()
+        );
         let view = &a.snapshot()[0];
         assert!(view.reads);
-        assert_eq!(view.learned_normal, Some(1000.0));
-        assert_eq!(view.learned_safe, Some(860.0));
-        assert!(TieringStats::get(&a.stats.probes) <= Tuning::default().max_probes as u64);
-        assert!(billed_scans.iter().all(|b| *b <= 2000.0));
+        assert!((view.learned_ratio.unwrap() - 0.86).abs() < 1e-9);
+        assert_eq!(TieringStats::get(&a.stats.relearns), 1);
     }
 
     #[test]
-    fn probes_without_enough_samples_give_up() {
+    fn probes_without_enough_pairs_give_up() {
         let a = AdaptiveSafe::new(
             true,
             Tuning {
@@ -1131,20 +1389,12 @@ mod tests {
             },
         );
         let now = Instant::now();
-        // Normal: heavy no-read runs; probes keep landing in the read class.
-        for _ in 0..4 {
-            run(&a, "f", |_| 50.0, now);
-        }
-        for _ in 0..10 {
+        // Every execution has another size: no pair.
+        for i in 0..80u64 {
             let t = a.begin_at("h", "f", BOUNDS, now);
-            let s = if t.is_probe() {
-                Sample {
-                    cpu_ms: 5.0,
-                    wall_ms: 6.0,
-                    read_bytes: MIB,
-                }
-            } else {
-                sample(50.0)
+            let s = Sample {
+                input_bytes: 100 + i * 50,
+                ..sample(50.0)
             };
             a.record_at("h", "f", t, Ended::Ok, s, now);
         }
@@ -1215,6 +1465,6 @@ mod tests {
         }
         assert_eq!(max.load(Ordering::SeqCst), 1);
         assert_eq!(a.phase("h", "f"), Some(Phase::Safe));
-        assert_eq!(TieringStats::get(&a.stats.probes), 3);
+        assert!(TieringStats::get(&a.stats.probes) <= Tuning::default().max_probes as u64);
     }
 }
