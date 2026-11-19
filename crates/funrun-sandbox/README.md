@@ -187,17 +187,17 @@ Measured 2026-11-19 (`taskset -c 2-5`, CPU pressure ≤ 20 % before each run,
 
 | Workload | today | feature | |
 | --- | --- | --- | --- |
-| real prod `swr-pipeline` replay, total CPU after learning (4 rounds) | 54.2 s | 45.9 s (learned Safe in 2 rounds: −9 % and −18 %; 1 still learning, 1 learned Normal) | −15 % (median, billed) |
+| real prod `swr-pipeline` replay, total CPU billed (3 rounds) | after learning 54.1 s, learning 53.9 s | after 50.8 s (learned Safe in 2 rounds: −12 %, −14 %; 1 learned Normal), learning 55.2 s | −6 % after (median); learning +2.4 % |
 | real prod `zyrkv2` replay (analyze, backtest, reality, paper), total after learning | 57.3 s | 57.3 s (Normal, but `backtest` Safe in 1 round: 21.6 s against 23.3–23.6) | learning: −1.6 % |
 | `examples/adaptive_safe_bench.rs` `osr_scan` (scan of `bench/build-fresh.mjs`), 16 rounds | 51.7 ms, peak RSS 167–187 MiB | 45.0 ms, peak RSS 166–187 MiB (Safe) | −12 %, RSS = |
 | 300 functions × 1000 calls / 50 × 3000 / hybrid / `poly_deopt` / long object loop | 20.3 / 6.28 / 54.3 / 7.19 / 44.6 ms | 20.3 / 6.15 / 53.7 / 7.04 / 43.5 ms (all Normal) | noise |
 | tiny handler | 0.50 ms | 0.49 ms (never probed) | noise |
 | `rss8` (8 streams, recycling on): CPU per execution / peak RSS | 9.19 ms / 987 MiB | 9.22 ms / 987 MiB | = |
 
-Sandbox peak RSS in the replays: swr 892 → 911 MiB (medians; ranges 885–955 and 897–923), zyrkv2 −5 %. The Normal
-copy is dropped while every key of a bundle runs Safe, and copies are synced after
-`Finished` so the next execution stays on its isolate (`osr_scan` peak RSS = today).
-Billed CPU while learning is at most the pre-probing cost; `rss8` was measured before the review fixes.
+Sandbox peak RSS in the replays: swr 878 → 893 MiB (medians of 3; ranges 868–932 and 851–937), zyrkv2 −5 %. The Normal
+copy is always kept; Safe copies are synced after `Finished` so the next execution stays on
+its isolate (`osr_scan`, 6 rounds: peak RSS 178 → 167 MiB medians, bimodal 165/185 in both modes).
+Billing is the CPU used: learning costs +8 ms (300 functions × 1000 calls), +15 ms (hybrid) once per key; `rss8` was measured before the review fixes.
 
 ## Limits and codes
 
