@@ -224,6 +224,23 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_price_usd.push(batch.quote_price_usd[i]);
         out.usd_value.push(batch.usd_value[i]);
     }
+    // `signalFlags` when the read names it: the test batch's own, else
+    // `unchecked` (an in-memory hour has no signals file).
+    if request
+        .columns
+        .is_some_and(|c| c & funrun_proto::columns::column::SIGNAL_FLAGS != 0)
+    {
+        out.signal_flags = keep
+            .iter()
+            .map(|&i| {
+                batch
+                    .signal_flags
+                    .get(i)
+                    .copied()
+                    .unwrap_or(funrun_proto::columns::signal_flags::UNCHECKED)
+            })
+            .collect();
+    }
     if let (true, Some(m)) = (request.reads_market(), &batch.market) {
         let mut o = MarketColumns::with_capacity(keep.len());
         // Only when the read names them (`column::MARKET_SIGNED`); a test
@@ -415,6 +432,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .map(|i| if i + 1 == rows { 16 } else { 1 | 8 })
                 .collect(),
         }),
+        signal_flags: Vec::new(),
         columns: None,
     }
 }

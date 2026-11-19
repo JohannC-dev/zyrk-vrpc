@@ -4,6 +4,7 @@
 //! - [`compute`]: `ctx.compute` plans, run natively by the history reader.
 //! - [`ipc`]: messages between the orchestrator (`funrun`) and an account sandbox.
 //! - [`limits`]: the limits every component enforces.
+//! - [`snapshots`]: `ctx.data.tokenSnapshots` / `creatorHistory` queries.
 //! - [`b64`]: base64 of binary storage values in IPC frames.
 //!
 //! Changing a type here changes the contract of every thread: do it in the
@@ -13,3 +14,4 @@ pub mod columns;
 pub mod compute;
 pub mod ipc;
 pub mod limits;
+pub mod snapshots;

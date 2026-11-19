@@ -16,6 +16,9 @@
  * compute/<sha256>.json  the answer of ctx.compute(plan) and its plan
  *                        (`zyrk export --compute`; the hash of the plan's
  *                        canonical JSON)
+ * snapshots/<sha256>.json  the answer of ctx.data.tokenSnapshots(query)
+ *                        (creatorHistory: the query with its `creator`)
+ *                        and its query (`zyrk export --snapshots`)
  * errors/totals/..., errors/info/..., errors/volume/...
  *                        the error a call answered instead (same names:
  *                        `{ error: { kind, code, message }, retryAfterMs }`,
@@ -165,7 +168,9 @@ const holds = (have: ReadSpec, want: ReadSpec) =>
     ? (have.withMarket ||
         !(want.columns ?? []).some((c) => c.startsWith("market."))) &&
       // Only in exports that named them.
-      !(want.columns ?? []).some((c) => SIGNED_COLUMN_NAMES.includes(c))
+      !(want.columns ?? []).some(
+        (c) => SIGNED_COLUMN_NAMES.includes(c) || c === "signalFlags",
+      )
     : want.columns !== undefined &&
       want.columns.every((c) => have.columns!.includes(c));
 
@@ -437,6 +442,11 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
         throw new Error(`column ${name} missing from the export`);
       next[name] = typed(name, cols[name]);
     }
+  if (has("signalFlags")) {
+    if (b.signalFlags === undefined)
+      throw new Error("column signalFlags missing from the export");
+    next.signalFlags = b.signalFlags;
+  }
   if (b.signatures) next.signatures = b.signatures;
   if (marketNames.length > 0) {
     if (m)
@@ -809,6 +819,23 @@ export class LocalData {
     return this.#failure(
       join("compute", `${computeName(plan)}.json`),
       "zyrk export --compute '<plan>'",
+    );
+  }
+
+  /** The answer `ctx.data.tokenSnapshots(query)` gave at export. */
+  snapshotsResult(query: unknown): Json | undefined {
+    const saved = this.#json(
+      join(this.dir, "snapshots", `${computeName(query)}.json`),
+      "zyrk export --snapshots '<query>'",
+    ) as { result: Json } | undefined;
+    return saved?.result;
+  }
+
+  /** The error `ctx.data.tokenSnapshots(query)` answered at export. */
+  snapshotsFailure(query: unknown): ReadFailure | undefined {
+    return this.#failure(
+      join("snapshots", `${computeName(query)}.json`),
+      "zyrk export --snapshots '<query>'",
     );
   }
 

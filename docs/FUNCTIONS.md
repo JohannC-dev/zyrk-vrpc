@@ -199,6 +199,8 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
 | `ctx.data.tokenInfo(mint)`                        | même JSON que `/v1/tokens/{mint}/info` : métadonnées et création, sans volumes             |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
+| `ctx.data.tokenSnapshots(q)`                      | état de chaque token à des âges fixes depuis sa création, pré-calculé ([Instantanés](#instantanés-de-tokens-tokensnapshots-creatorhistory)) |
+| `ctx.data.creatorHistory(wallet, o?)`             | les tokens créés par un wallet et ce qu'ils sont devenus (mêmes colonnes)                   |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
 | `ctx.storage.short` / `.long` / `.durable`        | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
 | `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
@@ -289,6 +291,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
 | `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
+| `signalFlags?`                                      | `Uint8Array`                 | seulement si `columns` nomme `"signalFlags"` : signaux de manipulation (`SignalFlag`, voir « Signaux de manipulation ») |
 
 ### Couverture et rétention
 
@@ -323,7 +326,8 @@ rien ne change.
 - **Colonnes rapides.** `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
   `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
   `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
-  déjà décodées pour chaque heure scellée. Une lecture `tokenTrades` qui ne
+  déjà décodées pour chaque heure scellée (`signalFlags`, joint à toute
+  lecture, ne change rien à cette règle). Une lecture `tokenTrades` qui ne
   demande **que** celles-là, sans option `with*`, est servie depuis elles :
   mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
   `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
@@ -845,6 +849,125 @@ Le plus long vu sur une heure réelle : 32, 13 et 172 octets. Les heures
 scellées avant cette version n'en ont pas, sauf après
 `history2 names-from-archives` (voir DEPLOY.md).
 
+### Signaux de manipulation (`signalFlags`)
+
+Le service marque les trades dont le gain n'était **pas atteignable** par un
+trader extérieur, pour qu'une stratégie les écarte sans recoder les règles.
+Trois règles, calculées par le service pour chaque heure scellée
+(`history_columns::signals`). Un trade peut avoir plusieurs bits.
+
+| Bit (`SignalFlag`) | Valeur | Règle |
+| --- | ---: | --- |
+| `reserveJump` | 1 | la ligne du fournisseur du trade multiplie par **5 ou plus** la réserve SOL (quote) effective de son pool |
+| `bundle` | 2 | un achat **dans le slot de création** d'un token dont le lancement est groupé : au moins **3 wallets autres que le créateur** y achètent, ensemble au moins **5 % de l'offre** (10⁹ tokens) ; tous les achats de ce slot sont marqués, celui du créateur compris |
+| `wash` | 4 | une jambe d'un **aller-retour** d'un wallet sur le token : un achat et une vente du même wallet à **2 slots** au plus d'écart, quantités de tokens à **5 %** près ; marqué si l'aller-retour est dans **une seule transaction** (même ligne), ou s'il se **répète** (au moins 6 jambes, soit 3 allers-retours, du wallet sur le token à 30 minutes au plus du trade) |
+| `unchecked` | 128 | pas de signaux pour l'heure de ce trade (voir plus bas) : les autres bits valent 0 et ne disent rien |
+
+**Règle 1, la réserve « effective ».** C'est celle que le prix suit,
+avant et après la ligne du trade (plusieurs opérations dans une ligne : la
+ligne entière ; flux = + quote des achats, − quote des ventes) :
+
+- courbe pump.fun : `virtualQuoteReserve` (réserve virtuelle, le SOL réel
+  compris : le produit constant de la courbe l'utilise), après la ligne ;
+  avant = après − flux. La réserve virtuelle démarre à 30 SOL et la courbe
+  s'arrête vers 115 : un ×5 n'y arrive presque jamais (13 trades sur 24 h,
+  des courbes à petites réserves virtuelles). La réserve **réelle**
+  (`quoteReserve`, 0 au départ) n'a pas de sens ici : le premier achat la
+  multiplierait à l'infini ;
+- pool PumpSwap inversé (`invertedPool`, SOL en base) : `quoteReserve` après
+  la ligne (aucune part virtuelle côté SOL) ; avant = après − flux ;
+- autre pool PumpSwap : avant = `quoteReserve` − flux +
+  `virtualQuoteReserveSigned` (la part virtuelle, valeur d'avant le trade,
+  peut être négative) ; après = avant + flux (frais ignorés : < 1,25 %,
+  sans effet sur un seuil ×5).
+
+Réserve inconnue ou nulle avant : pas de marque. Un ×5 de la réserve SOL sur
+un produit constant multiplie le prix par 25 : c'est un pool presque vide
+(la plupart du temps un pool inversé créé hors pump avec quelques lamports),
+ou une ligne aberrante du fournisseur.
+
+**Règle 2.** Le slot de création est celui de la ligne `create`. Seul ce
+slot compte : dès le slot suivant, les snipers dominent (sur 24 h, les
+tokens avec au moins un acheteur autre que le créateur passent de 15 900 dans
+le slot de création à 23 000 sur les 5 premiers slots, surtout des tokens
+à un seul acheteur de plus : 2 408 → 7 286). On ne voit que les trades : le financement
+commun des wallets n'est pas vérifié.
+
+**Règle 3.** Une vente rapide unique (un sniper qui revend dans la
+seconde) n'est pas marquée ; les robots de volume (achat et vente dans la
+même transaction, ou en boucle) et les sandwichs répétés le sont.
+
+**Mesuré sur 24 heures réelles** (6–7 novembre, 21 991 879 trades, 45 359
+créations) :
+
+| Règle | Trades marqués | Tokens | Part du volume SOL |
+| --- | ---: | ---: | ---: |
+| `reserveJump` | 2 889 (0,013 %) : 2 716 en pool inversé, 160 PumpSwap, 13 courbe | 1 274 | 1,2 % |
+| `bundle` | 31 763 (0,14 %) | 5 390 lancements (11,9 %) | 0,5 % |
+| `wash` | 502 902 (2,3 %) | 2 863 | 13,4 % |
+
+Exemples : `DKtofLM6…LTopump` (lancé dans la journée, 268 030 trades) : une
+seule transaction achète pour 4 wallets dans le slot de création ;
+`24AdYAZA…UWgpump` : 13 wallets, 32,7 % de l'offre dans ce slot ;
+`xDhEtPtY…QrPopump` : juste après sa migration, une ligne annonce 19 371 SOL
+achetés, la réserve passe d'environ 68 à 19 440 SOL (`reserveJump`).
+`ctx.compute` et les lectures `ctx.data` de 6 000 de ces tokens donnent les
+mêmes marques, trade pour trade (`examples/signals_check.rs`).
+
+**Lire les signaux.**
+
+```ts
+import { SignalFlag } from "@johannc-dev/zyrk";
+const SKIP = SignalFlag.reserveJump | SignalFlag.wash;
+// ctx.data : une colonne de plus, nommée dans `columns`.
+for await (const b of ctx.data.tokenTrades(mint, {
+  sinceMs, untilMs, columns: ["timeMs", "side", "quoteAmount", "tokenAmount", "signalFlags"],
+})) {
+  for (let i = 0; i < b.length; i++) {
+    if (b.signalFlags[i] & SKIP) continue;        // gain inatteignable : écarté
+    if (b.signalFlags[i] & SignalFlag.unchecked) { /* heure pas encore vérifiée */ }
+    // …
+  }
+}
+// ctx.compute : un champ de `where` comme `marketFlags`.
+await ctx.compute({ range: { since, until }, groupBy: ["token"], allowPartial: true,
+  where: { signalFlags: { hasNone: SKIP } },
+  measures: { volume: { sum: "quoteAmount" } }, top: { by: "volume", n: 50 } });
+// Écarter les tokens au lancement groupé : une étape par token sur une
+// fenêtre qui contient leur création.
+await ctx.compute({ range: { since, until }, created: { since, until }, allowPartial: true,
+  with: { launch: { measures: { bundled: { count: true, where: { signalFlags: { hasAny: SignalFlag.bundle } } } } } },
+  where: { "launch.bundled": { eq: 0 } }, groupBy: ["token"],
+  measures: { volume: { sum: "quoteAmount" } } });
+```
+
+**Quand les signaux existent.** Les règles d'une heure regardent aussi ses
+deux voisines (un lancement à cheval sur deux heures, un aller-retour de
+part et d'autre de la frontière) : les marques sont celles de tout
+l'historique, quel que soit le découpage en heures (testé). L'heure `H` est
+donc calculée quand l'heure `H + 1` est **scellée** aussi, par
+`thp2-derived fill` (passe de 60 s) : en pratique 1 à 2 heures après le
+trade. Avant, et pour l'heure ouverte, chaque trade a `unchecked` (128) et
+rien d'autre, dans `ctx.data` comme dans `ctx.compute`. Un trade
+`unchecked` passe `hasNone: SignalFlag.wash` : ajoutez `SignalFlag.unchecked`
+au masque pour n'accepter que des heures vérifiées. Le seul changement d'une
+réponse : `unchecked` remplacé par les vraies marques quand le fichier
+arrive (comme `order.flags` à l'arrivée de `order.t2`).
+
+**Stockage.** Un fichier par heure, `derived/<heure>/signals.t2` : les seuls
+trades marqués, `(ligne, opération, bits)` triés, en deltas LEB128 dans un
+cadre zstd 19, CRC32. Mesuré : 21 Ko par heure (médiane, 26 Ko au plus),
+519 Ko par jour, **≈ 31 Mo à 60 jours**. Construction : ≈ 1,9 s de CPU
+pour lire l'heure (chaque heure lue une fois pour elle et ses voisines) et
+0,5 s pour les règles. Lié aux heures dont il est calculé : son en-tête
+garde la révision et le `content_hash` de l'heure et de ses deux voisines,
+et la version des règles (`signals::RULES`). Utilisé seulement si l'heure est
+la même, si chaque voisine est la même ou a été supprimée depuis (la
+rétention retire la plus ancienne : la suivante garde ses marques), et si une
+voisine absente alors l'est toujours ; sinon `unchecked` et `fill` le
+réécrit. Effacé avec l'heure (`derived/<heure>/`). `thp2-derived
+signals-status DIR` et `signals-build DIR --hours …` pour l'exploitation.
+
 ### Métadonnées d'un token
 
 `tokenTotals` et `tokenInfo` renvoient `metadata` : les **dernières valeurs
@@ -920,6 +1043,184 @@ environ **6 ms de décodage** côté programme, contre environ 1 s en 0.1
 (JSON et QuickJS). Voir `funrun/bench/` pour la mesure et la façon de la
 refaire, y compris à travers le vrai service (`service.mjs`).
 
+## Instantanés de tokens (`tokenSnapshots`, `creatorHistory`)
+
+L'état de **chaque token** figé à des âges fixes depuis sa création :
+**1, 2, 5, 10 et 30 min, 1 h, 1 h 30, 2 h, puis toutes les 30 min** jusqu'à
+la fin du token (son dernier trade), et son **dernier état connu**. Calculé
+une fois par le service pour tout le monde, au lieu que chaque programme le
+recalcule en relisant les trades : « tous les tokens créés sur une journée, à
+5 min » se lit en ≈ 0,14 s au lieu de ≈ 4,4 s de calcul (`ctx.compute`, sans
+les plus gros détenteurs, que `ctx.compute` ne sait pas faire).
+
+```ts
+// Tous les tokens créés hier, à 5 min et à 1 h ; pour ceux morts avant,
+// leur dernier état (kind: "final").
+const r = await ctx.data.tokenSnapshots({
+  created: { sinceMs: day, untilMs: day + 86_400_000 },
+  ages: [300_000, 3_600_000],
+  carry: true,
+});
+for (let i = 0; i < r.length; i++)
+  if (r.columns.ageMs[i] === 300_000 && r.columns.top10Share[i] < 0.3)
+    candidates.push(r.columns.token[i]);
+// Les tokens d'un créateur : un par ligne, leur dernier état.
+const h = await ctx.data.creatorHistory(wallet);
+const rugs = computeRows(h).filter((t) => t.creatorSoldShare >= 0.9);
+```
+
+**Requête** (`tokenSnapshots`) : **une seule** des deux formes `created:
+{sinceMs, untilMs}` (tokens créés dans cette fenêtre, 31 jours au plus) ou
+`mints: [...]` (1 000 au plus) ; `ages` : liste d'âges en ms, chacun un des
+âges ci-dessus (défaut : tous) ; `latest: true` ajoute le dernier état de
+chaque token ; `carry: true` (avec `ages`) donne, à un âge que le token n'a
+pas atteint (son dernier trade est avant), son dernier état (`kind:
+"final"`), dès que cet âge est à plus d'une heure de la fin des heures
+construites. `creatorHistory(wallet, {sinceMs?, untilMs?, ages?, carry?})` :
+les tokens dont `wallet` a **signé** la création (pas `creatorFeeRecipient`,
+voir « Les créations d'un wallet »), créés dans la fenêtre (31 jours au plus ;
+défaut : les 31 jours avant `untilMs`, maintenant par défaut), une ligne par
+token (son dernier état), plus les `ages` demandés.
+
+**Réponse** : la forme d'un résultat de `ctx.compute` (`length`, `keys`,
+`measures`, `columns`, `coverage`, `complete`, `stats`), une ligne par token
+et par âge, triée par création, token, âge (dernier état en dernier) ;
+`computeRows(r)` donne des objets. Colonnes :
+
+| Colonne | Sens |
+| --- | --- |
+| `token`, `createdMs`, `creator` | le mint, l'heure de sa création (sa première ligne `create`), son signataire |
+| `kind`, `ageMs` | `"age"` (état à `ageMs`), `"final"` (`carry` : dernier état, le token n'a pas vécu jusque-là), `"latest"` (dernier état connu, `ageMs` NaN) |
+| `asOfMs` | `createdMs + ageMs` ; pour `latest`, le temps de son dernier trade |
+| `quoteMint`, `quoteDecimals`, `tokenDecimals` | la quote du token (celle de son premier trade) et les décimales des montants |
+| `lastTradeMs` | temps de séquence du dernier trade compté (NaN : aucun) |
+| `buys`, `sells`, `buyers`, `sellers` | achats, ventes, acheteurs et vendeurs distincts, dans la quote du token |
+| `buyQuoteRaw`, `sellQuoteRaw` (`bigint`), `buyVolume`, `sellVolume` | volume acheté et vendu, entier exact et en unités de la quote |
+| `lastPrice`, `athPrice`, `athMs` | prix (`quoteAmount / tokenAmount`) du dernier trade et du plus haut (le premier à ce prix), et son temps |
+| `holders`, `top1Raw`, `top10Raw` (`bigint`), `top1Share`, `top10Share` | wallets à position positive, la plus grosse position et la somme des 10 plus grosses, en tokens bruts et en part d'un milliard de tokens (l'offre d'un token pump.fun) |
+| `creatorBoughtRaw`, `creatorSoldRaw` (`bigint`), `creatorSoldShare`, `creatorFirstSellMs` | tokens achetés et vendus par le créateur, part revendue (vendu / acheté, NaN sans achat), temps de sa première vente |
+| `migratedMs`, `curveEndMs` | temps du premier trade pumpswap (migré), et du dernier trade pump.fun avant lui (la fin de la courbe) ; NaN sinon |
+| `otherQuoteTrades`, `skipped`, `flags` | trades dans une autre quote (comptés seulement dans les positions et le créateur) ; opérations rejetées du token ; bit 1 : une heure de sa vie manque ou a un trou, bit 2 : une position a dépassé 2^61 (bornée, jamais vu) |
+
+**Définition exacte**, vérifiée contre le même calcul refait sur les
+lectures `ctx.data` (`crates/history-columns/tests/token_snap.rs` : ordre
+on-chain qui change l'ordre d'un slot, trades classés dans l'heure voisine,
+deux quotes, courbe puis AMM, opérations rejetées, heure manquante et trou,
+token endormi des heures ; mêmes lignes quand l'état est jeté à chaque
+heure, après redémarrages, après une heure rescellée ;
+`crates/funrun-sandbox/tests/token_snapshots.rs` : le même calcul écrit en
+JavaScript dans le bac à sable). Sur la vraie journée : 6 480 tokens tirés
+au hasard (19 681 lignes) et les 40 plus actifs (jusqu'à 268 000 trades)
+identiques à la référence. Un token est suivi depuis sa **première ligne `create`** (temps
+`C`, heure de fichier `Hc`, créateur = son signataire). Ses trades sont ceux
+d'une lecture simple `tokenTrades` (sans `withEvents`) des heures de fichier
+`≥ Hc`, dans l'ordre de `tokenTrades(mint, { withOrder: true })`, avec le
+**temps de séquence** de `ctx.compute` (le plus grand `timeMs` jusque-là, voir
+[Ordre et temps dans un token](#ordre-et-temps-dans-un-token-règle-de-précision)).
+L'état à l'âge `a` compte les trades de temps de séquence `< C + a` ; il
+existe dès qu'un trade a un temps de séquence `≥ C + a` (le token a vécu
+jusque-là). Le dernier état est celui d'après le dernier trade de la
+dernière heure construite où le token a tradé.
+
+- **Positions** : par wallet, tokens achetés moins vendus **dans les trades**
+  (toutes quotes) ; les pools et la courbe n'en sont pas (ce ne sont jamais
+  des traders). **Les transferts de tokens hors trades ne sont pas vus** :
+  un wallet qui reçoit des tokens par transfert et les vend a une position
+  négative (non comptée), celui qui les envoie garde sa position. Les parts
+  sont donc celles des acheteurs, pas l'état réel des comptes.
+- **Quotes** : volumes, comptes, acheteurs/vendeurs et prix dans la quote du
+  **premier trade** du token (fixée dès sa création, au lieu du `quote:
+  "auto"` de `ctx.compute` qui dépend de toute la fenêtre) ; les autres
+  trades sont dans `otherQuoteTrades`. Filtrez `quoteMint` pour ne garder que
+  SOL.
+- **Migration** : la ligne `migrate` sans trade n'est pas dans les colonnes
+  pré-décodées : `migratedMs` est le premier trade pumpswap, `curveEndMs` le
+  dernier trade de courbe avant lui (en pratique celui qui l'a remplie).
+- **Tokens créés avant la période conservée** (leur `create` n'est plus
+  stocké) : pas d'instantané ; quand la rétention retire l'heure de création
+  d'un token, ses heures construites ensuite n'en ont plus (comme après un
+  redémarrage du service). Un trade classé dans une heure **avant** celle
+  de la création n'est pas compté (jamais vu sur 24 heures réelles).
+
+**Heures couvertes.** Les instantanés sont construits heure scellée par
+heure scellée, dans l'ordre, par un service à part (`thp2-snapshots fill
+--loop 60`, `deploy/rust.compose.yml`), après `order.t2` de l'heure (au plus
+3 h d'attente) et ses colonnes pré-décodées (au plus 20 min). **L'heure
+ouverte n'est pas couverte** : un token de l'heure ouverte n'a que ses âges
+déjà dans des heures construites ; ses âges suivants apparaissent quand leur
+heure l'est (environ une heure après la fin de l'heure, plus si `order.t2`
+tarde). `coverage.snapshotsUntilMs` dit jusqu'où (fin de la dernière heure
+construite), `hoursPending` combien d'heures scellées attendent ; `complete`
+est vrai quand toutes les heures scellées sont construites et que la fenêtre
+`created` finit avant `snapshotsUntilMs`. Pour l'heure ouverte, lisez
+`tokenTrades`.
+
+**Toujours à jour avec les heures.** Chaque fichier est lié à son heure
+(révision, `content_hash`, `order.t2`) **et à toutes les heures d'avant**
+(l'état d'un token à 3 h dépend de tout son passé) : une heure rescellée,
+retirée ou ajoutée, ou dont `order.t2` change de contenu, rend inutilisables
+son fichier et tous les suivants jusqu'à ce qu'ils soient reconstruits (les
+lectures s'arrêtent avant : `snapshotsUntilMs` recule, `complete: false`) ;
+un `order.t2` réécrit à l'identique ne change rien, une heure retirée par la
+rétention (au début) non plus. De même, une lecture qui trouve le fichier
+d'une heure absent ou d'une autre construction (reconstruction en cours)
+s'arrête à cette heure : `snapshotsUntilMs` est son début, `complete: false`,
+et aucune ligne de cette heure ni des suivantes n'est donnée ; relisez plus
+tard pour la suite.
+
+**Coût et limites.** Une lecture lit, par heure construite depuis le début de
+la fenêtre, une table de quelques Ko et seulement les morceaux qui contiennent
+ses tokens et ses âges. Mesuré sur une vraie journée (45 359 créations, 24
+heures, cœurs 2-5, pression CPU ≤ 4 %, médiane de 5) : à 5 min, 16 739 lignes
+en **0,14 s** de CPU ; 6 âges 96 710 lignes 0,24 s ; derniers états 45 359
+lignes 0,19 s ; tous les âges sur 7 heures de créations 83 024 lignes
+0,19 s (+ 15 à 20 ms à froid ; tous les âges d'une journée, 176 086 lignes,
+dépassent la limite : la couper).
+Le même calcul à 5 min par `ctx.compute` (mêmes compteurs sans les
+détenteurs) : 4,4 s de CPU de service, 2,3 s de durée. Un appel compte dans
+les lectures (`readCalls`, `readMs`) et ses colonnes dans les octets lus
+(256 MiB par exécution). Au plus **100 000 lignes** par réponse, comptées
+au fil de la lecture ; avec `latest` ou `carry`, chaque token suivi compte
+pour une (`snapshot_result_limit` : réduire la fenêtre ou les âges) ; au plus
+1 Gio d'instantanés décompressés par appel (≈ 10 s ; une vraie journée en
+fait ≈ 14 Mo : `query_work_limit`) ; 256 âges, 1 000 mints ; requête mal
+formée : `invalid_argument` ; serveur sans instantanés :
+`snapshots_unsupported`. Un appel s'arrête quand l'exécution est arrêtée
+(`cancelled`). Les `mints` cherchent leur création dans les fichiers
+d'instantanés eux-mêmes, d'abord autour de celle que donne `token_info` (1 à
+16 ms l'un), sinon dans toutes les heures (`token_info` n'en donne pas quand
+la première ligne du mint n'est pas son `create`) ; `creatorHistory` lit le
+wallet (comme `walletTrades` avec `withMarket` et `withEvents` : ces octets
+comptent dans les octets lus) puis les fichiers depuis la plus ancienne de
+ses créations.
+
+**En local.** `zyrk export --snapshots '<requête>' --out data` enregistre la
+réponse du service (`POST /v1/functions/snapshots`) ; `zyrk dev` répond avec
+pour la même requête (mêmes clés, dans n'importe quel ordre ; sinon
+`local_data_missing` avec la commande). Pour `creatorHistory(wallet, o)`, la
+requête est `{"creator": wallet, ...o}`. Une requête sans `untilMs` est celle
+du moment de l'export. Le service construit une seule réponse à la fois, dans
+l'ordre d'arrivée : au-delà de 5 s d'attente, `429 export_busy` (réessayer).
+La lecture du wallet d'une requête `creator` est bornée comme dans une
+fonction (256 MiB, `read_limit`) et comptée dans les octets exportés.
+
+**Construction** (exploitation). `thp2-snapshots fill DIR [--loop 60]
+[--idle-hours 6] [--order-wait-min 180] [--cols-wait-min 20]`, `thp2-snapshots
+status DIR`. Fichier `derived/<heure>/snap.t2` (effacé avec l'heure par les
+écrivains, comme `cols.t2`), plus `derived/snap-manifest.t2` (la chaîne des
+heures construites). L'état de chaque token (compteurs et une position par
+wallet, 12 octets) reste **en mémoire** d'une heure à l'autre ; un token sans
+trade depuis 6 h la quitte, et quand il trade de nouveau (ou après un
+redémarrage, ou quand une heure d'avant est reconstruite), son état est
+refait depuis ses propres lectures (`tokenTrades` de sa création à l'heure
+d'avant, lus et appliqués heure par heure) : pas de point de reprise sur
+disque. Mesuré sur 24 heures réelles : ≈ 1,6 s de CPU par heure (médiane ;
+dont ≈ 1,3 s à refaire des états), 0,2 Go résidents (0,27 Go au plus haut ;
+0,5 à 1,3 Go estimés pour 60 jours, docs/DEPLOY.md), ≈ 10,8 Mo par jour pour les tokens créés dans ces 24 heures (≈ 175
+octets par token et par heure où il trade) ; à régime, tous les tokens de la
+période conservée : ≈ 28 Mo par jour estimés (≈ 1,7 Go pour 60 jours).
+Reconstruire 60 jours : ≈ 40 min d'un cœur.
+
 ## Calcul natif (`ctx.compute`)
 
 `ctx.compute(plan)` calcule un agrégat sur les trades de **tous les tokens**
@@ -944,7 +1245,7 @@ Format exact et messages d'erreur : `crates/funrun-proto/src/compute.rs`
 | `tokens` | seulement ces mints (≤ 10 000 ; 64 au plus sont lus token par token, comme `ctx.data`) |
 | `created` | seulement les tokens créés dans cette fenêtre (leur `create` vu dans ses heures) ; avec `range`, 31 jours au plus |
 | `quote` | `"SOL"` (défaut), un mint, `"auto"` (par token, comme `tokenTotals` ; exige `token` dans `groupBy`), `"any"` (montants en quote seulement avec `quoteMint` dans `groupBy`) |
-| `where` | filtre des trades : `side`, `protocol`, `token`, `trader`, `quoteMint` (`"SOL"` accepté), `timeMs`, `ageMs`, `quoteRaw`, `tokenRaw` (entiers exacts, texte décimal au-delà de 2^53), `quoteAmount`, `tokenAmount`, `execPrice` (= `quoteAmount / tokenAmount`), `isCreator`, `marketFlags`, `orderFlags` ; opérateurs `eq ne gt gte lt lte in notIn`, `hasAll hasAny hasNone` (bits) ; `and`, `or`, `not` |
+| `where` | filtre des trades : `side`, `protocol`, `token`, `trader`, `quoteMint` (`"SOL"` accepté), `timeMs`, `ageMs`, `quoteRaw`, `tokenRaw` (entiers exacts, texte décimal au-delà de 2^53), `quoteAmount`, `tokenAmount`, `execPrice` (= `quoteAmount / tokenAmount`), `isCreator`, `marketFlags`, `orderFlags`, `signalFlags` (signaux de manipulation, `SignalFlag`) ; opérateurs `eq ne gt gte lt lte in notIn`, `hasAll hasAny hasNone` (bits) ; `and`, `or`, `not` |
 | `groupBy` | jusqu'à 4 clés : `token`, `trader`, `quoteMint`, `side`, `protocol`, `{time: "1m"}` (tranches UTC), `{age: "1m"}` (depuis la création) |
 | `measures` | 1 à 16, nommées, rendues **dans l'ordre des noms** : `count`, `countDistinct`, `sum`, `min`, `max`, `avg`, `first`, `last`, `ratio`, et avec `anchors` : `anchor`, `asOf`, `window` ; chacune peut avoir son `where` |
 | `having`, `top`, `orderBy`, `limit` | filtre des groupes, les `n` plus grands (par partition `per`), tri, limite |
@@ -1092,7 +1393,8 @@ await ctx.compute({ range: { since: now - 7 * day, until: now }, created: { sinc
   measures: { sniped: { countDistinct: "token" }, winners: { countDistinct: "token", where: { "outcome.vol1h": { gt: 100 } } } },
   having: { sniped: { gte: 5 } }, orderBy: [{ by: "winners", desc: true }], limit: 1000, allowPartial: true });
 // 4. Bougies 1 min d'un token depuis sa création (31 jours au plus ;
-// createdMs vaut null pour un token créé avant la rétention).
+// createdMs vaut null pour un token créé avant la rétention). Même plan que
+// l'aide `candles(ctx, mint, { interval: "1m", since })` (voir plus bas).
 const info = await ctx.data.tokenInfo(mint);
 const since = Math.max(info.createdMs ?? now - 31 * day, now - 31 * day);
 await ctx.compute({ range: { since, until: now }, tokens: [mint], groupBy: [{ time: "1m" }], allowPartial: true,
@@ -1108,6 +1410,33 @@ await ctx.compute({ range: { since: now - day, until: now }, created: { since: n
 await ctx.compute([5, 10, 50].map((t) => ({ range: { since: now - day, until: now }, groupBy: ["token"], allowPartial: true,
   measures: { n: { count: true, where: { quoteAmount: { gte: t } } } }, having: { n: { gte: 1 } } })));
 ```
+
+### Bougies (`candles`)
+
+`candles(ctx, mint, { interval, since, until?, quote?, where? })` (SDK)
+envoie le plan du cas 4 : une bougie par tranche UTC de `interval` qui a au
+moins un trade (`{timeMs, open, high, low, close, volume, trades}`, prix
+d'exécution en quote par token, volume en quote), dans l'ordre du temps ;
+`open` et `close` suivent la séquence du token. `candlesPlan(mint, options)`
+donne le plan seul (pour un tableau de plans, `output`, un export local).
+Aucune bougie n'est stockée : elles se calculent depuis les trades.
+`interval` accepte `"1s"`, `"1m"`, `"5m"`… ; `quote` : `"SOL"` (défaut) ou un
+mint ; `where` filtre les trades, par exemple sans manipulation :
+`{ signalFlags: { hasNone: SignalFlag.reserveJump | SignalFlag.wash } }`.
+
+```ts
+import { candles, SignalFlag } from "@johannc-dev/zyrk";
+const c = await candles(ctx, mint, { interval: "1s", since: createdMs, until: createdMs + 86_400_000 });
+// c[0] = { timeMs, open, high, low, close, volume, trades }
+```
+
+Mesuré sur la vraie journée (lecture token par token, 2 fils, machine
+chargée) : bougies **1 s** de toute la vie d'un token lancé ce jour-là
+(268 030 trades) : 55 554 bougies, 0,46 s de temps service, 0,55 s de durée ;
+**1 min** : 1 011 bougies, 0,42 s ; le token le plus actif du jour (288 124
+trades), 1 s avec le filtre de signaux : 68 234 bougies, 0,5 s. Limites :
+31 jours par appel et 100 000 bougies (`compute_result_limit`) : pour des
+bougies 1 s sur une longue vie, un appel par jour.
 
 ### Limites et comptage
 
@@ -1245,6 +1574,11 @@ besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
   index version 0) se lisent comme avant.
 - `TOKEN_HISTORY_DERIVED_READS=off` : les lectures n'utilisent ni les
   colonnes pré-décodées ni les résumés (comparaisons, secours).
+- **Signaux de manipulation** : `derived/<heure>/signals.t2`, écrit par la
+  même passe de `thp2-derived fill` une fois l'heure suivante scellée
+  (voir « Signaux de manipulation »), ≈ 31 Mo à 60 jours. Ni `cols.t2`, ni
+  `summary.t2`, ni aucune lecture qui ne nomme pas `signalFlags` ne
+  changent.
 
 ### En local
 
@@ -1275,6 +1609,8 @@ Toutes dans `@johannc-dev/zyrk`, sans dépendance, regroupées dans votre bundle
 | `sideOf`, `protocolOf` `(batch, i)`                        | `"buy"`/`"sell"`, `"pumpfun"`/`"pumpswap"`                            |
 | `tradeAt(batch, i)`                                        | la ligne en objet `Trade` (`NaN` → `null`) ; pratique, mais plus lent |
 | `hourStartMs(hour)`                                        | première milliseconde d'une heure                                     |
+| `candles(ctx, mint, options)` / `candlesPlan(mint, options)` | bougies d'un token par `ctx.compute` (voir « Bougies »)             |
+| `SignalFlag`                                               | bits de `signalFlags` (signaux de manipulation)                       |
 | `Side`, `Protocol`, `NO_ADDRESS`, `HOUR_MS`, `SOL_MINT`    | constantes                                                            |
 | `isFinal(result)`                                          | un `JobResult` ne changera plus                                       |
 | `isDelivery(args)`, `isCompletion(args)`                   | reconnaître les arguments d'un abonnement ou d'un `onComplete`        |
@@ -2200,6 +2536,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
 | Fenêtre de lecture         | 31 jours                                              |
+| Instantanés de tokens      | 100 000 lignes par appel (avec `latest`/`carry`, chaque token suivi compte), 1 Gio décompressé, fenêtre `created` ou `creatorHistory` de 31 jours, 1 000 mints, 256 âges ; colonnes (et lecture du wallet de `creatorHistory`) comptées dans l'historique lu |
 | Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
 | Mémoire du processus       | 2 GiB résidents pour le processus du compte (voir [Mémoire du compte](#mémoire-du-compte)) |
 | File                       | 1 000 travaux actifs par compte                       |
@@ -2587,8 +2924,11 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   (fichiers plus petits). Il sert les lectures locales de ces colonnes ou
   d'une partie d'entre elles ; un export sans `--columns` sert toutes les
   lectures, avec ou sans `columns` (les colonnes de `market` seulement avec
-  `--with-market`). Une lecture locale avec `columns` rend le même lot que
-  le service (mêmes colonnes, même dictionnaire `addresses`).
+  `--with-market`, `signalFlags` et les réserves signées seulement depuis
+  un export qui les nomme). Une lecture locale avec `columns` rend le même
+  lot que le service (mêmes colonnes, même dictionnaire `addresses`) ;
+  `signalFlags` y est figé à l'export (une heure exportée `unchecked` le
+  reste : refaire l'export).
 - Les heures viennent de `GET /v1/functions/history/{token|wallet}/{clé}`
   (fonctions activées sur le compte, même clé d'API) : **une heure au plus
   par requête**, lue côté service par le même lecteur de colonnes que le

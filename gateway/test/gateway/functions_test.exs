@@ -436,6 +436,35 @@ defmodule Gateway.FunctionsTest do
     assert Gateway.Usage.today(@id, :requests) == before + 1
   end
 
+  test "snapshots answers pass through undecoded" do
+    # Not a JSON value the gateway could decode (it must not try): the body
+    # is relayed byte for byte.
+    body = ~s({"length":1,"columns":{"mint":["a"]}} ) <> :binary.copy(" ", 1_048_576)
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        assert req.request_path == "/v1/snapshots"
+
+        req
+        |> put_resp_header("content-type", "application/vnd.zyrk.snapshots")
+        |> put_resp_header("x-zyrk-export-usage", "bytes=1")
+        |> resp(200, body)
+      end
+    )
+
+    result =
+      conn(:post, "/v1/functions/snapshots", %{"query" => %{"mints" => ["a"]}})
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+
+    assert result.status == 200
+    assert result.resp_body == body
+
+    assert get_resp_header(result, "content-type") == [
+             "application/vnd.zyrk.snapshots"
+           ]
+  end
+
   test "JSON errors of the export route stay JSON" do
     Application.put_env(:gateway, :functions_req_options,
       plug: fn req ->

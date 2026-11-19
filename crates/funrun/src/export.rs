@@ -111,7 +111,27 @@ pub struct HistoryExport {
     busy: Mutex<HashSet<String>>,
     /// `POST /v1/compute` calls in progress ([`ExportLimits::compute_global`]).
     computing: Arc<std::sync::atomic::AtomicUsize>,
+    /// `POST /v1/functions/snapshots` answers being built
+    /// ([`SNAPSHOTS_GLOBAL`]): a fair (first come, first served) queue, so
+    /// that one account sending heavy reads back to back cannot keep the
+    /// place from the others (each account has one read at a time).
+    snapshotting: Arc<tokio::sync::Semaphore>,
 }
+
+/// Snapshot answers built at once in this process: each holds up to ~100
+/// MB at its peak (`funrun_proto::snapshots::MAX_ROWS` rows, ~0.5 KB each,
+/// and its JSON text, about as much: `ComputeResult::into_json_text`): one
+/// at a time keeps them within the orchestrator's 256 MiB with the other
+/// reads.
+pub const SNAPSHOTS_GLOBAL: usize = 1;
+
+/// How long a snapshots request waits for its turn before `export_busy`.
+pub const SNAPSHOTS_WAIT: Duration = Duration::from_secs(5);
+
+/// Content type of a snapshots answer: JSON, but marked so that the gateway
+/// passes it on undecoded (`application/vnd.zyrk.*`, like history exports)
+/// instead of decoding up to ~50 MB of JSON into terms and encoding it again.
+pub const SNAPSHOTS_CONTENT_TYPE: &str = "application/vnd.zyrk.snapshots";
 
 /// A `POST /v1/compute` call's place, released when its work ends.
 struct ComputeSlot(Arc<std::sync::atomic::AtomicUsize>);
@@ -161,6 +181,7 @@ impl HistoryExport {
             limits,
             busy: Mutex::new(HashSet::new()),
             computing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            snapshotting: Arc::new(tokio::sync::Semaphore::new(SNAPSHOTS_GLOBAL)),
         })
     }
 
@@ -212,20 +233,66 @@ impl HistoryExport {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
         };
+        let snapshots = matches!(call, DataCall::Snapshots { .. });
+        let snapshot_slot = if snapshots {
+            let wait = (Instant::now() + SNAPSHOTS_WAIT).min(deadline);
+            let turn = self.snapshotting.clone().acquire_owned();
+            match tokio::time::timeout_at(wait.into(), turn).await {
+                Ok(Ok(permit)) => Some(permit),
+                _ => {
+                    return error(
+                        429,
+                        "limit",
+                        "export_busy",
+                        "Too many snapshot reads on this server: retry shortly",
+                        Some(1000),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let export = self.clone();
         let charge = Charge::new(engine, account, now);
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let _snapshot_slot = snapshot_slot;
             let t0 = Instant::now();
             let r = &*export.reader;
+            let read_bytes = std::sync::atomic::AtomicU64::new(0);
             let result = match &call {
-                DataCall::Totals { mint, quote } => r.token_totals(mint, quote.as_deref()),
-                DataCall::Info { mint } => r.token_info(mint),
-                DataCall::Volume { params } => r.volume_search(params),
+                DataCall::Totals { mint, quote } => r
+                    .token_totals(mint, quote.as_deref())
+                    .map(|v| v.to_string()),
+                DataCall::Info { mint } => r.token_info(mint).map(|v| v.to_string()),
+                DataCall::Volume { params } => r.volume_search(params).map(|v| v.to_string()),
+                // Stopped at the request's deadline (the work goes on after
+                // the timeout below otherwise); its text written without a
+                // JSON tree.
+                // A creator query's wallet read is bounded and counted as
+                // in a function (`read_bytes` of one execution).
+                DataCall::Snapshots { query } => funrun_proto::snapshots::parse(query, now)
+                    .and_then(|q| {
+                        let stop = || Instant::now() >= deadline;
+                        let left = funrun_proto::limits::ExecLimits::default().read_bytes;
+                        let control = funrun_proto::snapshots::Control {
+                            cancelled: &stop,
+                            read: &|b| {
+                                let n = history_columns::batch_bytes(b) as u64;
+                                read_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n
+                                    <= left
+                            },
+                        };
+                        r.token_snapshots(&q, &control)
+                            .map(funrun_proto::compute::ComputeResult::into_json_text)
+                    }),
             };
-            let result = result.map(|v| v.to_string());
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            charge.record(result.as_ref().map_or(0, |text| text.len() as u64), ms);
+            let read = read_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            charge.record(
+                result.as_ref().map_or(0, |text| text.len() as u64) + read,
+                ms,
+            );
             (result, ms)
         });
         let (result, ms) = match tokio::time::timeout_at(deadline.into(), work).await {
@@ -252,6 +319,15 @@ impl HistoryExport {
         let bytes = result.as_ref().map_or(0, |text| text.len() as u64);
         let text = match result {
             Ok(text) => text,
+            Err(e) if e.code == funrun_proto::snapshots::codes::CANCELLED => {
+                return error(
+                    503,
+                    "infrastructure",
+                    "history_timeout",
+                    "This read took longer than a request: narrow it, or run it in a function",
+                    Some(30_000),
+                );
+            }
             Err(e) => {
                 let (status, kind) = data_failure(&e.code);
                 return error(
@@ -267,7 +343,11 @@ impl HistoryExport {
         let h = response.headers_mut();
         h.insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
+            HeaderValue::from_static(if snapshots {
+                SNAPSHOTS_CONTENT_TYPE
+            } else {
+                "application/json"
+            }),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         let usage = format!("bytes={bytes};readMs={ms:.0}");
@@ -548,6 +628,9 @@ pub enum DataCall {
     /// `GET /v1/volume/search?...`: one page of `ctx.data.volumeSearch`, the
     /// query as the parameters the sandbox passes (`[key, String(value)]`).
     Volume { params: Vec<(String, String)> },
+    /// `POST /v1/functions/snapshots` `{query}`: `ctx.data.tokenSnapshots`
+    /// (or `creatorHistory`, the query naming its `creator`).
+    Snapshots { query: Value },
 }
 
 impl DataCall {
@@ -603,7 +686,7 @@ impl DataCall {
 fn data_failure(code: &str) -> (u16, &'static str) {
     match code {
         "storage_busy" | "history_preparing" | "history_unavailable" => (503, "infrastructure"),
-        "query_work_limit" => (400, "limit"),
+        "query_work_limit" | "snapshot_result_limit" | "read_limit" => (400, "limit"),
         _ => (400, "program"),
     }
 }

@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `thp2-snapshots` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -134,7 +134,7 @@ publiées par la CI, uniquement pour les services modifiés.
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
      exécuter que la lecture des versions et états des quatre conteneurs Rust
-     (`thp2-live`, `thp2-order`, `thp2-derived`, `token-api`).
+     (`thp2-live`, `thp2-order`, `thp2-derived`, `thp2-snapshots`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -1054,6 +1054,80 @@ plus récents d'abord : un fichier dont un morceau s'est abîmé après son
 une fois (`derived_corrupt`) et lit l'heure depuis ses blocs en attendant.
 `thp2-derived status /data/thp2 [--full]` : fichiers à jour, manquants,
 périmés, abîmés (`--full` : chaque fichier lu en entier).
+
+**Signaux de manipulation.** La même passe écrit ensuite
+`derived/<heure>/signals.t2` pour chaque heure scellée dont l'heure suivante
+est scellée aussi (`history_columns::signals`, docs/FUNCTIONS.md « Signaux
+de manipulation ») : ≈ 21 Ko par heure, ≈ 31 Mo à 60 jours ; ≈ 2,4 s de CPU
+par heure (l'heure relue une fois, gardée en mémoire pour ses voisines :
+≈ 60 Mo par heure gardée, 4 au plus). Rien à créer ni à configurer : même
+dossier, même service. Au premier démarrage, toutes les heures sont
+écrites, 8 au plus par passe (`--signals-max-hours`) pour que les
+colonnes des nouvelles heures ne prennent jamais de retard : ≈ 1 h de CPU
+pour 60 jours, étalée sur ≈ 3 h avec `--loop 60`, priorité basse. Chaque
+passe rouvre l'index (un index remplacé par `drop-wallet-tables` est vu)
+et repart d'un dictionnaire d'adresses vide (mémoire bornée). Un
+changement de `signals::RULES` les refait toutes. `signals-build` prend
+le même verrou que `fill` (`derived/fill.lock`) : arrêter le service
+avant. Journal : `signals` par heure écrite,
+`signals_fill` par passe, `signals_error` (jamais fatal pour les colonnes).
+`thp2-derived signals-status /data/thp2 [--verbose]` : à jour, à refaire,
+en attente de l'heure suivante ; `signals-build /data/thp2 --hours NOM,…
+[--force]`.
+
+### Instantanés de tokens (`thp2-snapshots`)
+
+Service `thp2-snapshots` du compose `rust` :
+`nice -n 10 thp2-snapshots fill /data/thp2 --loop 60`. Il écrit, heure
+scellée après heure scellée **dans l'ordre**, `derived/<heure>/snap.t2` (l'état
+de chaque token à 1, 2, 5, 10, 30 min, 1 h, 1 h 30, 2 h puis toutes les 30 min,
+et à la fin de chaque heure où il trade ; ≈ 0,4 Mo par heure mesuré, ≈ 1,7 Go
+estimés à 60 jours) et `derived/snap-manifest.t2`, lus par
+`ctx.data.tokenSnapshots` / `creatorHistory` (docs/FUNCTIONS.md). Mêmes
+montages que `thp2-derived` (même sous-dossier `thp2/derived`, rien d'autre à
+créer), `cpus: 1.0`, `mem_limit: 2g`, verrou `derived/snap.lock`. Une heure
+attend son `order.t2` (au plus 3 h) et son `cols.t2` (au plus 20 min).
+
+Mémoire : l'état des tokens actifs des 6 dernières heures (une position par
+portefeuille et par token, ≈ 19 octets, et un dictionnaire des portefeuilles,
+≈ 60 octets chacun, compacté dès qu'il dépasse 2 fois les portefeuilles
+encore utilisés). Mesuré sur une vraie journée (24 h, `cols.t2` présents) :
+≈ 0,2 Go en régime, 0,27 Go au plus haut (0,49 Go sans `cols.t2`). Estimé
+pour 60 jours : les tokens qui vivent des semaines gardent leurs positions
+(≈ 3 % des tokens tradent encore après 18 h, ≈ 900 traders chacun ; 6 000 à
+10 000 anciens tokens actifs par tranche de 6 h) : 5 à 19 millions de
+positions, soit 0,5 à 1,0 Go en régime et jusqu'à ≈ 1,3 Go au plus haut,
+d'où 2g. Un token réveillé (après un redémarrage, ou inactif depuis 6 h) est
+relu heure par heure, jamais tout son passé en mémoire.
+
+CPU : ≈ 1,6 s d'un cœur par heure construite (médiane mesurée ; surtout les
+tokens réveillés), ≈ 12 s pour la première heure après un redémarrage. Le
+premier démarrage construit toute la période conservée (≈ 40 min d'un cœur
+pour 60 jours).
+
+Reconstructions : une heure dont le `order.t2` change de **contenu** (un
+`order.t2` arrivé après les 3 h d'attente, ou réécrit autrement) et toutes
+les heures suivantes sont reconstruites (l'état des tokens en dépend) ; un
+`order.t2` réécrit à l'identique (autre fichier, même contenu) ne reconstruit
+rien. Pendant la reconstruction, les lectures s'arrêtent avant cette heure
+(`snapshotsUntilMs`, `complete: false`) : ≈ 1,6 s par heure à refaire, donc
+quelques secondes pour une heure récente, jusqu'à ≈ 40 min pour une heure
+vieille de 60 jours. `thp2-snapshots status /data/thp2` : heures construites
+et octets.
+
+**Pendant un rattrapage SQD** (`order-hours --source sqd`, une heure
+réordonnée toutes les ≈ 5,5 min pendant des jours) : chaque heure réécrite
+relance la reconstruction de toutes les suivantes, et les lectures restent
+arrêtées à l'heure en cours de rattrapage (`complete: false`) pendant tout le
+rattrapage. Arrêter `thp2-snapshots` avant le rattrapage et le relancer
+après : une seule reconstruction (≈ 40 min pour 60 jours), pendant laquelle
+les instantanés déjà écrits restent servis jusqu'à la première heure
+réordonnée.
+
+**Avant le premier déploiement qui contient ce service** : réinstaller
+`scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
+`thp2-snapshots`), et recoller `deploy/rust.compose.yml` dans Coolify (la CI
+ne le met pas à jour).
 
 ### Ordre des déploiements
 

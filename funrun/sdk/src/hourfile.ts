@@ -122,6 +122,14 @@ export const MARKET_SIGNED_COLUMNS: readonly (readonly [string, ColumnType])[] =
     ["virtualTokenReserveSigned", "i64"],
     ["virtualQuoteReserveSigned", "i64"],
   ];
+/**
+ * `signalFlags` (manipulation signals, `SignalFlag`): sent, and written to
+ * an export, only when a read names it in `columns`.
+ */
+export const SIGNAL_COLUMN: readonly [string, ColumnType] = [
+  "signalFlags",
+  "u8",
+];
 /** Names (`market.…`) of {@link MARKET_SIGNED_COLUMNS}. */
 export const SIGNED_COLUMN_NAMES: readonly string[] = MARKET_SIGNED_COLUMNS.map(
   ([n]) => `market.${n}`,
@@ -143,6 +151,7 @@ export const COLUMN_NAMES: readonly string[] = [
   ...COLUMNS.map(([n]) => n),
   ...MARKET_COLUMNS.map(([n]) => `market.${n}`),
   ...SIGNED_COLUMN_NAMES,
+  SIGNAL_COLUMN[0],
 ];
 /** Columns of the pre-decoded files: a read of these only is served from them. */
 export const FAST_COLUMNS: readonly string[] = [
@@ -169,7 +178,9 @@ export function columnBytes(name: string): number {
   const market = [...MARKET_COLUMNS, ...MARKET_SIGNED_COLUMNS].find(
     ([n]) => `market.${n}` === name,
   );
-  const t = (base ?? market)?.[1];
+  const t = (base ??
+    market ??
+    (name === SIGNAL_COLUMN[0] ? SIGNAL_COLUMN : undefined))?.[1];
   return t === undefined ? 0 : SIZE[t];
 }
 
@@ -290,6 +301,8 @@ export function parseHour(bytes: Uint8Array): RawHour {
     header.columnSet === undefined || header.columnSet.includes(name);
   const expected = [
     ...COLUMNS.filter(([k]) => holds(k)),
+    // Only in a file whose `columnSet` names it.
+    ...(header.columnSet?.includes(SIGNAL_COLUMN[0]) ? [SIGNAL_COLUMN] : []),
     ...(header.market
       ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const).filter(
           ([k]) => holds(k),
@@ -399,6 +412,8 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
     header.columnSet === undefined || header.columnSet.includes(name);
   for (const [name, type] of COLUMNS)
     if (holds(name)) batch[name] = column(name, type);
+  if (header.columnSet?.includes(SIGNAL_COLUMN[0]))
+    batch.signalFlags = column(...SIGNAL_COLUMN);
   if (header.signatures) batch.signatures = strings(header.signatures);
   if (header.market) {
     const m = new realm.Object() as Record<string, unknown>;
@@ -460,6 +475,12 @@ export function encodeHour(batch: HourBatch): Uint8Array {
       add(name, type, b[name]);
       set.push(name);
     } else partial = true;
+  // Read only from a file whose `columnSet` names it.
+  if (b.signalFlags !== undefined) {
+    add(SIGNAL_COLUMN[0], SIGNAL_COLUMN[1], b.signalFlags);
+    set.push(SIGNAL_COLUMN[0]);
+    partial = true;
+  }
   const m = batch.market as unknown as Record<
     string,
     ArrayBufferView | undefined

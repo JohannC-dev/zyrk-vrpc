@@ -335,6 +335,12 @@ export async function runFunction(
         metadata: null,
       }),
       volumeSearch: async function* () {},
+      tokenSnapshots: async () => {
+        throw new Error("no snapshots in this mock");
+      },
+      creatorHistory: async () => {
+        throw new Error("no snapshots in this mock");
+      },
     },
     state: {
       get: async (key) => state.get(key) ?? null,

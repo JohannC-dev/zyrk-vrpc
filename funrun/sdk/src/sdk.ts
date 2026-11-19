@@ -95,6 +95,12 @@ export interface TradeQuery extends Window {
 /** A column of {@link HourBatch} a read can ask for (`columns`). */
 export type Column =
   | FastColumn
+  /**
+   * Manipulation signals ({@link SignalFlag}), only sent when named; a read
+   * of {@link FastColumn}s and `signalFlags` is still served from the
+   * pre-decoded columns.
+   */
+  | "signalFlags"
   | "receivedMs"
   | "pool"
   | "price"
@@ -169,6 +175,31 @@ export const OrderFlag = {
    */
   notFinalized: 128,
 } as const;
+/**
+ * Bits of `HourBatch.signalFlags` and of `signalFlags` in `ctx.compute`:
+ * why a trade's gains were not reachable by an outside trader (see the
+ * docs, "Signaux de manipulation"). Computed per sealed hour once the next
+ * hour is sealed too; before that, and in the open hour, a trade has
+ * `unchecked` only.
+ */
+export const SignalFlag = {
+  /** The trade's row multiplies its pool's effective SOL (quote) reserve by 5 or more. */
+  reserveJump: 1,
+  /**
+   * A buy in the creation slot of a bundled launch: 3 wallets or more other
+   * than the creator buy in that slot, together 5 % of the supply or more.
+   */
+  bundle: 2,
+  /**
+   * A leg of a wallet's round trip on the token (a buy and a sell within 2
+   * slots, token amounts within 5 %), in one transaction or repeated (3
+   * round trips within 30 minutes).
+   */
+  wash: 4,
+  /** No signals for this trade's hour yet: the other bits say nothing. */
+  unchecked: 128,
+} as const;
+
 /** `order.txIndex` value when unknown. */
 export const NO_TX_INDEX = 0xffff_ffff;
 /** `order.eventIndex` value when unknown. */
@@ -315,6 +346,11 @@ export interface HourBatch {
   readonly order?: OrderColumns;
   /** Only with `withTx: true`. */
   readonly tx?: TxColumns;
+  /**
+   * Only when `columns` names `"signalFlags"`: {@link SignalFlag} bits of
+   * each trade (`unchecked` for a trade of an hour without signals yet).
+   */
+  readonly signalFlags?: Uint8Array;
 }
 
 /** `MarketColumns.event` values. */
@@ -1186,7 +1222,9 @@ export type ComputeField =
   | "execPrice"
   | "isCreator"
   | "marketFlags"
-  | "orderFlags";
+  | "orderFlags"
+  /** {@link SignalFlag} bits, as `HourBatch.signalFlags`. */
+  | "signalFlags";
 
 /** Fields measured by `sum`, `min`, `max`, `avg`, `first`, `last`, `anchor`, `asOf`. */
 export type ComputeNumericField =
@@ -1212,7 +1250,7 @@ export type ComputeCondition =
       readonly lte?: number | string;
       readonly in?: readonly ComputeValue[];
       readonly notIn?: readonly ComputeValue[];
-      /** Flag fields (`marketFlags`, `orderFlags`): bits of the mask set. */
+      /** Flag fields (`marketFlags`, `orderFlags`, `signalFlags`): bits of the mask set. */
       readonly hasAll?: number;
       readonly hasAny?: number;
       readonly hasNone?: number;
@@ -1383,7 +1421,7 @@ export interface ComputeOutput extends ComputeSummary {
 
 /** The rows of a result as objects (keys and measures by name). */
 export function computeRows(
-  r: ComputeResult,
+  r: ComputeResult | SnapshotResult,
 ): Record<string, string | number | bigint | null>[] {
   const names = [...r.keys, ...r.measures];
   const out: Record<string, string | number | bigint | null>[] = [];
@@ -1391,10 +1429,202 @@ export function computeRows(
     const row: Record<string, string | number | bigint | null> = {};
     for (const n of names)
       row[n] =
-        (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
+        (
+          (r.columns as Record<string, unknown>)[n] as ArrayLike<
+            string | number | bigint | null
+          >
+        )[i] ?? null;
     out.push(row);
   }
   return out;
+}
+
+/** Options of {@link candles}. */
+export interface CandleOptions {
+  /** Candle width: `"1s"`, `"1m"`, `"5m"`… (UTC buckets of `timeMs`). */
+  readonly interval: ComputeDuration;
+  /** `[since, until)` in ms; `until` defaults to the call's time. 31 days at most. */
+  readonly since: number;
+  readonly until?: number;
+  /** Quote of the prices and volumes: `"SOL"` (default) or a quote mint. */
+  readonly quote?: "SOL" | Address;
+  /**
+   * Only the trades that pass it, e.g. without manipulation:
+   * `{ signalFlags: { hasNone: SignalFlag.reserveJump | SignalFlag.wash } }`.
+   */
+  readonly where?: ComputeFilter;
+}
+
+/** One candle of {@link candles}: prices are execution prices (quote per token). */
+export interface Candle {
+  /** Start of the bucket, ms. */
+  readonly timeMs: number;
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+  /** Quote volume (decimals applied). */
+  readonly volume: number;
+  readonly trades: number;
+}
+
+/**
+ * The `ctx.compute` plan of {@link candles}: one row per bucket with trades
+ * (empty buckets have no row), in time order. Open and close follow the
+ * token's trade sequence.
+ */
+export function candlesPlan(mint: Address, o: CandleOptions): ComputePlan {
+  return {
+    range:
+      o.until === undefined
+        ? { since: o.since }
+        : { since: o.since, until: o.until },
+    tokens: [mint],
+    quote: o.quote ?? "SOL",
+    ...(o.where ? { where: o.where } : {}),
+    groupBy: [{ time: o.interval }],
+    allowPartial: true,
+    measures: {
+      open: { first: "execPrice" },
+      high: { max: "execPrice" },
+      low: { min: "execPrice" },
+      close: { last: "execPrice" },
+      volume: { sum: "quoteAmount" },
+      trades: { count: true },
+    },
+    orderBy: ["time"],
+  };
+}
+
+/**
+ * Candles of one token (`1s`, `1m`…) computed by the service from its trades
+ * (no stored candles): one `ctx.compute` call. 100 000 candles per call at
+ * most (`compute_result_limit`: split the window).
+ */
+export async function candles(
+  ctx: Pick<Context, "compute">,
+  mint: Address,
+  o: CandleOptions,
+): Promise<Candle[]> {
+  const r = await ctx.compute(candlesPlan(mint, o));
+  const col = (n: string) => r.columns[n] as Float64Array;
+  const [time, open, high, low, close, volume, trades] = [
+    "time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "trades",
+  ].map(col) as [
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+  ];
+  const out: Candle[] = [];
+  for (let i = 0; i < r.length; i++)
+    out.push({
+      timeMs: time[i]!,
+      open: open[i]!,
+      high: high[i]!,
+      low: low[i]!,
+      close: close[i]!,
+      volume: volume[i]!,
+      trades: trades[i]!,
+    });
+  return out;
+}
+
+/**
+ * Ages of token snapshots, in ms: 1, 2, 5, 10, 30 min, 1 h, 1 h 30, 2 h,
+ * then every 30 min (`snapshotAge(k)`).
+ */
+export const SNAPSHOT_FIXED_AGES_MS: readonly number[] = [
+  60_000, 120_000, 300_000, 600_000, 1_800_000, 3_600_000, 5_400_000, 7_200_000,
+];
+/** Age `k` of the snapshot ages (0 = 1 min, 7 = 2 h, 8 = 2 h 30...). */
+export function snapshotAge(k: number): number {
+  return k < 8 ? SNAPSHOT_FIXED_AGES_MS[k]! : (120 + 30 * (k - 7)) * 60_000;
+}
+
+/**
+ * `ctx.data.tokenSnapshots`: which tokens (exactly one of `created`,
+ * `mints`), at which ages (ms, each a snapshot age; all by default), and
+ * their latest state (`latest`). `carry`: an asked age a token did not
+ * live to (its last trade is before it) gets its last state, `kind:
+ * "final"`.
+ */
+export interface TokenSnapshotQuery {
+  /** Tokens created in `[sinceMs, untilMs)`, 31 days at most. */
+  readonly created?: { readonly sinceMs: number; readonly untilMs: number };
+  /** These tokens (1 000 at most). */
+  readonly mints?: readonly Address[];
+  readonly ages?: readonly number[];
+  readonly latest?: boolean;
+  readonly carry?: boolean;
+}
+
+/**
+ * `ctx.data.creatorHistory`: the window of creations, 31 days at most (by
+ * default the 31 days before `untilMs`, now by default).
+ */
+export interface CreatorHistoryOptions {
+  readonly sinceMs?: number;
+  readonly untilMs?: number;
+  /** Ages to add to each token's latest state (none by default). */
+  readonly ages?: readonly number[];
+  readonly carry?: boolean;
+}
+
+/**
+ * Token snapshots: one row per token and age (`kind: "age"` or `"final"`),
+ * and its latest state (`kind: "latest"`, `ageMs` NaN). Exact integers
+ * (`...Raw`) as `bigint`; times in ms (`NaN`: none); amounts with the
+ * decimals of `quoteMint` / the token. `coverage.snapshotsUntilMs`: the end
+ * of the hours built (later ages come once their hours are).
+ */
+export interface SnapshotResult extends ComputeSummary {
+  readonly columns: {
+    readonly token: readonly string[];
+    readonly ageMs: Float64Array;
+    readonly kind: readonly ("age" | "final" | "latest")[];
+    readonly createdMs: Float64Array;
+    readonly creator: readonly (string | null)[];
+    readonly quoteMint: readonly (string | null)[];
+    readonly quoteDecimals: Float64Array;
+    readonly tokenDecimals: Float64Array;
+    readonly asOfMs: Float64Array;
+    readonly lastTradeMs: Float64Array;
+    readonly buys: Float64Array;
+    readonly sells: Float64Array;
+    readonly buyers: Float64Array;
+    readonly sellers: Float64Array;
+    readonly holders: Float64Array;
+    readonly buyQuoteRaw: readonly (bigint | null)[];
+    readonly sellQuoteRaw: readonly (bigint | null)[];
+    readonly buyVolume: Float64Array;
+    readonly sellVolume: Float64Array;
+    readonly lastPrice: Float64Array;
+    readonly athPrice: Float64Array;
+    readonly athMs: Float64Array;
+    readonly top1Raw: readonly (bigint | null)[];
+    readonly top10Raw: readonly (bigint | null)[];
+    readonly top1Share: Float64Array;
+    readonly top10Share: Float64Array;
+    readonly creatorBoughtRaw: readonly (bigint | null)[];
+    readonly creatorSoldRaw: readonly (bigint | null)[];
+    readonly creatorSoldShare: Float64Array;
+    readonly creatorFirstSellMs: Float64Array;
+    readonly migratedMs: Float64Array;
+    readonly curveEndMs: Float64Array;
+    readonly otherQuoteTrades: Float64Array;
+    readonly skipped: Float64Array;
+    readonly flags: Float64Array;
+  };
 }
 
 export interface Context {
@@ -1429,6 +1659,20 @@ export interface Context {
      * `{mint, volume, buyVolume, sellVolume, buys, sells, volumeRaw}`).
      */
     volumeSearch(params: VolumeSearchParams): AsyncIterable<Json>;
+    /**
+     * Pre-computed states of tokens at fixed ages since their creation
+     * (`SnapshotResult`; `computeRows` gives objects).
+     */
+    tokenSnapshots(query: TokenSnapshotQuery): Promise<SnapshotResult>;
+    /**
+     * The tokens a wallet created (signer of the creation): one row each,
+     * its latest state (migration, peak, creator's first sell...), plus
+     * `ages` if asked.
+     */
+    creatorHistory(
+      wallet: Address,
+      options?: CreatorHistoryOptions,
+    ): Promise<SnapshotResult>;
   };
   /** Private JSON state of the program, kept between executions. */
   readonly state: {

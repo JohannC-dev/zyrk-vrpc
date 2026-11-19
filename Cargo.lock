@@ -798,6 +798,7 @@ dependencies = [
  "bs58",
  "crc32fast",
  "funrun-proto",
+ "hashbrown 0.17.1",
  "libc",
  "rusqlite",
  "serde",

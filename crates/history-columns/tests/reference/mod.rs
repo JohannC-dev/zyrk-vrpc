@@ -38,6 +38,8 @@ pub struct T {
     order_flags: u8,
     /// `market.flags` without the batch-dependent bits.
     market_flags: u16,
+    /// `signalFlags` (a read naming it in `columns`).
+    signal_flags: u8,
 }
 impl T {
     /// Its place in its token's sequence (`withOrder`), then a
@@ -85,7 +87,49 @@ fn read_once(
     for t in &mut trades {
         t.market_flags = flags[&(t.hour, t.line, t.op)];
     }
+    // `signalFlags` from a read naming it.
+    let signals = read_signals(reader, m, w);
+    for t in &mut trades {
+        t.signal_flags = signals[&(t.hour, t.line, t.op)];
+    }
     (trades, creates, skipped)
+}
+
+/// `signalFlags` of every trade of `mint` in the window, by `(hour, line,
+/// op)`, from a read with `columns: ["line", "op", "signalFlags"]`.
+pub fn read_signals(
+    reader: &dyn HistoryReader,
+    m: &str,
+    w: Window,
+) -> HashMap<(i64, u32, u16), u8> {
+    use funrun_proto::columns::column;
+    let mut out = HashMap::new();
+    let mut after = None;
+    loop {
+        let r = ReadRequest {
+            scope: Scope::Token(m.into()),
+            since_ms: w.since,
+            until_ms: w.until,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: true,
+            after_hour: after,
+            with_market: false,
+            with_events: false,
+            with_order: false,
+            with_tx: false,
+            columns: Some(column::LINE | column::OP | column::SIGNAL_FLAGS),
+        };
+        let Some(b) = reader.read_hour(&r).unwrap() else {
+            break;
+        };
+        after = Some(b.hour);
+        assert_eq!(b.signal_flags.len(), b.len);
+        for i in 0..b.len {
+            out.insert((b.hour, b.line[i], b.op[i]), b.signal_flags[i]);
+        }
+    }
+    out
 }
 
 fn read_raw(
@@ -158,6 +202,7 @@ fn read_raw(
                 event: b.order.as_ref().map_or(u16::MAX, |o| o.event_index[i]),
                 order_flags: b.order.as_ref().map_or(32, |o| o.flags[i]),
                 market_flags: b.market.as_ref().unwrap().flags[i] & pc::MARKET_FLAG_BITS as u16,
+                signal_flags: 0,
             });
         }
     }
@@ -225,6 +270,7 @@ fn field(t: &T, tok: &Tok, f: Field) -> Option<FV> {
         Field::IsCreator => FV::Bool(t.trader.is_some() && t.trader == tok.creator),
         Field::MarketFlags => FV::Int(t.market_flags as u64),
         Field::OrderFlags => FV::Int(t.order_flags as u64),
+        Field::SignalFlags => FV::Int(t.signal_flags as u64),
         Field::Stage(s, m) => FV::Stage(tok.stages.get(s)?.as_ref()?[m]),
     })
 }

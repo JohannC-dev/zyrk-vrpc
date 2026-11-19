@@ -24,7 +24,7 @@ def snapshot(tag=SHA, generation='new', health='healthy'):
     return [dict(name=f'/{name}-{UUID}', id=f'{name}-{generation}',
                  image=f'ghcr.io/johannc-dev/token-history-rust:{tag}',
                  status='running', health=health if name == 'token-api' else 'none')
-            for name in ('thp2-live', 'thp2-order', 'thp2-derived', 'token-api')]
+            for name in ('thp2-live', 'thp2-order', 'thp2-derived', 'thp2-snapshots', 'token-api')]
 
 
 def funrun_snapshot(tag=SHA, generation='new', health='healthy'):

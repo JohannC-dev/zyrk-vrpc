@@ -947,3 +947,69 @@ async fn an_export_with_columns_holds_those_columns() {
     assert_eq!(bad.status, 400, "{}", bad.meta);
     h.close().await;
 }
+
+/// `POST /v1/snapshots`: what `ctx.data.tokenSnapshots` answers (same
+/// reader), and its errors.
+#[tokio::test]
+async fn snapshots_route_answers_as_the_reader() {
+    use funrun_proto::columns::HistoryReader;
+    let built = store();
+    let mut b = history_columns::token_snap::build::Builder::open(built.dir.path()).unwrap();
+    b.pass(i64::MAX / 4, u64::MAX, &mut |_| {}).unwrap();
+    let h = Harness::new();
+    let e = export(&built, ExportLimits::default());
+    let s = serve(&h, Some(e.clone())).await;
+    let query = json!({"created": {"sinceMs": H0 * H, "untilMs": (H0 + 6) * H}, "latest": true});
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    let want = funrun_proto::snapshots::Control::free(|c| {
+        reader.token_snapshots(&funrun_proto::snapshots::parse(&query, 0).unwrap(), c)
+    })
+    .unwrap()
+    .to_json();
+    let (status, got) = s
+        .post("/v1/snapshots", "acct", json!({ "query": query }))
+        .await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(want["coverage"]["snapshotsUntilMs"], json!((H0 + 6) * H));
+    assert_eq!(timeless(got), timeless(want));
+    // Marked so that the gateway passes it on undecoded.
+    let raw = s
+        .client
+        .post(format!("{}/v1/snapshots", s.url))
+        .header("x-functions-account", "acct")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&json!({ "query": query }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.headers()["content-type"],
+        funrun::export::SNAPSHOTS_CONTENT_TYPE
+    );
+    // Several accounts at once: they wait for their turn (one answer built
+    // at a time), none is refused.
+    let many = futures_util::future::join_all((0..4).map(|i| {
+        let s = &s;
+        let query = query.clone();
+        async move {
+            s.post(
+                "/v1/snapshots",
+                &format!("acct{i}"),
+                json!({ "query": query }),
+            )
+            .await
+            .0
+        }
+    }))
+    .await;
+    assert_eq!(many, vec![200; 4]);
+    let (status, got) = s
+        .post("/v1/snapshots", "acct", json!({"query": {"mints": []}}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (400, json!("invalid_argument")),
+        "{got}"
+    );
+    h.close().await;
+}

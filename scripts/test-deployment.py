@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-derived', 'thp2-live', 'thp2-order', 'token-api']
+assert sorted(services) == ['thp2-derived', 'thp2-live', 'thp2-order', 'thp2-snapshots', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -56,6 +56,14 @@ assert derived_rw['volume']['subpath'] == 'thp2/derived' and not derived_rw.get(
 assert derived['read_only'] and 'thp2-live' in derived['depends_on']
 assert derived['restart'] == 'unless-stopped' and derived.get('stop_grace_period')
 assert derived['mem_limit'] and derived['cpus'] and 'healthcheck' not in derived
+# Instantanés de tokens : mêmes montages que thp2-derived (snap.t2 dans thp2/derived).
+snaps = services['thp2-snapshots']
+assert snaps['command'] == ['nice', '-n', '10', 'thp2-snapshots', 'fill', '/data/thp2', '--loop', '60']
+snaps_mount, snaps_rw = snaps['volumes']
+assert snaps_mount['source'] == 'thp2-data' and snaps_mount['target'] == '/data' and snaps_mount.get('read_only')
+assert snaps_rw['target'] == '/data/thp2/derived' and snaps_rw['volume']['subpath'] == 'thp2/derived'
+assert not snaps_rw.get('read_only') and snaps['read_only'] and 'thp2-live' in snaps['depends_on']
+assert snaps['mem_limit'] and snaps['cpus'] and 'healthcheck' not in snaps
 assert services['token-api']['read_only']
 mount, cache = services['token-api']['volumes']
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']

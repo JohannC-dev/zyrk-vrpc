@@ -124,17 +124,26 @@ struct Input {
     trades: Loaded,
     /// A sealed hour's on-chain order, when a plan reads `orderFlags`.
     order: Option<Order>,
+    /// The signals of each hour of the input, when a plan reads
+    /// `signalFlags` (`None` for an hour: every trade `unchecked`).
+    signals: Option<Signals>,
 }
 
+/// `crate::signals` marks of the hours of a job.
+type Signals = Vec<(i64, Option<Arc<crate::signals::HourSignals>>)>;
+
 /// `order.t2` of a sealed hour joined to its trades by row.
-struct Order {
+pub(crate) struct Order {
     /// `None`: no current file (every trade `unknownNotCovered`).
     reader: Option<token_history::order::OrderReader>,
     /// First row of each block.
     starts: hour::FxMap<u32, u32>,
 }
 impl Order {
-    fn open(dir: &std::path::Path, files: &token_history::thp2::HourFiles) -> Result<Order> {
+    pub(crate) fn open(
+        dir: &std::path::Path,
+        files: &token_history::thp2::HourFiles,
+    ) -> Result<Order> {
         use token_history::order::{OrderFile, OrderReader, order_revision};
         let row = &files.row;
         let rev = order_revision(&row.name, row.rows, &row.receipt);
@@ -149,7 +158,7 @@ impl Order {
     /// Fills the order columns of a piece of a sealed hour as a read with
     /// `withOrder` gives them: the flags and transaction of the trade's
     /// row, the rank of its operation's event.
-    fn fill(&mut self, p: &mut Piece) -> Result<()> {
+    pub(crate) fn fill(&mut self, p: &mut Piece) -> Result<()> {
         use token_history::order::{NO_EVENT, NO_TX};
         p.order_flags.clear();
         p.order_tx.clear();
@@ -211,6 +220,8 @@ struct Run<'a> {
     control: &'a Control<'a>,
     /// A plan reads `orderFlags`.
     order: bool,
+    /// A plan reads `signalFlags`.
+    signals: bool,
     abort: AtomicBool,
     error: Mutex<Option<anyhow::Error>>,
     count: Mutex<Count>,
@@ -413,6 +424,7 @@ impl ColumnsReader {
             order: plans
                 .iter()
                 .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
+            signals: plans.iter().any(|p| p.needs(pc::Field::SignalFlags)),
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
             count: Mutex::new(Count::default()),
@@ -742,13 +754,29 @@ impl ColumnsReader {
         run: &Run,
         slot: &AtomicU64,
     ) -> Result<Option<Input>> {
-        match job {
-            Job::Sealed(h) => self.load_sealed(all, *h, creations_only, run),
-            Job::Open(h) => self.load_open(*h, run, slot).map(Some),
-            Job::Token(m) => self
-                .load_token(m, hull, creations_only, run, slot)
-                .map(Some),
+        let mut input = match job {
+            Job::Sealed(h) => self.load_sealed(all, *h, creations_only, run)?,
+            Job::Open(h) => Some(self.load_open(*h, run, slot)?),
+            Job::Token(m) => Some(self.load_token(m, hull, creations_only, run, slot)?),
+        };
+        if run.signals
+            && !creations_only
+            && let Some(i) = input.as_mut()
+        {
+            // Each hour of the input joined to its signals file, as a read
+            // naming `signalFlags` joins it (an hour not sealed: none).
+            let mut hours: Vec<i64> = match &i.trades {
+                Loaded::Derived(h, _) => vec![*h],
+                Loaded::Mem(pieces) => pieces.iter().map(|(h, _)| *h).collect(),
+            };
+            hours.dedup();
+            let mut v = Vec::with_capacity(hours.len());
+            for h in hours {
+                v.push((h, crate::signals::load(&self.dir, &all.store.db, h)?));
+            }
+            i.signals = Some(v);
         }
+        Ok(input)
     }
 
     fn load_sealed(
@@ -777,6 +805,7 @@ impl ColumnsReader {
                     creates: with_hour(creates),
                     trades: Loaded::Mem(Vec::new()),
                     order: None,
+                    signals: None,
                 }));
             }
         } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
@@ -802,6 +831,7 @@ impl ColumnsReader {
                 } else {
                     None
                 },
+                signals: None,
             }));
         }
         let stop = || run.stopped();
@@ -827,6 +857,7 @@ impl ColumnsReader {
             } else {
                 None
             },
+            signals: None,
         }))
     }
 
@@ -927,6 +958,7 @@ impl ColumnsReader {
             trades: Loaded::Mem(pieces.into_iter().map(|p| (hour, p)).collect()),
             // No on-chain order for an open hour: `unknownNotCovered`.
             order: None,
+            signals: None,
         })
     }
 
@@ -1009,6 +1041,7 @@ impl ColumnsReader {
             creates,
             trades: Loaded::Mem(pieces),
             order: None,
+            signals: None,
         })
     }
 }
@@ -1088,6 +1121,14 @@ impl Work for PlansWork<'_> {
             };
         let mut order = input.order.take();
         let want_order = run.order;
+        let signals = input.signals.take();
+        let marks = |h: i64| -> Option<&crate::signals::HourSignals> {
+            signals
+                .as_ref()?
+                .iter()
+                .find(|x| x.0 == h)
+                .and_then(|x| x.1.as_deref())
+        };
         let mut hp: Vec<HourPlan> = Vec::new();
         let mut current = i64::MIN;
         let keys = &input.keys;
@@ -1109,7 +1150,12 @@ impl Work for PlansWork<'_> {
             );
             run.memory(0)
         };
-        let mut flags = |p: &mut Piece| -> Result<()> {
+        let mut flags = |h: i64, p: &mut Piece| -> Result<()> {
+            if signals.is_some() {
+                let mut v = std::mem::take(&mut p.signal_flags);
+                crate::signals::fill(marks(h), &p.line, &p.op, &mut v);
+                p.signal_flags = v;
+            }
             match order.as_mut() {
                 Some(o) => o.fill(p),
                 None if want_order => {
@@ -1130,7 +1176,7 @@ impl Work for PlansWork<'_> {
                     if run.stopped() {
                         break;
                     }
-                    flags(p)?;
+                    flags(*h, p)?;
                     each(*h, p, &mut groups)?;
                 }
             }
@@ -1140,7 +1186,7 @@ impl Work for PlansWork<'_> {
                         break;
                     }
                     let mut p = d.piece(i, keys)?;
-                    flags(&mut p)?;
+                    flags(*h, &mut p)?;
                     each(*h, &p, &mut groups)?;
                 }
             }

@@ -117,6 +117,8 @@ pub const DERIVED_DIR: &str = "derived";
 /// A derived file being written (`derived/<name>/cols.build.t2`, renamed
 /// once synced): the collector's start sweep removes one left over.
 pub const DERIVED_BUILDING: &str = "cols.build.t2";
+/// `derived/<name>/signals.t2` being written (`history_columns::signals`).
+pub const SIGNALS_BUILDING: &str = "signals.build.t2";
 
 /// Removes what `thp2-derived` derived from an hour's rows: every writer
 /// that replaces or removes the hour does (seal, repair, `remove-hours`,
@@ -125,6 +127,9 @@ pub const DERIVED_BUILDING: &str = "cols.build.t2";
 pub fn remove_derived(dir: &Path, name: &str) {
     std::fs::remove_dir_all(dir.join(DERIVED_DIR).join(name)).ok();
 }
+/// `derived/<name>/snap.t2` being written (`thp2-snapshots`,
+/// `history_columns::token_snap`): swept as [`DERIVED_BUILDING`].
+pub const SNAP_BUILDING: &str = "snap.build.t2";
 /// Tables of index version 0 that `wallets.t2` replaces.
 pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_trades",

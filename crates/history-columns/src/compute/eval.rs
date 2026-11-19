@@ -165,8 +165,11 @@ impl Compile<'_> {
                     _ => CF::Creator(*b),
                 }
             }
-            Field::QuoteRaw | Field::TokenRaw | Field::MarketFlags | Field::OrderFlags => match lit
-            {
+            Field::QuoteRaw
+            | Field::TokenRaw
+            | Field::MarketFlags
+            | Field::OrderFlags
+            | Field::SignalFlags => match lit {
                 Lit::Int(i) => CF::Int(field, cmp, *i),
                 Lit::Num(f) => CF::IntF(field, cmp, *f),
                 _ => unreachable!(),
@@ -211,7 +214,11 @@ impl Compile<'_> {
                     (false, false) => CF::Or(Vec::new()),
                 }
             }
-            Field::QuoteRaw | Field::TokenRaw | Field::MarketFlags | Field::OrderFlags => {
+            Field::QuoteRaw
+            | Field::TokenRaw
+            | Field::MarketFlags
+            | Field::OrderFlags
+            | Field::SignalFlags => {
                 // An integer field equals only integer values.
                 let set: FxSet<u128> = lits
                     .iter()
@@ -985,6 +992,13 @@ impl R<'_> {
                 .get(self.i)
                 .copied()
                 .unwrap_or(ORDER_UNKNOWN) as u64,
+            Field::SignalFlags => {
+                self.piece
+                    .signal_flags
+                    .get(self.i)
+                    .copied()
+                    .unwrap_or(crate::signals::flags::UNCHECKED) as u64
+            }
             _ => self.piece.token_raw[self.i],
         }
     }

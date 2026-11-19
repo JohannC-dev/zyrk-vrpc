@@ -81,9 +81,11 @@ impl ReadRequest {
             }
         })
     }
-    /// Only pre-decoded columns ([`column::FAST`]) and no `with_*` group.
+    /// Only pre-decoded columns ([`column::FAST`]) and no `with_*` group
+    /// (`signalFlags` too: joined to any batch once read).
     pub fn fast(&self) -> bool {
-        self.columns.is_some_and(|m| m & !column::FAST == 0)
+        self.columns
+            .is_some_and(|m| m & !(column::FAST | column::SIGNAL_FLAGS) == 0)
             && !(self.with_signatures
                 || self.with_market
                 || self.with_events
@@ -142,6 +144,7 @@ pub mod column {
             M_VIRTUAL_QUOTE_RESERVE_SIGNED,
             8,
         ),
+        ("signalFlags", SIGNAL_FLAGS, 1),
     ];
     pub const LINE: u64 = 1 << 0;
     pub const OP: u64 = 1 << 1;
@@ -181,6 +184,9 @@ pub mod column {
     /// `columns` (in no `with_*` group, not in [`EVERY`]).
     pub const M_VIRTUAL_TOKEN_RESERVE_SIGNED: u64 = 1 << 34;
     pub const M_VIRTUAL_QUOTE_RESERVE_SIGNED: u64 = 1 << 35;
+    /// Manipulation signals of each trade ([`super::signal_flags`],
+    /// `HourBatch::signal_flags`): only sent when named in `columns`.
+    pub const SIGNAL_FLAGS: u64 = 1 << 36;
     /// Every top-level column.
     pub const BASE: u64 = (1 << 22) - 1;
     /// Every column of `market` a read without `columns` gets (`with_market`).
@@ -190,7 +196,7 @@ pub mod column {
     /// Every column a read without `columns` gets.
     pub const EVERY: u64 = BASE | MARKET;
     /// Every column a read can name.
-    pub const NAMED: u64 = EVERY | MARKET_SIGNED;
+    pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS;
     /// The columns pre-decoded files hold (the price is not one of them:
     /// `quoteAmount / tokenAmount` is the execution price).
     pub const FAST: u64 = LINE
@@ -225,6 +231,25 @@ pub mod column {
     pub fn row_bytes(mask: u64) -> usize {
         ALL.iter().filter(|c| mask & c.1 != 0).map(|c| c.2).sum()
     }
+}
+
+/// Bits of [`HourBatch::signal_flags`] (`SignalFlag` in the SDK): why a
+/// trade's gains were not reachable by an outside trader. Computed per
+/// sealed hour once the next hour is sealed (`history_columns::signals`).
+pub mod signal_flags {
+    /// The trade's provider line multiplies the effective quote reserve of
+    /// its pool by 5 or more.
+    pub const RESERVE_JUMP: u8 = 1;
+    /// A buy in the creation slot of a bundled launch (3 wallets or more
+    /// other than the creator buy there, together 5 % of the supply or
+    /// more).
+    pub const BUNDLE: u8 = 2;
+    /// A leg of a wallet's buy/sell round trip on the token (2 slots, 5 %),
+    /// in one transaction or repeated (3 round trips within 30 minutes).
+    pub const WASH: u8 = 4;
+    /// The trade's hour has no signals (open hour, next hour not sealed
+    /// yet, or not written yet): the other bits are 0 and say nothing.
+    pub const UNCHECKED: u8 = 128;
 }
 
 /// `HourBatch::side` of a pool event (`with_events`).
@@ -313,6 +338,11 @@ pub struct HourBatch {
     /// Only with `with_tx`.
     #[serde(default)]
     pub tx: Option<TxColumns>,
+    /// [`signal_flags`] of each trade: only when the read names
+    /// `signalFlags` in `columns` ([`column::SIGNAL_FLAGS`]), empty
+    /// otherwise.
+    #[serde(default)]
+    pub signal_flags: Vec<u8>,
     /// The columns this batch holds ([`column`] bits): `None`, every one; a
     /// column not in the set is empty (and not sent to the guest). Set by
     /// [`HourBatch::select`].
@@ -743,7 +773,10 @@ impl HourBatch {
                     })
             }
         };
+        let signals = self.signal_flags.len() == want(column::SIGNAL_FLAGS)
+            || (self.columns.is_none() && self.signal_flags.len() == n);
         base && market
+            && signals
             && self.signatures.as_ref().is_none_or(|s| s.len() == n)
             && self
                 .order
@@ -834,7 +867,8 @@ impl HourBatch {
             TOKEN_DECIMALS => token_decimals, QUOTE_RAW => quote_raw,
             QUOTE_DECIMALS => quote_decimals, TOKEN_AMOUNT => token_amount,
             QUOTE_AMOUNT => quote_amount, PRICE => price, PRICE_SOL => price_sol,
-            PRICE_USD => price_usd, QUOTE_PRICE_USD => quote_price_usd, USD_VALUE => usd_value);
+            PRICE_USD => price_usd, QUOTE_PRICE_USD => quote_price_usd, USD_VALUE => usd_value,
+            SIGNAL_FLAGS => signal_flags);
         let mut mask = mask;
         if market_cols {
             let m = self.market.as_mut().unwrap();
@@ -883,7 +917,8 @@ impl HourBatch {
             price_sol,
             price_usd,
             quote_price_usd,
-            usd_value
+            usd_value,
+            signal_flags
         );
         if let Some(s) = &mut self.signatures {
             s.shrink_to_fit();
@@ -960,6 +995,19 @@ pub trait HistoryReader: Send + Sync {
         Err(ReadError {
             code: crate::compute::codes::UNSUPPORTED.into(),
             message: "This history reader does not run compute plans".into(),
+            retry_after_ms: None,
+        })
+    }
+    /// `ctx.data.tokenSnapshots` / `creatorHistory`: token states at fixed
+    /// ages, pre-computed (one row per token and age).
+    fn token_snapshots(
+        &self,
+        _query: &crate::snapshots::Query,
+        _control: &crate::snapshots::Control<'_>,
+    ) -> Result<crate::compute::ComputeResult, ReadError> {
+        Err(ReadError {
+            code: crate::snapshots::codes::UNSUPPORTED.into(),
+            message: "This history reader has no token snapshots".into(),
             retry_after_ms: None,
         })
     }

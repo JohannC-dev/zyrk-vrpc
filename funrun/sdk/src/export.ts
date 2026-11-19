@@ -793,6 +793,67 @@ export async function exportCompute(
 }
 
 /**
+ * Saves the answer of `ctx.data.tokenSnapshots(query)` (or of
+ * `creatorHistory(wallet, options)`: the query `{ creator: wallet,
+ * ...options }`), as the service gives it to a function (`POST
+ * /v1/functions/snapshots`, the same reader), so that the same call in a
+ * local run finds it. An error answer is saved as that error.
+ */
+export async function exportSnapshots(
+  connection: ExportConnection,
+  out: string,
+  query: Json,
+): Promise<{ rows: number | null }> {
+  const http = new Http(connection);
+  mkdirSync(join(out, "snapshots"), { recursive: true });
+  let answer: Answered;
+  try {
+    const { status, body } = await http.get(
+      "/v1/functions/snapshots",
+      {},
+      recordable,
+      JSON.stringify({ query }),
+    );
+    if (status === 200) answer = { ok: body };
+    else {
+      const e = (
+        body as { error: { kind: string; code: string; message: string } }
+      ).error;
+      const retry = (body as { retryAfterMs?: unknown }).retryAfterMs;
+      answer = {
+        code: e.code,
+        error: {
+          error: { kind: e.kind, code: e.code, message: e.message },
+          ...(typeof retry === "number" ? { retryAfterMs: retry } : {}),
+        },
+      };
+    }
+  } catch (error) {
+    if (error instanceof ExportError && error.status === 404)
+      throw new ExportError(
+        "This server does not answer token snapshots for local runs yet (it answered 404): it must be upgraded first.",
+        "unsupported_server",
+        404,
+      );
+    throw error;
+  }
+  save(
+    connection,
+    out,
+    ["snapshots", `${computeName(query)}.json`],
+    answer,
+    "ok" in answer
+      ? { query, result: answer.ok }
+      : { query, ...(answer.error as Record<string, Json>) },
+    "snapshots",
+  );
+  const ok = "ok" in answer ? (answer.ok as { length?: unknown }) : null;
+  return {
+    rows: ok !== null && typeof ok.length === "number" ? ok.length : null,
+  };
+}
+
+/**
  * Saves every page of a volume search for `params`, following the
  * cursor exactly as `ctx.data.volumeSearch` does, so that the same call in
  * a local run finds each page. A page answered by an error (an invalid

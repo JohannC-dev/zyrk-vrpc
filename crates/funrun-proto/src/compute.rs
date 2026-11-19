@@ -120,6 +120,10 @@ pub enum Field {
     /// `order.flags` (`orderFlags`): `unknownNotCovered` for an open hour or
     /// an hour whose on-chain order is not known yet.
     OrderFlags,
+    /// `signalFlags` of `ctx.data` (`SignalFlag`, `columns::signal_flags`):
+    /// `unchecked` for a trade of an hour without signals (open hour, next
+    /// hour not sealed yet, file not written yet).
+    SignalFlags,
     /// A measure of a stage (`with`), by the trade's token: `(stage, measure)`.
     Stage(usize, usize),
 }
@@ -145,10 +149,11 @@ impl Field {
             Field::IsCreator => "isCreator",
             Field::MarketFlags => "marketFlags",
             Field::OrderFlags => "orderFlags",
+            Field::SignalFlags => "signalFlags",
             Field::Stage(..) => "stage",
         }
     }
-    const TRADE: [Field; 15] = [
+    const TRADE: [Field; 16] = [
         Field::Side,
         Field::Protocol,
         Field::Token,
@@ -164,6 +169,7 @@ impl Field {
         Field::IsCreator,
         Field::MarketFlags,
         Field::OrderFlags,
+        Field::SignalFlags,
     ];
     fn of(name: &str) -> Option<Field> {
         Field::TRADE.into_iter().find(|f| f.name() == name)
@@ -188,7 +194,10 @@ impl Field {
         matches!(self, Field::Token | Field::Trader | Field::QuoteMint)
     }
     pub fn flags(self) -> bool {
-        matches!(self, Field::MarketFlags | Field::OrderFlags)
+        matches!(
+            self,
+            Field::MarketFlags | Field::OrderFlags | Field::SignalFlags
+        )
     }
     /// Amounts in the trade's quote: they add up only within one quote.
     pub fn in_quote(self) -> bool {
@@ -661,7 +670,7 @@ fn lit(subject: Subject, scope: &Scope, v: &Value, path: &str) -> R<Lit> {
             // `"SOL"` names the SOL mint, as `quote` does.
             Field::QuoteMint if v.as_str() == Some("SOL") => Ok(Lit::Text(SOL_MINT.into())),
             Field::Token | Field::Trader | Field::QuoteMint => Ok(Lit::Text(address(v, path)?)),
-            Field::MarketFlags | Field::OrderFlags => v
+            Field::MarketFlags | Field::OrderFlags | Field::SignalFlags => v
                 .as_u64()
                 .filter(|n| *n <= 0xffff)
                 .map(|n| Lit::Int(n as u128))
@@ -1841,6 +1850,77 @@ impl ComputeResult {
             "stats": self.stats,
         })
     }
+    /// `self.to_json().to_string()`, written without the JSON tree (a few
+    /// times the result's memory) and dropping each column once written: at
+    /// most about the result and its text at once.
+    pub fn into_json_text(mut self) -> String {
+        let columns = std::mem::take(&mut self.columns);
+        let head = self.to_json();
+        // Columns in the order `to_json`'s map puts them.
+        let order: Map<String, Value> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| (n.clone(), Value::from(i)))
+            .collect();
+        let key = |out: &mut String, k: &str| {
+            out.push_str(&Value::String(k.into()).to_string());
+            out.push(':');
+        };
+        // About the text's size (no doubling far beyond it).
+        let guess: u64 = columns
+            .iter()
+            .map(|(_, c)| c.bytes() + 2 * c.len() as u64)
+            .sum();
+        let mut columns: Vec<Option<Column>> = columns.into_iter().map(|c| Some(c.1)).collect();
+        let mut out = String::with_capacity(guess as usize + 4096);
+        out.push('{');
+        for (i, (k, v)) in head.as_object().into_iter().flatten().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            key(&mut out, k);
+            if k != "columns" {
+                out.push_str(&v.to_string());
+                continue;
+            }
+            out.push('{');
+            for (j, (name, at)) in order.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                key(&mut out, name);
+                let c = at
+                    .as_u64()
+                    .and_then(|at| columns[at as usize].take())
+                    .unwrap_or(Column::F64(Vec::new()));
+                let (kind, n) = match &c {
+                    Column::Text(v) => ("text", v.len()),
+                    Column::F64(v) => ("f64", v.len()),
+                    Column::Int(v) => ("int", v.len()),
+                };
+                out.push_str(r#"{"type":"#);
+                out.push_str(&Value::String(kind.into()).to_string());
+                out.push_str(r#","values":["#);
+                for r in 0..n {
+                    if r > 0 {
+                        out.push(',');
+                    }
+                    let x = match &c {
+                        Column::Text(v) => v[r].clone().map_or(Value::Null, Value::String),
+                        Column::F64(v) => f64_json(v[r]),
+                        Column::Int(v) => {
+                            v[r].map_or(Value::Null, |n| Value::String(n.to_string()))
+                        }
+                    };
+                    out.push_str(&x.to_string());
+                }
+                out.push_str("]}");
+            }
+            out.push('}');
+        }
+        out.push('}');
+        out
+    }
     /// Rows `from..` as JSON lines (one object per row, keys then measures
     /// by name; exact integers as decimal text; `null` for none, NaN and
     /// infinities), until `out` holds `max_bytes` or more. Answers the next
@@ -2013,6 +2093,54 @@ mod tests {
         assert_eq!(r.jsonl(0, usize::MAX, &mut all), n);
         assert!(all.len() > 2 << 20);
         assert_eq!(r.jsonl_bytes(), all.len() as u64);
+    }
+
+    /// The JSON text written without the tree is the tree's.
+    #[test]
+    fn json_text_is_the_json_trees() {
+        let n = 50;
+        let r = ComputeResult {
+            length: n,
+            columns: vec![
+                (
+                    "zeta \"q\"".into(),
+                    Column::Text(
+                        (0..n)
+                            .map(|i| (i % 4 > 0).then(|| format!("m{i}é")))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "v".into(),
+                    Column::F64(
+                        (0..n)
+                            .map(|i| match i % 5 {
+                                0 => f64::NAN,
+                                1 => f64::INFINITY,
+                                2 => -0.0,
+                                _ => i as f64 / 7.0 * 1e20,
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "a".into(),
+                    Column::Int(
+                        (0..n)
+                            .map(|i| (i % 3 > 0).then_some(u64::MAX - i as u64))
+                            .collect(),
+                    ),
+                ),
+                ("empty".into(), Column::F64(Vec::new())),
+            ],
+            keys: vec!["zeta \"q\"".into()],
+            measures: vec!["v".into(), "a".into()],
+            coverage: json!({"x": 1, "b": [null, 2.5]}),
+            complete: false,
+            skipped: 3,
+            stats: Stats::default(),
+        };
+        assert_eq!(r.clone().into_json_text(), r.to_json().to_string());
     }
 
     #[test]

@@ -224,6 +224,12 @@ struct ComputeBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SnapshotsBody {
+    query: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PauseBody {
     paused: bool,
 }
@@ -346,6 +352,19 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                     Err(refused) => *refused,
                 });
             }
+        }
+        // `ctx.data.tokenSnapshots` / `creatorHistory` for local runs.
+        (Some("snapshots"), 2) if method == Method::POST => {
+            let Some(export) = api.history.clone() else {
+                return Ok(reply(
+                    503,
+                    json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                        "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                ));
+            };
+            let b: SnapshotsBody = body(api, request_body, deadline).await?;
+            let call = crate::export::DataCall::Snapshots { query: b.query };
+            return Ok(export.data(engine, &account, call, deadline).await);
         }
         // `ctx.compute` for local runs.
         (Some("compute"), 2) if method == Method::POST => {

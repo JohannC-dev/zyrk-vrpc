@@ -595,6 +595,8 @@
           return N.info(mint);
         },
         volumeSearch,
+        tokenSnapshots: async (q) => N.snapshots(snapshotsQuery(q)),
+        creatorHistory: async (wallet, o) => N.snapshots(creatorQuery(wallet, o)),
       }),
       state: freeze({
         get: (key) => call({ StateGet: { key } }),
@@ -801,6 +803,24 @@
     const quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;
     return N.totals(mint, quote);
   };
+  // `ctx.data.tokenSnapshots(q)` / `creatorHistory(wallet, o)`: the query
+  // as JSON, checked natively (`funrun_proto::snapshots::parse`).
+  const snapshotsQuery = (q) => {
+    if (q === null || typeOf(q) !== "object")
+      throw fail("invalid_argument", "Expected a query { created | mints, ages?, latest?, carry? }");
+    if ("creator" in q) throw fail("invalid_argument", "Use ctx.data.creatorHistory(wallet) for a creator");
+    return stringify(q);
+  };
+  const creatorQuery = (wallet, o) => {
+    if (typeof wallet !== "string") throw fail("invalid_argument", "Expected a wallet address");
+    if (o !== undefined && o !== null && typeOf(o) !== "object")
+      throw fail("invalid_argument", "Expected options { sinceMs?, untilMs?, ages?, carry? }");
+    const q = { ...(o ?? {}) };
+    for (const k of ["created", "mints", "creator", "latest"])
+      if (k in q) throw fail("invalid_argument", "Unknown creatorHistory option: " + k);
+    q.creator = wallet;
+    return stringify(q);
+  };
   const infoNow = async (mint) => {
     if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
     return N.info(mint);
@@ -847,6 +867,26 @@
           if (w && typeof w === "object" && "since" in w) p = { ...p, since: w.since, until: w.until };
           p = { ...p, cursor: next };
         }
+      },
+      tokenSnapshots: (q) => {
+        let text;
+        try {
+          text = snapshotsQuery(q);
+        } catch (e) {
+          return PromiseCtor.reject(e);
+        }
+        if (!waiting()) return PromiseCtor.resolve().then(() => N.snapshots(text));
+        return wait(() => N.snapshots(text), null);
+      },
+      creatorHistory: (wallet, o) => {
+        let text;
+        try {
+          text = creatorQuery(wallet, o);
+        } catch (e) {
+          return PromiseCtor.reject(e);
+        }
+        if (!waiting()) return PromiseCtor.resolve().then(() => N.snapshots(text));
+        return wait(() => N.snapshots(text), null);
       },
     });
 

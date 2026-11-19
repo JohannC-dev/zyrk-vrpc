@@ -9,6 +9,8 @@ anyhow = "1"
 bs58 = "0.5"
 # Derived files (`derived.rs`): chunk and footer CRCs, block layout digest.
 crc32fast = "1"
+# Signals (`signals::extract`): an id table over the addresses of an hour.
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 sha2 = "0.10"
 funrun-proto = { path = "../funrun-proto" }
 libc = "0.2"
