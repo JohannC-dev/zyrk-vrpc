@@ -384,9 +384,7 @@ impl Helper for StreamHelp<'_> {
         if !self.shards.help(self.plans, who, &trades) {
             return Ok(false);
         }
-        self.run
-            .streams
-            .store(self.shards.bytes(), Ordering::Relaxed);
+        self.shards.publish(&self.run.streams);
         self.run.memory(0)?;
         Ok(true)
     }
@@ -674,14 +672,16 @@ impl ColumnsReader {
                     }
                 }
                 if let (Some(shards), Some(helper)) = (&shards, &helper) {
-                    // At most two jobs queued ahead of the streams (memory).
-                    while shards.inflight() >= 2 * shards.len() && !run.stopped() {
+                    // At most two jobs queued ahead of each shard's streams
+                    // (memory): counted per shard, so one slow shard (a token
+                    // with most of the trades) cannot queue more.
+                    while shards.deepest() >= 2 && !run.stopped() {
                         if !helper.help(threads)? {
                             std::thread::sleep(Duration::from_micros(200));
                         }
                     }
                     shards.push(hour, fed);
-                    run.streams.store(shards.bytes(), Ordering::Relaxed);
+                    shards.publish(&run.streams);
                 }
                 let mem = groups.iter().map(Groups::mem).sum::<u64>() + keys.bytes();
                 run.merged.store(mem, Ordering::Relaxed);

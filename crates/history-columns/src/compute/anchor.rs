@@ -481,6 +481,8 @@ pub(crate) struct Shards {
     held: Vec<AtomicU64>,
     /// Bytes of the queued batches.
     queued: AtomicU64,
+    /// Serializes [`Shards::publish`]: a stale total never overwrites a newer one.
+    publishing: Mutex<()>,
 }
 
 impl Shards {
@@ -501,6 +503,7 @@ impl Shards {
             inflight: AtomicUsize::new(0),
             held: (0..n).map(|_| AtomicU64::new(0)).collect(),
             queued: AtomicU64::new(0),
+            publishing: Mutex::new(()),
         }
     }
 
@@ -515,6 +518,23 @@ impl Shards {
             .map(|b| b.load(Ordering::Relaxed))
             .sum::<u64>()
             + self.queued.load(Ordering::Relaxed)
+    }
+
+    /// Stores [`Shards::bytes`] into `to`, read and stored under one lock, so
+    /// the last store is never older than a push or feed that came before it.
+    pub fn publish(&self, to: &AtomicU64) {
+        let _g = self.publishing.lock().unwrap();
+        to.store(self.bytes(), Ordering::Relaxed);
+    }
+
+    /// Batches queued in the fullest shard (a slow shard must not let the
+    /// others' emptiness queue more jobs ahead of it).
+    pub fn deepest(&self) -> usize {
+        self.queue
+            .iter()
+            .map(|q| q.lock().unwrap().len())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Batches queued or being fed.
