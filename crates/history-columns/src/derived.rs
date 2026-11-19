@@ -639,6 +639,10 @@ fn footer(b: &[u8]) -> Result<Footer> {
     })
 }
 
+/// [`DerivedHour::open_blocks`] reads a file whole when the chunks wanted
+/// are more than this many tenths of the chunks' bytes.
+const WHOLE_TENTHS: u64 = 7;
+
 /// Hours [`DerivedHour::open_blocks`] opened since the process started.
 pub static OPENED_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -873,6 +877,11 @@ impl DerivedHour {
                 (a.offset, b.offset + b.length as u64 - a.offset)
             })
             .collect();
+        // Most of the chunks wanted: read whole (the keys too, most pages
+        // then named), as `open` does.
+        if spans.iter().map(|s| s.1).sum::<u64>() * 10 > f.dict_off * WHOLE_TENTHS {
+            return Self::open(dir, name);
+        }
         let read = read_ranges(&file, &spans).map_err(io)?;
         let mut chunks: Vec<Option<Vec<u8>>> = vec![None; table.len()];
         let mut ids = Vec::new();

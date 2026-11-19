@@ -1140,7 +1140,7 @@ fn outcome(
                 .map(|x| {
                     let s = &x.stats;
                     let by_source =
-                        sources.then(|| [s.derived_hours, s.sealed_hours, s.open_hours]);
+                        sources.then_some([s.derived_hours, s.sealed_hours, s.open_hours]);
                     json!([
                         x.length, x.skipped, x.complete, x.coverage, x.keys, x.measures, s.hours,
                         by_source, s.passes, s.trades, s.groups

@@ -20,7 +20,7 @@ pub(crate) mod anchor;
 pub(crate) mod eval;
 pub(crate) mod hour;
 
-use crate::{ColumnsReader, HOUR, Index, Target, allhours, batch::Scan, derived, row, sealed};
+use crate::{ColumnsReader, HOUR, Index, Target, allhours, batch::Scan, derived, row};
 use anyhow::{Context, Result};
 use eval::{CPlan, Creation, Creations, Groups, HourPlan, Shared, StageValues};
 use funrun_proto::columns::{BatchSource, ReadError, ReadRequest, Scope, SideFilter};
@@ -117,12 +117,18 @@ fn reads_trader(p: &Plan) -> bool {
         || p.needs(pc::Field::IsCreator)
 }
 
-/// A plan scanning hours over at most this many mints its tokens can be
-/// (its `tokens`, and those created in its `created` window) per hour of the
-/// call, and at most [`BLOCK_FILTER_MAX`] in all, reads of each hour's
-/// derived file only the chunks of the blocks the mints' postings name.
-const BLOCK_FILTER_PER_HOUR: usize = 128;
-const BLOCK_FILTER_MAX: usize = 8192;
+/// Plans scanning hours whose trades can only be of known mints (their
+/// `tokens`, those created in their `created` window): at most this many
+/// per sealed hour of the call, at most [`BLOCK_FILTER_MAX`] in all, and at
+/// most [`BLOCK_FILTER_LISTED_PER_HOUR`] per hour from `tokens` lists, the
+/// call reads of each hour's derived file only the chunks of the blocks the
+/// mints' postings name. Postings cost random index reads per mint, large
+/// for a busy token (its rows list many blocks), small for a token created
+/// in the window: listed mints are held to fewer. Most chunks wanted: the
+/// file is read whole (`DerivedHour::open_blocks`).
+const BLOCK_FILTER_PER_HOUR: usize = 1024;
+const BLOCK_FILTER_LISTED_PER_HOUR: usize = 128;
+const BLOCK_FILTER_MAX: usize = 2048;
 
 /// CPU time of the calling thread, ns.
 pub fn thread_cpu_ns() -> u64 {
@@ -240,14 +246,22 @@ impl HourBlocks {
 }
 
 /// Every mint whose trades some plan can count (`HourPlan::tok`: in its
-/// `tokens`, created in its `created` window); `None`: any mint can be.
-fn passing_mints(plans: &[Plan], creations: &Creations) -> Option<Vec<String>> {
+/// `tokens`, created in its `created` window), and how many mints `tokens`
+/// lists name; `None`: any mint can be.
+fn passing_mints(plans: &[Plan], creations: &Creations) -> Option<(Vec<String>, usize)> {
     let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
     for p in plans {
         let created = |k: &Key| creations.first_in(k, p.creation_window()).is_some();
         match (&p.tokens, p.created) {
-            (Some(t), None) => out.extend(t.iter().cloned()),
-            (Some(t), Some(_)) => out.extend(t.iter().filter(|m| created(&Key::of(m))).cloned()),
+            (Some(t), None) => {
+                out.extend(t.iter().cloned());
+                listed.extend(t.iter().map(String::as_str));
+            }
+            (Some(t), Some(_)) => {
+                out.extend(t.iter().filter(|m| created(&Key::of(m))).cloned());
+                listed.extend(t.iter().map(String::as_str));
+            }
             (None, Some(_)) => out.extend(
                 creations
                     .by_mint
@@ -258,7 +272,8 @@ fn passing_mints(plans: &[Plan], creations: &Creations) -> Option<Vec<String>> {
             (None, None) => return None,
         }
     }
-    Some(out.into_iter().collect())
+    let listed = listed.len();
+    Some((out.into_iter().collect(), listed))
 }
 
 /// Hours read by a call, by source.
@@ -551,12 +566,16 @@ impl ColumnsReader {
                     _ => None,
                 })
                 .collect();
-            if let Some(mints) = passing_mints(plans, &creations)
-                && mints.len() <= (sealed_hours.len() * BLOCK_FILTER_PER_HOUR).min(BLOCK_FILTER_MAX)
-                && !sealed_hours.is_empty()
+            let n = sealed_hours.len();
+            if let Some((mints, listed)) = passing_mints(plans, &creations)
+                && listed <= n * BLOCK_FILTER_LISTED_PER_HOUR
+                && mints.len() <= (n * BLOCK_FILTER_PER_HOUR).min(BLOCK_FILTER_MAX)
+                && n > 0
             {
                 // Postings that cannot be read: every block, as before.
-                run.blocks = self.hour_blocks(&mints, &sealed_hours).ok();
+                run.blocks = self
+                    .hour_blocks(&mints, &sealed_hours, control.budget.threads)
+                    .ok();
             }
         }
         // 2. Stages.
@@ -1072,47 +1091,109 @@ impl ColumnsReader {
         })
     }
 
-    /// The blocks of sealed hours `hours` where `mints` have trades, from
-    /// their postings and the hours' rows, read in one read transaction.
-    fn hour_blocks(&self, mints: &[String], hours: &[i64]) -> Result<HourBlocks> {
-        let c = self.conn(None)?;
-        let s = &c.store;
+    /// The blocks of sealed hours `hours` where `mints` have trades: the
+    /// hours' rows (revision, content hash) in one read transaction, then
+    /// the mints' postings on `threads` connections at once (random index
+    /// reads: a cold read waits on the disk for several together). Postings
+    /// read after a new seal of an hour are not used for it: that seal has
+    /// another revision than the one read first ([`HourBlocks::of`]).
+    fn hour_blocks(&self, mints: &[String], hours: &[i64], threads: usize) -> Result<HourBlocks> {
         let (first, last) = (
             hours.iter().min().copied().unwrap_or(0),
             hours.iter().max().copied().unwrap_or(0),
         );
-        let days = (first.div_euclid(24), last.div_euclid(24));
-        let read = token_history::thp2::in_read_tx(&s.db, || {
-            let version: i64 = s.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let c = self.conn(None)?;
+        let read = token_history::thp2::in_read_tx(&c.store.db, || {
+            let db = &c.store.db;
             let mut hours_of: HashMap<i64, ([u8; 32], derived::Content, BTreeSet<u32>)> =
                 HashMap::new();
             for &h in hours {
-                if let Some(row) = token_history::thp2::hour_row(&s.db, h)? {
+                if let Some(row) = token_history::thp2::hour_row(db, h)? {
                     hours_of.insert(
                         h,
                         (
                             row.revision(),
-                            derived::content_hash(&s.db, h)?,
+                            derived::content_hash(db, h)?,
                             BTreeSet::new(),
                         ),
                     );
                 }
             }
-            for m in mints {
-                let Some(id) = s.id(m)? else { continue };
-                let p = sealed::TokenPostings::read(&s.db, version, id, days)?;
-                for (h, blocks) in &p.hours {
-                    if let Some(x) = hours_of.get_mut(h) {
-                        x.2.extend(blocks);
+            Ok(hours_of)
+        });
+        let mut hours_of = read?;
+        self.give(c);
+        // Each day's rows of the hours scanned only (an older index: the
+        // day's row), as `sealed::token_plan` reads them.
+        let days: Vec<(i64, i64, i64)> = (first.div_euclid(24)..=last.div_euclid(24))
+            .map(|d| (d, (first - d * 24).max(0), (last - d * 24).min(23)))
+            .collect();
+        let postings = |mints: &[String]| -> Result<Vec<(i64, u32)>> {
+            let c = self.conn(None)?;
+            let s = &c.store;
+            let out = token_history::thp2::in_read_tx(&s.db, || {
+                let table = token_history::thp2::TokenLayout::of(&s.db)?.blocks();
+                let mut day_rows = s.db.prepare_cached(&format!(
+                    "SELECT hod,blocks FROM {table} WHERE mint=?1 AND day=?2 AND hod=-1"
+                ))?;
+                let mut hour_rows = s.db.prepare_cached(&format!(
+                    "SELECT hod,blocks FROM {table} WHERE mint=?1 AND day=?2 AND hod>=?3 AND hod<=?4"
+                ))?;
+                let mut ids: Vec<u32> = Vec::with_capacity(mints.len());
+                for m in mints {
+                    if let Some(id) = s.id(m)? {
+                        ids.push(id);
                     }
                 }
+                // In id order: a mint's rows are next to each other.
+                ids.sort_unstable();
+                let mut out = Vec::new();
+                for id in ids {
+                    for &(day, lo, hi) in &days {
+                        for mut q in [
+                            day_rows.query(rusqlite::params![id, day])?,
+                            hour_rows.query(rusqlite::params![id, day, lo, hi])?,
+                        ] {
+                            while let Some(row) = q.next()? {
+                                let (hod, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+                                for e in token_history::thp2::parse_entries(&data, 4)? {
+                                    if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
+                                        out.push((day * 24 + e[0] as i64, u32::try_from(e[1])?));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            });
+            if out.is_ok() {
+                self.give(c);
             }
-            Ok(HourBlocks { hours: hours_of })
+            out
+        };
+        let per = mints.len().div_ceil(threads.clamp(1, 16)).max(1);
+        let found: Vec<Result<Vec<(i64, u32)>>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = mints
+                .chunks(per)
+                .map(|part| sc.spawn(move || postings(part)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("postings thread")))
+                })
+                .collect()
         });
-        if read.is_ok() {
-            self.give(c);
+        for part in found {
+            for (h, b) in part? {
+                if let Some(x) = hours_of.get_mut(&h) {
+                    x.2.insert(b);
+                }
+            }
         }
-        read
+        Ok(HourBlocks { hours: hours_of })
     }
 
     /// One token over the call's window, read as `ctx.data` reads it: one
