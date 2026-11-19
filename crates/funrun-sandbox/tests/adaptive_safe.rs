@@ -1,0 +1,204 @@
+//! Adaptive Safe mode (`src/tiering.rs`) on a kept isolate (one worker):
+//! what it learns, what it bills, and that off means no `SetPriority` call.
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use funrun_sandbox::tiering::{AdaptiveSafe, NormalReason, Phase, TieringStats, Tuning};
+use funrun_sandbox::{MemoryHistory, SandboxConfig};
+use serde_json::{Value, json};
+
+/// `scan`: one async function whose loops over typed-array batches are
+/// OSR-compiled in each execution (the shape of the `scan` of
+/// `bench/build-fresh.mjs`): Safe is faster. `many`: 300 medium-hot
+/// functions, then a hot kernel (`hybrid` of `examples/adaptive_safe_bench.rs`):
+/// Safe is far slower. `tiny`: an `onTrade`-sized handler.
+fn bundle() -> String {
+    let mut code = String::from(
+        r#"
+function batch(h, n) {
+  const b = { hour: h, length: n, timeMs: new Float64Array(n), tokenAmount: new Float64Array(n), quoteAmount: new Float64Array(n), trader: new Int32Array(n) };
+  let price = 1e-6, seed = h * 7919 + 1;
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    price *= 1 + ((seed % 1000) / 1000 - 0.5) * 0.01;
+    const tokens = 1 + (seed % 1000000);
+    b.timeMs[i] = h * 3600000 + i * 72; b.tokenAmount[i] = tokens; b.quoteAmount[i] = tokens * price; b.trader[i] = seed % 300;
+  }
+  return b;
+}
+async function scan(batches, passes) {
+  let rows = 0, crossings = 0, maxDrawdown = 0;
+  const traders = new Set();
+  const candles = new Map();
+  for (const b of batches) {
+    await null;
+    const n = b.length;
+    rows += n;
+    for (let pass = 0; pass < passes; pass++) {
+      let fast = 0, slow = 0, peak = 0, above = false;
+      for (let i = 0; i < n; i++) {
+        const tokens = b.tokenAmount[i];
+        if (!(tokens > 0)) continue;
+        const price = b.quoteAmount[i] / tokens;
+        fast = fast === 0 ? price : fast + 0.2 * (price - fast);
+        slow = slow === 0 ? price : slow + 0.02 * (price - slow);
+        const now = fast > slow;
+        if (now !== above) crossings++;
+        above = now;
+        if (price > peak) peak = price;
+        const dd = peak > 0 ? 1 - price / peak : 0;
+        if (dd > maxDrawdown) maxDrawdown = dd;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      traders.add(b.trader[i] + b.hour * 1e6);
+      const minute = Math.floor(b.timeMs[i] / 6e4);
+      const tokens = b.tokenAmount[i];
+      const price = tokens > 0 ? b.quoteAmount[i] / tokens : 0;
+      const c = candles.get(minute);
+      if (!c) candles.set(minute, { o: price, h: price, l: price, c: price, v: tokens });
+      else { if (price > c.h) c.h = price; if (price < c.l) c.l = price; c.c = price; c.v += tokens; }
+    }
+  }
+  return { rows, traders: traders.size, candles: candles.size, crossings, maxDrawdown };
+}
+function hotKernel(arr) {
+  let sum = 0, mx = 0;
+  for (let i = 0; i < arr.length; i++) { const w = arr[i] * 1.01 - 0.005 * (i & 31); sum += w; if (w > mx) mx = w; }
+  return sum + mx;
+}
+"#,
+    );
+    for i in 0..300 {
+        code.push_str(&format!(
+            "function f{i}(x, y) {{ let s = x + {i}; for (let j = 0; j < 4; j++) s = ((s * 3 + y + j) ^ {k}) & 0x7fffffff; return s; }}\n",
+            k = (i * 17 + 5) & 255
+        ));
+    }
+    code.push_str("const FNS = [");
+    code.push_str(
+        &(0..300)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    code.push_str("];\n");
+    code + &program(
+        r#"
+        scan: async () => {
+            const before = typeof globalThis.mark;
+            globalThis.mark = 1;
+            const batches = [];
+            for (let h = 0; h < 3; h++) batches.push(batch(h, 50000));
+            return { before, ...(await scan(batches, 2)) };
+        },
+        many: async () => {
+            let acc = 0;
+            for (let k = 0; k < FNS.length; k++) { const fn = FNS[k]; for (let c = 0; c < 1000; c++) acc = (acc + fn(c, acc & 15)) & 0x7fffffff; }
+            const arr = new Float64Array(8000);
+            for (let i = 0; i < arr.length; i++) arr[i] = (i % 97) * 0.13 + 1.0;
+            for (let r = 0; r < 4000; r++) acc += hotKernel(arr);
+            return acc;
+        },
+        tiny: async (ctx, args) => (args.q ?? 1) * 2
+        "#,
+    )
+}
+
+fn sandbox(tiering: &Arc<AdaptiveSafe>) -> Fake {
+    let config = SandboxConfig {
+        workers: 1,
+        tiering: tiering.clone(),
+        ..SandboxConfig::default()
+    };
+    let mut fake = Fake::with_config(Arc::new(MemoryHistory::default()), config);
+    fake.load("b", &bundle()).unwrap();
+    fake
+}
+
+/// Runs `function` `n` times: (results, billed CPU, probe or not).
+fn runs(fake: &mut Fake, t: &AdaptiveSafe, function: &str, n: usize) -> Vec<(Value, f64, bool)> {
+    (0..n)
+        .map(|_| {
+            let probes = TieringStats::get(&t.stats.probes);
+            let ran = fake.run("b", function, json!({}));
+            let probe = TieringStats::get(&t.stats.probes) > probes;
+            (ran.ok().clone(), ran.usage.cpu_ms, probe)
+        })
+        .collect()
+}
+
+#[test]
+fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
+    let tiering = Arc::new(AdaptiveSafe::new(true, Tuning::default()));
+    let mut fake = sandbox(&tiering);
+
+    // Tiny: never probed, never Safe.
+    for q in 0..20 {
+        assert_eq!(fake.run("b", "tiny", json!({ "q": q })).ok(), &json!(q * 2));
+    }
+    assert_eq!(TieringStats::get(&tiering.stats.probes), 0);
+    assert_eq!(TieringStats::get(&tiering.stats.set_priority_calls), 0);
+    assert_eq!(tiering.phase("b", "tiny"), Some(Phase::Learning));
+
+    // Many functions + hot kernel: Safe is far slower, the key stays Normal;
+    // every probe is billed at most the Normal median.
+    let many = runs(&mut fake, &tiering, "many", 14);
+    assert!(many.windows(2).all(|w| w[0].0 == w[1].0));
+    assert_eq!(
+        tiering.phase("b", "many"),
+        Some(Phase::Normal(NormalReason::SafeNotFaster)),
+        "{:?}",
+        tiering.snapshot()
+    );
+    let mut normal: Vec<f64> = many[1..].iter().filter(|r| !r.2).map(|r| r.1).collect();
+    normal.sort_by(f64::total_cmp);
+    let probes: Vec<f64> = many.iter().filter(|r| r.2).map(|r| r.1).collect();
+    assert!(!probes.is_empty());
+    assert!(
+        probes.iter().all(|p| *p <= normal[normal.len() - 1]),
+        "probes billed {probes:?}, Normal {normal:?}"
+    );
+    assert!(TieringStats::get(&tiering.stats.probe_unbilled_us) > 0);
+
+    // Long scan in the same bundle: learns Safe, same results, fresh
+    // context each time.
+    let scan = runs(&mut fake, &tiering, "scan", 16);
+    assert!(scan.windows(2).all(|w| w[0].0 == w[1].0));
+    assert_eq!(scan[0].0["before"], json!("undefined"));
+    assert_eq!(scan[0].0["rows"], json!(150_000));
+    let view = tiering
+        .snapshot()
+        .into_iter()
+        .find(|v| v.function == "scan")
+        .unwrap();
+    assert_eq!(view.phase, Phase::Safe, "{view:?}");
+    assert!(view.learned_safe.unwrap() <= 0.93 * view.learned_normal.unwrap());
+    // After learning, the scan runs Safe; the other keys keep their mode.
+    let safe_runs = TieringStats::get(&tiering.stats.runs_safe);
+    runs(&mut fake, &tiering, "scan", 2);
+    assert_eq!(TieringStats::get(&tiering.stats.runs_safe), safe_runs + 2);
+    let probes = TieringStats::get(&tiering.stats.probes);
+    runs(&mut fake, &tiering, "many", 2);
+    assert_eq!(fake.run("b", "tiny", json!({ "q": 2 })).ok(), &json!(4));
+    assert_eq!(TieringStats::get(&tiering.stats.probes), probes);
+    assert_eq!(TieringStats::get(&tiering.stats.decided_safe), 1);
+    fake.shutdown();
+}
+
+#[test]
+fn off_never_calls_set_priority() {
+    let tiering = Arc::new(AdaptiveSafe::new(false, Tuning::default()));
+    let mut fake = sandbox(&tiering);
+    for function in ["tiny", "many", "scan", "many", "scan"] {
+        for _ in 0..6 {
+            fake.run("b", function, json!({})).ok();
+        }
+    }
+    assert_eq!(TieringStats::get(&tiering.stats.set_priority_calls), 0);
+    assert_eq!(TieringStats::get(&tiering.stats.probes), 0);
+    assert!(tiering.snapshot().is_empty());
+    fake.shutdown();
+}

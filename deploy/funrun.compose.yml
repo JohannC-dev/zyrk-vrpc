@@ -48,6 +48,10 @@ services:
       FUNRUN_SANDBOX_RECYCLE_PERCENT: ${FUNRUN_SANDBOX_RECYCLE_PERCENT:-50}
       FUNRUN_SANDBOX_TRIM_PERCENT: ${FUNRUN_SANDBOX_TRIM_PERCENT:-75}
       FUNRUN_SANDBOX_SHED_PERCENT: ${FUNRUN_SANDBOX_SHED_PERCENT:-95}
+      # V8 efficiency mode learned per (program version, function): long
+      # functions measured faster with it (>= 7 %) run with it. 0: off, every
+      # execution exactly as before (crates/funrun-sandbox/README.md).
+      FUNRUN_ADAPTIVE_SAFE: ${FUNRUN_ADAPTIVE_SAFE:-1}
       # Programs per account (DELETE frees a place at once).
       FUNRUN_MAX_PROGRAMS: ${FUNRUN_MAX_PROGRAMS:-32}
       # --- Per account.

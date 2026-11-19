@@ -25,6 +25,7 @@ use crate::engine::{BufferBudget, buffer_allocator};
 use crate::frame::Outbox;
 use crate::headroom::{Headroom, SandboxStats, Slot, TrimBackoff, process_rss};
 use crate::natives;
+use crate::tiering::{AdaptiveSafe, Ended, ExecBounds, Sample, TierMode};
 use crate::watchdog::{
     Limits, ReadClock, Running, Squeeze, StopReason, Watchdog, clock_ns, current_thread_clock,
 };
@@ -165,6 +166,8 @@ pub struct Shared {
     pub headroom: Arc<Headroom>,
     /// [`crate::SandboxConfig::code_cache`].
     pub code_cache: bool,
+    /// [`crate::SandboxConfig::tiering`]: Normal or Safe per execution.
+    pub tiering: Arc<AdaptiveSafe>,
 }
 
 /// Runs a worker until `Stop` or until its channel closes.
@@ -438,6 +441,9 @@ struct Engine {
     /// Compile bundles from their code cache.
     code_cache: bool,
     stats: Arc<SandboxStats>,
+    /// Priority the isolate has now (`crate::tiering`); a new isolate is
+    /// Normal (V8's default).
+    mode: TierMode,
 }
 
 impl Drop for Engine {
@@ -478,6 +484,7 @@ impl Engine {
             runs_above: 0,
             code_cache: shared.code_cache,
             stats: shared.headroom.stats.clone(),
+            mode: TierMode::Normal,
         };
         engine.guard.reset(&mut engine.isolate);
         engine
@@ -548,6 +555,19 @@ impl Engine {
     fn clean(&mut self) {
         self.isolate.low_memory_notification();
         self.guard.reset(&mut self.isolate);
+    }
+
+    /// Gives the isolate `mode` before an execution (no call when it has it
+    /// already: with adaptive Safe off, never).
+    fn set_mode(&mut self, mode: TierMode, tiering: &AdaptiveSafe) {
+        if tiering.enabled() && self.mode != mode {
+            crate::tiering::set_priority(&mut self.isolate, mode);
+            self.mode = mode;
+            tiering
+                .stats
+                .set_priority_calls
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Heap in use plus array buffers, garbage included.
@@ -681,6 +701,18 @@ fn run_execution(
     .to_string();
 
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
+    // Normal or Safe (`crate::tiering`): no cleanup either way, both run the
+    // same compiled code.
+    let ticket = shared.tiering.begin(
+        &bundle.hash,
+        &request.function,
+        ExecBounds {
+            cpu_ms: limits.cpu_ms,
+            wall_ms: limits.wall_ms,
+            max_duration_ms: limits.wall_ms.saturating_add(limits.read_wait_ms),
+        },
+    );
+    engine_ref.set_mode(ticket.mode, &shared.tiering);
     let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
@@ -806,13 +838,45 @@ fn run_execution(
         }
         other => other,
     };
-    let usage = usage(
+    let mut usage = usage(
         Some(&state.borrow()),
         peak,
         output_bytes,
         running.upkeep_ns(),
     );
+    // A Safe probe is billed at most what Normal costs (its median).
+    usage.cpu_ms = shared.tiering.record(
+        &bundle.hash,
+        &request.function,
+        ticket,
+        ended(&outcome),
+        Sample {
+            cpu_ms: usage.cpu_ms,
+            wall_ms: usage.wall_ms,
+            read_bytes: usage.read_bytes,
+        },
+    );
     (outcome, usage, after)
+}
+
+/// For the learning: limits the mode can change (time, memory, stack).
+fn ended(outcome: &Outcome) -> Ended {
+    match outcome {
+        Outcome::Ok(_) => Ended::Ok,
+        Outcome::Failed(f)
+            if f.kind == FailureKind::Limit
+                && [
+                    codes::CPU_LIMIT,
+                    codes::WALL_LIMIT,
+                    codes::MEMORY_LIMIT,
+                    codes::STACK_LIMIT,
+                ]
+                .contains(&f.code.as_str()) =>
+        {
+            Ended::Limit
+        }
+        Outcome::Failed(_) => Ended::Failed,
+    }
 }
 
 pub fn read_time_failure(limits: &ExecLimits) -> Failure {
@@ -843,6 +907,8 @@ fn load_bundle(
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
+    // Bundles are validated as today.
+    engine_ref.set_mode(TierMode::Normal, &shared.tiering);
     let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,

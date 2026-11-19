@@ -370,7 +370,7 @@ pour ne jamais déployer rust sans funrun).
    Interrupteurs du chemin de lecture (`docs/READ_PATH.md`) : funrun vide
    l'environnement de chaque sandbox et ne lui passe que la liste
    `funrun::sandbox::FORWARDED_ENV` : `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`,
-   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`,
+   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`, `FUNRUN_ADAPTIVE_SAFE`,
    `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`,
    `FUNRUN_SANDBOX_RECYCLE_PERCENT` et les neuf
    `TOKEN_HISTORY_*` (`READ_QUEUE`, `READ_DEPTH`, `WINDOW_PLAN`,
