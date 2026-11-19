@@ -224,6 +224,7 @@ Sans `mint`, un déclencheur vaut pour tous les tokens.
 | Méthode | Rôle |
 | --- | --- |
 | `ctx.data.walletTrades(wallet, q)` / `tokenTrades(mint, q)` | trades en colonnes, une heure par lot ; `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}` (31 jours au plus) |
+| `ctx.data.tokenTradesMany({ tokens \| tokenWindows, sinceMs, untilMs, … })` | les trades de plusieurs tokens heure par heure : pour chaque heure, le lot de chaque token (celui de `tokenTrades`), avec `token` et `tokenIndex` ; beaucoup plus rapide à froid qu'une boucle de `tokenTrades` (voir FUNCTIONS.md) |
 | `ctx.data.tokenTotals(mint, {quote?})` | volume depuis la création (SOL par défaut, `"auto"` ou un mint) |
 | `ctx.data.tokenInfo(mint)` | métadonnées et création, sans volumes |
 | `ctx.data.volumeSearch(params)` | tokens classés par volume (SOL par défaut ou un mint, jamais `"auto"`) |

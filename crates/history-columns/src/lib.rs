@@ -50,6 +50,7 @@ pub mod derived;
 pub mod export;
 mod flat;
 mod hint;
+mod many;
 #[doc(hidden)]
 pub mod profile;
 mod row;
@@ -422,6 +423,9 @@ pub struct ColumnsReader {
     derived: Mutex<HashMap<i64, Arc<derived::Partial>>>,
     /// Hours read from derived files so far (tests, measurements).
     derived_hours: std::sync::atomic::AtomicU64,
+    /// Trades a group of a `tokenTradesMany` hour gathers at most
+    /// (`many::GROUP_TRADES`; lowered by tests).
+    many_group_trades: u64,
     _ticker: Option<Ticker>,
 }
 
@@ -472,6 +476,7 @@ impl ColumnsReader {
             window_plans: Default::default(),
             derived: Mutex::new(HashMap::new()),
             derived_hours: Default::default(),
+            many_group_trades: many::GROUP_TRADES,
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
@@ -502,6 +507,14 @@ impl ColumnsReader {
     #[doc(hidden)]
     pub fn with_hint_budget_ns(mut self, ns: u64) -> Self {
         self.hint_budget_ns = ns;
+        self
+    }
+
+    /// This reader with `tokenTradesMany` groups of at most `n` trades
+    /// (tests: groups of one token each with `n = 1`).
+    #[doc(hidden)]
+    pub fn with_many_group_trades(mut self, n: u64) -> Self {
+        self.many_group_trades = n;
         self
     }
 
@@ -830,10 +843,7 @@ impl ColumnsReader {
                     } else {
                         BatchSource::Live
                     });
-                    let mut batch = HourBatch::empty(hour, source, t.with_signatures);
-                    if let Some(mask) = r.batch_columns() {
-                        batch = batch.select(mask);
-                    }
+                    let batch = empty_batch(r, t, hour, source);
                     if let Some((limits, streak)) = ahead.as_mut() {
                         ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
                     }
@@ -842,43 +852,9 @@ impl ColumnsReader {
                 continue;
             };
             let source = source.unwrap_or_default();
-            let skipped = scan.skipped();
-            if skipped > 0 && !r.allow_partial {
-                return Err(error(
-                    "partial_coverage",
-                    format!(
-                        "hour {hour} holds {skipped} operation(s) of this scope that normalization rejects; retry with allowPartial"
-                    ),
-                    None,
-                ));
-            }
-            let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
             let t0 = std::time::Instant::now();
-            let skipped_times = if stop.is_some() {
-                scan.skipped_times()
-            } else {
-                Vec::new()
-            };
-            let mut batch = scan.finish(hour, source, complete);
-            if r.columns
-                .is_some_and(|m| m & funrun_proto::columns::column::SIGNAL_FLAGS != 0)
-            {
-                let marks = match source {
-                    BatchSource::Sealed => {
-                        signals::load(&self.dir, &c.store.db, hour).map_err(read_error)?
-                    }
-                    BatchSource::Live => None,
-                };
-                signals::fill(
-                    marks.as_deref(),
-                    &batch.line,
-                    &batch.op,
-                    &mut batch.signal_flags,
-                );
-            }
-            if let Some(mask) = r.batch_columns() {
-                batch = batch.select(mask);
-            }
+            let (batch, skipped_times) =
+                self.scan_batch(c, r, t, &plan.coverage, hour, source, scan, stop.is_some())?;
             profile::add(9, t0);
             if let Some((limits, streak)) = ahead.as_mut() {
                 ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
@@ -886,6 +862,60 @@ impl ColumnsReader {
             return Ok(done(Some(batch), skipped_times, None, plan.coverage));
         }
         Ok(done(None, Vec::new(), None, plan.coverage))
+    }
+
+    /// The batch of a non-empty scan of `hour` (and, with `times`, the
+    /// timestamps of its rejected operations): `partial_coverage` when it
+    /// holds rejected operations and the read does not allow them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_batch(
+        &self,
+        c: &Conn,
+        r: &ReadRequest,
+        t: &Target,
+        coverage: &Value,
+        hour: i64,
+        source: BatchSource,
+        scan: slim::HourScan,
+        times: bool,
+    ) -> Result<(HourBatch, Vec<Option<i64>>), ReadError> {
+        let skipped = scan.skipped();
+        if skipped > 0 && !r.allow_partial {
+            return Err(error(
+                "partial_coverage",
+                format!(
+                    "hour {hour} holds {skipped} operation(s) of this scope that normalization rejects; retry with allowPartial"
+                ),
+                None,
+            ));
+        }
+        let complete = skipped == 0 && hour_complete(coverage, hour, t.since, t.until);
+        let skipped_times = if times {
+            scan.skipped_times()
+        } else {
+            Vec::new()
+        };
+        let mut batch = scan.finish(hour, source, complete);
+        if r.columns
+            .is_some_and(|m| m & funrun_proto::columns::column::SIGNAL_FLAGS != 0)
+        {
+            let marks = match source {
+                BatchSource::Sealed => {
+                    signals::load(&self.dir, &c.store.db, hour).map_err(read_error)?
+                }
+                BatchSource::Live => None,
+            };
+            signals::fill(
+                marks.as_deref(),
+                &batch.line,
+                &batch.op,
+                &mut batch.signal_flags,
+            );
+        }
+        if let Some(mask) = r.batch_columns() {
+            batch = batch.select(mask);
+        }
+        Ok((batch, skipped_times))
     }
 
     /// One short read transaction: hour list, coverage, postings, table
@@ -1213,6 +1243,21 @@ fn hour_complete(cov: &Value, hour: i64, since: i64, until: i64) -> bool {
     a >= horizon && b <= served && !gap
 }
 
+/// The batch of an hour of the window with nothing to deliver but its
+/// (incomplete) coverage.
+pub(crate) fn empty_batch(
+    r: &ReadRequest,
+    t: &Target,
+    hour: i64,
+    source: BatchSource,
+) -> HourBatch {
+    let batch = HourBatch::empty(hour, source, t.with_signatures);
+    match r.batch_columns() {
+        Some(mask) => batch.select(mask),
+        None => batch,
+    }
+}
+
 const STORAGE: [&str; 2] = ["storage_busy", "history_unavailable"];
 
 fn error(code: &str, message: String, retry_after_ms: Option<u64>) -> ReadError {
@@ -1261,6 +1306,13 @@ impl HistoryReader for ColumnsReader {
 
     fn hint_reads(&self, requests: &[ReadRequest]) {
         self.hint_batch(requests)
+    }
+
+    fn read_many(
+        &self,
+        cursor: &mut funrun_proto::many::ManyCursor,
+    ) -> Result<Option<funrun_proto::many::ManyBatch>, ReadError> {
+        self.read_many_cursor(cursor)
     }
 
     fn token_totals(&self, mint: &str, quote: Option<&str>) -> Result<Value, ReadError> {

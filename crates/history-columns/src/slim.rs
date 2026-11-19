@@ -103,10 +103,7 @@ pub(crate) fn token_hour(
     let me = Key::of(t.key);
     let mut mine: Option<u32> = None;
     let mut others: HashSet<u32> = HashSet::new();
-    let mut trades = Vec::new();
-    let mut skipped_times = Vec::new();
-    // Every trade of the token in the hour is in the window.
-    let mut whole = true;
+    let mut acc = Acc::default();
     let chunks: Vec<usize> = blocks
         .iter()
         .map(|&b| p.chunk_of(b).context("block without chunk"))
@@ -131,6 +128,30 @@ pub(crate) fn token_hour(
                 }
             }
         }
+        acc.add(&piece, mine, t);
+    }
+    acc.finish(p, t, mask)
+}
+
+/// A token's trades of an hour, gathered chunk by chunk (in the order of
+/// its blocks) from the decoded chunks of its derived file.
+#[derive(Default)]
+pub(crate) struct Acc {
+    trades: Vec<Trade>,
+    skipped_times: Vec<Option<i64>>,
+    /// Some trade of the token in a chunk added is outside the window.
+    cut: bool,
+}
+
+impl Acc {
+    /// The trades of `piece` of token `mine` (its id in the hour's keys;
+    /// `None`: not in the hour) in the window and side of `t`.
+    pub(crate) fn add(
+        &mut self,
+        piece: &crate::compute::hour::Piece,
+        mine: Option<u32>,
+        t: &Target,
+    ) {
         let mut at = 0usize;
         for r in &piece.runs {
             let range = at..at + r.n as usize;
@@ -140,20 +161,20 @@ pub(crate) fn token_hour(
             }
             for s in &r.skipped {
                 if s.is_none_or(|ts| t.in_window(ts)) {
-                    skipped_times.push(*s);
+                    self.skipped_times.push(*s);
                 }
             }
             for j in range {
                 let time = piece.time[j];
                 if !t.in_window(time) {
-                    whole = false;
+                    self.cut = true;
                     continue;
                 }
                 let side = piece.side[j];
                 if !t.accepts(side) {
                     continue;
                 }
-                trades.push(Trade {
+                self.trades.push(Trade {
                     line: piece.line[j],
                     op: piece.op[j],
                     slot: piece.slot[j],
@@ -171,64 +192,110 @@ pub(crate) fn token_hour(
             }
         }
     }
-    let market_flags = mask & column::M_FLAGS != 0;
-    if market_flags {
-        if t.side == SideFilter::Any {
-            // The chain bits of the file are over the token's whole hour:
-            // a batch holding only part of it checks other pairs of trades.
-            if !whole {
-                return Ok(None);
-            }
-        } else {
-            // A read of one side checks no chain (`batch::chain`).
-            let chain = mf::CHAIN_BREAK
-                | mf::CHAIN_UNCHECKED
-                | mf::QUOTE_CHAIN_BREAK
-                | mf::QUOTE_CHAIN_UNCHECKED;
-            for x in &mut trades {
-                x.flags = (x.flags & !chain) | mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
+
+    /// The token's hour for a read of columns `mask`; `None`: the file
+    /// cannot answer it exactly (read the blocks).
+    pub(crate) fn finish(self, p: &Partial, t: &Target, mask: u64) -> Result<Option<Slim>> {
+        let Some(ready) = self.prepare(t, mask) else {
+            return Ok(None);
+        };
+        let names = p.addresses(&ready.ids)?;
+        Ok(Some(ready.finish(names)))
+    }
+
+    /// [`Acc::finish`] but the addresses: the trades kept, and the ids
+    /// ([`Ready::ids`]) whose addresses [`Ready::finish`] takes.
+    pub(crate) fn prepare(self, t: &Target, mask: u64) -> Option<Ready> {
+        let Acc {
+            mut trades,
+            skipped_times,
+            cut,
+        } = self;
+        let market_flags = mask & column::M_FLAGS != 0;
+        if market_flags {
+            if t.side == SideFilter::Any {
+                // The chain bits of the file are over the token's whole hour:
+                // a batch holding only part of it checks other pairs of trades.
+                if cut {
+                    return None;
+                }
+            } else {
+                // A read of one side checks no chain (`batch::chain`).
+                let chain = mf::CHAIN_BREAK
+                    | mf::CHAIN_UNCHECKED
+                    | mf::QUOTE_CHAIN_BREAK
+                    | mf::QUOTE_CHAIN_UNCHECKED;
+                for x in &mut trades {
+                    x.flags = (x.flags & !chain) | mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
+                }
             }
         }
-    }
-    // Provider order; a repeated `(line, op)` keeps the last one (as
-    // `Scan::finish`; the file holds none).
-    trades.sort_by_key(|x| (x.line, x.op));
-    let mut kept: Vec<Trade> = Vec::with_capacity(trades.len());
-    for x in trades {
-        if kept
-            .last()
-            .is_some_and(|l| (l.line, l.op) == (x.line, x.op))
-        {
-            kept.pop();
+        // Provider order; a repeated `(line, op)` keeps the last one (as
+        // `Scan::finish`; the file holds none).
+        trades.sort_by_key(|x| (x.line, x.op));
+        let mut kept: Vec<Trade> = Vec::with_capacity(trades.len());
+        for x in trades {
+            if kept
+                .last()
+                .is_some_and(|l| (l.line, l.op) == (x.line, x.op))
+            {
+                kept.pop();
+            }
+            kept.push(x);
         }
-        kept.push(x);
-    }
-    let (traders, quotes) = (mask & column::TRADER != 0, mask & column::QUOTE_MINT != 0);
-    let mut ids: Vec<u32> = kept
-        .iter()
-        .flat_map(|x| {
-            [
-                if traders { x.trader } else { NONE },
-                if quotes { x.quote } else { NONE },
-            ]
+        let (traders, quotes) = (mask & column::TRADER != 0, mask & column::QUOTE_MINT != 0);
+        let mut ids: Vec<u32> = kept
+            .iter()
+            .flat_map(|x| {
+                [
+                    if traders { x.trader } else { NONE },
+                    if quotes { x.quote } else { NONE },
+                ]
+            })
+            .filter(|&i| i != NONE)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(Ready {
+            mint: t.key.to_owned(),
+            trades: kept,
+            ids,
+            skipped_times,
+            market_flags,
+            mask,
         })
-        .filter(|&i| i != NONE)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let names = ids
-        .iter()
-        .zip(p.addresses(&ids)?)
-        .map(|(&i, k)| (i, k.text()))
-        .collect();
-    Ok(Some(Slim {
-        mint: t.key.to_owned(),
-        trades: kept,
-        names,
-        skipped_times,
-        market_flags,
-        mask,
-    }))
+    }
+}
+
+/// A token's hour but the addresses of its traders and quotes.
+pub(crate) struct Ready {
+    mint: String,
+    trades: Vec<Trade>,
+    /// The ids (sorted, unique) whose addresses [`Ready::finish`] takes.
+    pub ids: Vec<u32>,
+    skipped_times: Vec<Option<i64>>,
+    market_flags: bool,
+    mask: u64,
+}
+
+impl Ready {
+    /// With `names`, the addresses of [`Ready::ids`] in order.
+    pub(crate) fn finish(self, names: Vec<Key>) -> Slim {
+        let names = self
+            .ids
+            .iter()
+            .zip(names)
+            .map(|(&i, k)| (i, k.text()))
+            .collect();
+        Slim {
+            mint: self.mint,
+            trades: self.trades,
+            names,
+            skipped_times: self.skipped_times,
+            market_flags: self.market_flags,
+            mask: self.mask,
+        }
+    }
 }
 
 impl Slim {

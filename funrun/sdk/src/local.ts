@@ -114,6 +114,11 @@ const computeLine = (r: SavedCompute, row: number): string => {
   return `{${parts.join(",")}}\n`;
 };
 
+/** The natives handed to the bootstrap (`N`); `read` called by `readManyNext`. */
+type Natives = Record<string, unknown> & {
+  read: (...a: unknown[]) => unknown;
+};
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -1005,7 +1010,7 @@ export class LocalRunner {
       charge(jsonBytes(value));
       return guestJson(value);
     };
-    return {
+    const N: Natives = {
       maxDepth: this.limits.account.maxDepth,
       // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
       // off by default): same order of calls and settlements as there; the
@@ -1287,6 +1292,110 @@ export class LocalRunner {
         return bytes.length;
       },
     };
+    // ctx.data.tokenTradesMany, as the service's default reader: each
+    // token read with N.read, its next batch read ahead, the lowest hour
+    // (then the first token) delivered. Handles as the sandbox's (8 open).
+    type Many = {
+      mints: string[];
+      windows: Float64Array;
+      /** side, allowPartial, withSignatures */
+      args: unknown[];
+      /** withMarket, withEvents, withOrder, withTx, columns */
+      rest: unknown[];
+      after: (unknown | null)[];
+      done: boolean[];
+      pending: ({ hour: number } | null)[];
+    };
+    const many = new Map<number, Many>();
+    let nextMany = 0;
+    N.readMany = (
+      mints: unknown,
+      windows: unknown,
+      side: unknown,
+      allowPartial: unknown,
+      withSignatures: unknown,
+      withMarket: unknown,
+      withEvents: unknown,
+      withOrder: unknown,
+      withTx: unknown,
+      columns: unknown,
+    ) => {
+      if (typeof mints !== "string" || !(windows instanceof realm.Float64Array))
+        throw sdkError(program("invalid_argument", "Invalid token windows"));
+      const w = windows as Float64Array;
+      const n = w.length / 2;
+      const list = n === 0 ? [] : mints.split("\n");
+      if (!Number.isInteger(n) || list.length !== n)
+        throw sdkError(program("invalid_argument", "Invalid token windows"));
+      if (n < 1 || n > 5000)
+        throw sdkError(
+          program("invalid_argument", "tokenTradesMany reads 1 to 5000 tokens"),
+        );
+      readAllowed();
+      if (many.size >= 8)
+        throw sdkError(
+          program(
+            "invalid_argument",
+            "At most 8 tokenTradesMany reads are open at once: finish one (or break out of its loop) first",
+          ),
+        );
+      const handle = nextMany++;
+      many.set(handle, {
+        mints: list,
+        windows: w,
+        args: [side, allowPartial, withSignatures],
+        rest: [withMarket, withEvents, withOrder, withTx, columns],
+        after: list.map(() => null),
+        done: list.map(() => false),
+        pending: list.map(() => null),
+      });
+      return handle;
+    };
+    N.readManyNext = (handle: unknown) => {
+      const m = many.get(handle as number);
+      if (m === undefined) return null;
+      let best = -1;
+      try {
+        for (let i = 0; i < m.mints.length; i++) {
+          if (m.pending[i] === null && !m.done[i]) {
+            const b = N.read(
+              "token",
+              m.mints[i],
+              m.windows[2 * i],
+              m.windows[2 * i + 1],
+              m.args[0],
+              m.args[1],
+              m.args[2],
+              m.after[i],
+              ...m.rest,
+            ) as { hour: number } | null;
+            if (b === null) m.done[i] = true;
+            else {
+              m.after[i] = b.hour;
+              m.pending[i] = b;
+            }
+          }
+          const p = m.pending[i];
+          if (p && (best < 0 || p.hour < m.pending[best]!.hour)) best = i;
+        }
+      } catch (error) {
+        many.delete(handle as number);
+        throw error;
+      }
+      if (best < 0) {
+        many.delete(handle as number);
+        return null;
+      }
+      const b = m.pending[best] as Record<string, unknown>;
+      m.pending[best] = null;
+      b.token = m.mints[best];
+      b.tokenIndex = best;
+      return b;
+    };
+    N.readManyDrop = (handle: unknown) => {
+      many.delete(handle as number);
+    };
+    return N;
   }
 
   /** Wall time counted against `wallMs`: history reads left out, as hosted. */

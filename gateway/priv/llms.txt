@@ -245,7 +245,11 @@ and remember that history before `coverage.retentionHorizonMs` is gone
 - **Read many tokens fast.** `tokenTrades(mint, {sinceMs, untilMs, columns: [...]})`
   with only the columns you use ("Only some columns", section 6): about
   2.5x less service time, and about 4x more trades under the same read
-  limit. To aggregate over every token at once, `ctx.compute` (section 7).
+  limit. For a backtest over many tokens, read them all at once with
+  `ctx.data.tokenTradesMany({tokens: [...], sinceMs, untilMs, columns})`
+  ("Many tokens at once", section 6): the same batches, hour by hour, up to
+  5x faster on a cold disk. To aggregate over every token at once,
+  `ctx.compute` (section 7).
 - **Tokens traded against a given quote** (e.g. tokens priced in USDC):
   `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
   mint itself does not return them.
@@ -325,8 +329,8 @@ may tune them. The values are exported by `@johannc-dev/zyrk/limits`.
   can be caught.
 
 **Wall time and history reads.** The time an execution waits for
-`walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`, `volumeSearch`
-and `ctx.compute` (its call and its wait for its turn) is given back to the
+`walletTrades`, `tokenTrades`, `tokenTradesMany`, `tokenTotals`, `tokenInfo`,
+`volumeSearch` and `ctx.compute` (its call and its wait for its turn) is given back to the
 60 s wall limit (in steps of about 0.2 s). Your code, `ctx.jobs.wait`, the
 other `ctx` calls (not `ctx.compute`) and `ctx.storage` still count. One
 read call gives back at most 2 minutes (a read that hangs ends up counting);
@@ -519,6 +523,52 @@ for (const mint of mints) {
   }
 }
 ```
+
+### Many tokens at once: `tokenTradesMany`
+
+History is stored hour by hour, so a loop of `tokenTrades` over many tokens
+re-reads the same hour files once per token, in small scattered pieces; on a
+cold disk the waits dominate. `ctx.data.tokenTradesMany(q)` reads the same
+trades hour by hour instead: each hour opened once for all your tokens, its
+pieces read together, the next hours requested while your code handles the
+current one.
+
+```js
+for await (const b of ctx.data.tokenTradesMany({
+  tokens: mints,                 // every token over sinceMs/untilMs, or
+  // tokenWindows: [{ mint, sinceMs?, untilMs? }],  // one window per token
+  sinceMs, untilMs,
+  columns: ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"],
+  // and the options of tokenTrades: side, allowPartial, with*...
+})) {
+  // b.token: the mint; b.tokenIndex: its index in tokens / tokenWindows.
+}
+```
+
+- **Same batches.** Each batch is exactly the `HourBatch` that
+  `tokenTrades(token, its window)` returns for that hour (same columns,
+  values, `complete`, `skipped`, `addresses`), plus `token` and
+  `tokenIndex`. A token's batches, in order, are those of its own read.
+  Same bytes counted against the read limit.
+- **Order.** Increasing `hour`, then the order of your tokens. A mint may
+  appear twice (two windows): two series of batches.
+- **Fast with fast columns** only and no `with*` option. Otherwise it is
+  still exact (same batches, same order) but reads each token as
+  `tokenTrades` does (no gain), holding one batch per token ahead.
+- **Checked first.** Each window's coverage is checked at the first
+  `next()`: `partial_coverage` and `history_preparing` come before the first
+  batch.
+- **Limits.** 1 to 5000 tokens per read; at most 8 reads open at once per
+  execution (`break`, an error or the end of a read closes it). Same read
+  limits as `tokenTrades`.
+- **Local runs** read each token from its own export, as `tokenTrades`.
+
+Measured cold (disk cache dropped before each run), one real day (24 h,
+about 1 M trades per hour), the tokens with the most SOL volume read with 6
+fast columns on one thread: 200 tokens 2.9 s → 1.8 s, 1000 tokens 6.5 s →
+4.3 s on a local NVMe disk; with a simulated slow disk (1 ms per read missing
+from the cache) 200 tokens 6.5 s → 3.1 s, 1000 tokens 27.8 s → 5.5 s. Same
+bytes read from the disk either way.
 
 ### Market fields (`withMarket`)
 

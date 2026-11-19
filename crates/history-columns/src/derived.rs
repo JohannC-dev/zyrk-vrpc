@@ -872,6 +872,9 @@ pub fn current(dir: &Path, files: &HourFiles, seal: Content) -> Result<(), Unusa
 /// checks read once (a few KB to a few hundred KB), each chunk and page of
 /// keys read and checked when asked for. The file stays open: a rebuild
 /// (rename) does not change what this one reads.
+/// Pages of a file's keys read together ([`Partial::key_pages`]), by page.
+pub(crate) struct KeyPages(std::collections::HashMap<usize, Vec<u8>>);
+
 pub struct Partial {
     file: File,
     f: Footer,
@@ -1030,9 +1033,115 @@ impl Partial {
         let c = self.table.get(i).context("chunk")?;
         let mut z = vec![0u8; c.length as usize];
         token_history::pread::read_exact_at(&self.file, &mut z, c.offset)?;
-        ensure!(crc32fast::hash(&z) == c.crc, "chunk {i} CRC");
-        let raw = zstd::bulk::decompress(&z, MAX_CHUNK)?;
+        self.decode(i, &z)
+    }
+
+    /// `(offset, length, trades)` of chunk `i` in the file.
+    pub(crate) fn chunk_loc(&self, i: usize) -> Option<(u64, u64, u32)> {
+        self.table
+            .get(i)
+            .map(|c| (c.offset, c.length as u64, c.trades))
+    }
+
+    /// The stored bytes of chunks `chunks`, read together: ranges closer
+    /// than [`token_history::pread::GAP`] in one pread, the misses of the
+    /// page cache overlapped through the read queue (`pread::read_packed`).
+    pub(crate) fn read_chunks(&self, chunks: &[usize]) -> Result<token_history::pread::Slices> {
+        let ranges: Vec<(u64, u64)> = chunks
+            .iter()
+            .map(|&i| self.chunk_loc(i).map(|(o, l, _)| (o, l)).context("chunk"))
+            .collect::<Result<_>>()?;
+        token_history::pread::read_packed(&self.file, &ranges, token_history::pread::GAP)
+    }
+
+    /// Chunk `i` from its stored bytes `z`, checked against its CRC.
+    pub(crate) fn decode(&self, i: usize, z: &[u8]) -> Result<Piece> {
+        let c = self.table.get(i).context("chunk")?;
+        ensure!(
+            z.len() == c.length as usize && crc32fast::hash(z) == c.crc,
+            "chunk {i} CRC"
+        );
+        let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
         decode_piece(&raw, c, self.f.hour * HOUR_MS, self.keys())
+    }
+
+    /// Asynchronous readahead of byte ranges `runs` (`(offset, end)`) of the
+    /// file, one [`token_history::pread::HINT_STEP`] per call; the bytes hinted.
+    pub(crate) fn will_need_runs(&self, runs: &[(u64, u64)]) -> u64 {
+        let mut n = 0;
+        for &(mut o, e) in runs {
+            while o < e {
+                let step = token_history::pread::will_need_step(&self.file, o, e - o);
+                o += step;
+                n += step;
+            }
+        }
+        n
+    }
+
+    /// The pages of keys holding `ids`, read together (merged ranges, the
+    /// misses of the page cache overlapped: `pread::read_packed`) and
+    /// checked; for [`Partial::addresses_in`].
+    pub(crate) fn key_pages(&self, ids: &[u32]) -> Result<KeyPages> {
+        let nbin = self.f.nbin as usize;
+        let mut pages: Vec<usize> = ids
+            .iter()
+            .filter(|&&id| id < self.f.nbin)
+            .map(|&id| id as usize * 32 / PAGE)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let ranges: Vec<(u64, u64)> = pages
+            .iter()
+            .map(|&p| {
+                let start = p * PAGE;
+                let end = (start + PAGE).min(nbin * 32);
+                (self.f.dict_off + start as u64, (end - start) as u64)
+            })
+            .collect();
+        let raw =
+            token_history::pread::read_packed(&self.file, &ranges, token_history::pread::GAP)?;
+        let mut out = std::collections::HashMap::with_capacity(pages.len());
+        for (k, &p) in pages.iter().enumerate() {
+            let b = raw.get(k);
+            ensure!(
+                self.pages.get(p) == Some(&crc32fast::hash(b)),
+                "keys page {p} CRC"
+            );
+            out.insert(p, b.to_vec());
+        }
+        Ok(KeyPages(out))
+    }
+
+    /// The addresses of `ids` (sorted, unique), from `pages` (read by
+    /// [`Partial::key_pages`]); a page it lacks is read as
+    /// [`Partial::addresses`] reads it.
+    pub(crate) fn addresses_in(&self, ids: &[u32], pages: &KeyPages) -> Result<Vec<Key>> {
+        let nbin = self.f.nbin;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if id >= nbin {
+                out.push(
+                    self.texts
+                        .get((id - nbin) as usize)
+                        .context("address id")?
+                        .clone(),
+                );
+                continue;
+            }
+            let at = id as usize * 32;
+            let p = at / PAGE;
+            match pages.0.get(&p) {
+                Some(b) => {
+                    let o = at - p * PAGE;
+                    out.push(Key::Bin(
+                        b.get(o..o + 32).context("address id")?.try_into().unwrap(),
+                    ));
+                }
+                None => out.extend(self.addresses(&[id])?),
+            }
+        }
+        Ok(out)
     }
 
     /// The addresses of `ids` (sorted, unique), each page of keys read once

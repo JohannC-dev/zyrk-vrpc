@@ -967,6 +967,17 @@ pub trait HistoryReader: Send + Sync {
     /// disk work of all of them now (nothing decoded, nothing kept for the
     /// reads, no result changed); the default does nothing.
     fn hint_reads(&self, _requests: &[ReadRequest]) {}
+    /// `ctx.data.tokenTradesMany`: the next batch of a read of many tokens
+    /// (`None` after the last). Each token's batches are those
+    /// [`Self::read_hour`] gives its own read, in increasing hour; across
+    /// tokens, increasing hour then token order. The default reads each
+    /// token with [`Self::read_hour`] ([`crate::many::read_merged`]).
+    fn read_many(
+        &self,
+        cursor: &mut crate::many::ManyCursor,
+    ) -> Result<Option<crate::many::ManyBatch>, ReadError> {
+        crate::many::read_merged(self, cursor)
+    }
     /// Small results keep their current JSON shape (`/v1/tokens/{mint}/totals`).
     fn token_totals(&self, mint: &str, quote: Option<&str>)
     -> Result<serde_json::Value, ReadError>;

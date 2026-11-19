@@ -614,6 +614,9 @@ pub struct ExecState {
     /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
     pub outputs: HashMap<u32, crate::natives::Output>,
     pub next_output: u32,
+    /// `ctx.data.tokenTradesMany` reads open (`N.readMany`), by handle.
+    pub many: HashMap<u32, funrun_proto::many::ManyCursor>,
+    pub next_many: u32,
     /// The execution as the watchdog sees it: a compute call stops when it
     /// is stopped (cancelled, out of time, shutdown).
     pub running: Option<Arc<Running>>,
@@ -707,6 +710,8 @@ fn run_execution(
         compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
+        many: HashMap::new(),
+        next_many: 0,
         running: None,
     }));
     let running = Arc::new(
@@ -869,6 +874,8 @@ fn load_bundle(
         compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
+        many: HashMap::new(),
+        next_many: 0,
         running: None,
     }));
     let running = Arc::new(Running::new(

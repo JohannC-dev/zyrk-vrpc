@@ -32,11 +32,14 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 17] = [
+    let functions: [(&str, v8::FunctionCallback); 20] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
         ("hint", hint.map_fn_to()),
+        ("readMany", read_many.map_fn_to()),
+        ("readManyNext", read_many_next.map_fn_to()),
+        ("readManyDrop", read_many_drop.map_fn_to()),
         ("totals", totals.map_fn_to()),
         ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
@@ -402,34 +405,236 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
             return;
         }
     };
+    drop(s);
+    if let Some(object) = batch_value(scope, batch) {
+        rv.set(object.into());
+    }
+}
+
+/// A batch read for the guest: checked, counted against the read limit,
+/// moved into V8 (`None`: an error was thrown).
+fn batch_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    batch: HourBatch,
+) -> Option<v8::Local<'s, v8::Object>> {
     if !batch.consistent() {
-        drop(s);
         throw(
             scope,
             codes::HISTORY_UNAVAILABLE,
             "The history reader returned an inconsistent batch",
             None,
         );
-        return;
+        return None;
     }
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
     s.read_bytes += batch_bytes(&batch);
     if s.read_bytes > s.limits.read_bytes {
         s.read_over = true;
         let message = format!("History reads went over {} bytes", s.limits.read_bytes);
         drop(s);
         throw(scope, codes::READ_LIMIT, &message, None);
-        return;
+        return None;
     }
     let budget = s.budget.clone();
     drop(s);
-    match batch_object(scope, &budget, batch) {
-        Some(object) => rv.set(object.into()),
-        None => throw(
+    let object = batch_object(scope, &budget, batch);
+    if object.is_none() {
+        throw(
             scope,
             codes::MEMORY_LIMIT,
             "History columns went over the array buffer budget (heap_bytes)",
             None,
-        ),
+        );
+    }
+    object
+}
+
+/// `tokenTradesMany` reads open at once per execution at most (each holds
+/// an index connection: two descriptors).
+pub const MAX_MANY_OPEN: usize = 8;
+
+/// `N.readMany(mints, windows, side, allowPartial, withSignatures,
+/// withMarket, withEvents, withOrder, withTx, columns)`: opens a
+/// `tokenTradesMany` read (`mints`: the mints joined by `"\n"`, `windows`:
+/// a `Float64Array` of `since, until` per mint, both made by the
+/// bootstrap); its handle. Reads nothing yet.
+fn read_many(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let request = match many_request(scope, &args) {
+        Ok(r) => r,
+        Err((code, message)) => {
+            throw(scope, code, &message, None);
+            return;
+        }
+    };
+    if !read_allowed(scope) {
+        return;
+    }
+    let cursor = match funrun_proto::many::ManyCursor::new(request) {
+        Ok(c) => c,
+        Err(e) => {
+            throw(scope, &e.code, &e.message, e.retry_after_ms);
+            return;
+        }
+    };
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    if s.many.len() >= MAX_MANY_OPEN {
+        drop(s);
+        let message = format!(
+            "At most {MAX_MANY_OPEN} tokenTradesMany reads are open at once: finish one (or break out of its loop) first"
+        );
+        throw(scope, codes::INVALID_ARGUMENT, &message, None);
+        return;
+    }
+    let handle = s.next_many;
+    s.next_many += 1;
+    s.many.insert(handle, cursor);
+    drop(s);
+    rv.set(v8::Integer::new_from_unsigned(scope, handle).into());
+}
+
+fn many_request(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments,
+) -> Result<funrun_proto::many::ManyRequest, (&'static str, String)> {
+    let invalid = |m: &str| (codes::INVALID_ARGUMENT, m.to_owned());
+    let mints = string_arg(scope, args.get(0))
+        .ok_or_else(|| invalid("tokens must be an array of mint addresses"))?;
+    let windows = v8::Local::<v8::Float64Array>::try_from(args.get(1))
+        .map_err(|_| invalid("Invalid token windows"))?;
+    let n = windows.length() / 2;
+    if n > funrun_proto::many::MAX_TOKENS {
+        return Err(invalid(&format!(
+            "tokenTradesMany reads 1 to {} tokens",
+            funrun_proto::many::MAX_TOKENS
+        )));
+    }
+    let mut ms = vec![0f64; 2 * n];
+    if windows.length() != 2 * n || windows.copy_contents(bytemuck_f64(&mut ms)) != 16 * n {
+        return Err(invalid("Invalid token windows"));
+    }
+    // One string, the mints joined by "\n" (none holds one).
+    let names: Vec<&str> = if n == 0 {
+        Vec::new()
+    } else {
+        mints.split('\n').collect()
+    };
+    if names.len() != n {
+        return Err(invalid("Invalid token windows"));
+    }
+    let mut tokens = Vec::with_capacity(n);
+    for (i, mint) in names.into_iter().enumerate() {
+        let ms_of = |x: f64| (x.is_finite() && x.abs() < 9.0e15).then_some(x.trunc() as i64);
+        let (Some(since_ms), Some(until_ms)) = (ms_of(ms[2 * i]), ms_of(ms[2 * i + 1])) else {
+            return Err((
+                codes::INVALID_WINDOW,
+                "sinceMs and untilMs must be finite numbers".into(),
+            ));
+        };
+        tokens.push(funrun_proto::many::ManyToken {
+            mint: mint.to_owned(),
+            since_ms,
+            until_ms,
+        });
+    }
+    let side = match string_arg(scope, args.get(2)).as_deref() {
+        Some("any") => SideFilter::Any,
+        Some("buy") => SideFilter::Buy,
+        Some("sell") => SideFilter::Sell,
+        _ => return Err(invalid(r#"side must be "buy" or "sell""#)),
+    };
+    let names = args.get(9);
+    let columns = if names.is_null_or_undefined() {
+        None
+    } else {
+        let text = string_arg(scope, names)
+            .ok_or_else(|| invalid("columns must be an array of column names"))?;
+        Some(column_mask(&text).ok_or_else(|| {
+            invalid(
+                "Unknown column in columns (names of HourBatch columns, e.g. \"timeMs\", \"market.flags\")",
+            )
+        })?)
+    };
+    Ok(funrun_proto::many::ManyRequest {
+        tokens,
+        side,
+        allow_partial: args.get(3).is_true(),
+        with_signatures: args.get(4).is_true(),
+        with_market: args.get(5).is_true() || args.get(6).is_true(),
+        with_events: args.get(6).is_true(),
+        with_order: args.get(7).is_true(),
+        with_tx: args.get(8).is_true(),
+        columns,
+    })
+}
+
+/// The bytes of `v` (for `copy_contents`).
+fn bytemuck_f64(v: &mut [f64]) -> &mut [u8] {
+    // SAFETY: any byte pattern is a valid f64; same memory, same length in bytes.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
+}
+
+/// `N.readManyNext(handle)`: the next batch of a `tokenTradesMany` read,
+/// with `token` (its mint) and `tokenIndex` (its place in the tokens asked
+/// for); `null` after the last (the read is then closed). An error closes
+/// the read too.
+fn read_many_next(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let Some(handle) = number_arg(args.get(0)).filter(|n| n.fract() == 0.0 && *n >= 0.0) else {
+        throw(scope, codes::INVALID_ARGUMENT, "Invalid read handle", None);
+        return;
+    };
+    if !read_allowed(scope) {
+        return;
+    }
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    let Some(mut cursor) = s.many.remove(&(handle as u32)) else {
+        rv.set_null();
+        return;
+    };
+    let reader = s.reader.clone();
+    let reads = s.reads.clone();
+    s.read_calls += 1;
+    let result = reads.measure(|| reader.read_many(&mut cursor));
+    let many = match result {
+        Ok(None) => {
+            rv.set_null();
+            return;
+        }
+        Ok(Some(many)) => many,
+        Err(e) => {
+            drop(s);
+            throw(scope, &e.code, &e.message, e.retry_after_ms);
+            return;
+        }
+    };
+    let mint = cursor
+        .request
+        .tokens
+        .get(many.token)
+        .map(|t| t.mint.clone())
+        .unwrap_or_default();
+    s.many.insert(handle as u32, cursor);
+    drop(s);
+    let Some(object) = batch_value(scope, many.batch) else {
+        return;
+    };
+    let key = v8::String::new_from_utf8(scope, b"token", v8::NewStringType::Internalized).unwrap();
+    let value = v8::String::new(scope, &mint).unwrap_or_else(|| v8::String::empty(scope));
+    object.set(scope, key.into(), value.into());
+    let key =
+        v8::String::new_from_utf8(scope, b"tokenIndex", v8::NewStringType::Internalized).unwrap();
+    let value = v8::Number::new(scope, many.token as f64);
+    object.set(scope, key.into(), value.into());
+    rv.set(object.into());
+}
+
+/// `N.readManyDrop(handle)`: closes a `tokenTradesMany` read (`return()`
+/// of its iterator); nothing when already closed.
+fn read_many_drop(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: Rv) {
+    if let Some(handle) = number_arg(args.get(0)).filter(|n| n.fract() == 0.0 && *n >= 0.0) {
+        state(scope).borrow_mut().many.remove(&(handle as u32));
     }
 }
 
