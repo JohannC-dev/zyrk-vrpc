@@ -1311,7 +1311,7 @@ impl HistoryReader for ColumnsReader {
     fn read_many(
         &self,
         cursor: &mut funrun_proto::many::ManyCursor,
-    ) -> Result<Option<funrun_proto::many::ManyBatch>, ReadError> {
+    ) -> Result<funrun_proto::many::ManyStep, ReadError> {
         self.read_many_cursor(cursor)
     }
 

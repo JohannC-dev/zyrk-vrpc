@@ -1,14 +1,16 @@
 //! `ctx.data.tokenTradesMany` over the THP2 files (`HistoryReader::read_many`).
 //!
 //! A read of many tokens with only pre-decoded columns (`ReadRequest::fast`,
-//! derived reads on) is planned once: one read transaction for every
-//! token's postings (its hours and blocks) and every window's coverage.
-//! It then walks the planned hours in increasing order: each hour's derived
-//! file is opened once, the chunks of the hour's tokens read together
-//! (merged ranges through the read queue, `pread::read_packed`), each chunk
-//! decoded once and its trades handed to every token whose blocks name it.
-//! The next hours' chunks are hinted to the kernel (`WILLNEED`) while the
-//! guest consumes the current one.
+//! derived reads on) is planned first, [`PLAN_TOKENS`] tokens per call, in
+//! one read transaction held across those calls: every token's postings
+//! (its hours and blocks), every window's coverage, and the row (revision)
+//! of every hour planned. The read is a snapshot of the hours as planned:
+//! an hour sealed or opened after the plan is not read. It then walks the
+//! planned hours in increasing order: each hour's derived file opened once,
+//! the chunks of the hour's tokens read together (merged ranges through the
+//! read queue, `pread::read_packed`), each chunk decoded once and its
+//! trades handed to every token whose blocks name it. The next hours'
+//! chunks are hinted through the read queue's hint thread (its bounds).
 //!
 //! The batch of a token's hour is the one its own read gives: the same
 //! trades gathered as `slim::token_hour` gathers them (`slim::Acc`), the
@@ -16,32 +18,45 @@
 //! (`ColumnsReader::scan_batch`). Any (token, hour) the files cannot answer
 //! exactly (open hour, missing, stale or corrupt file, `market.flags` of a
 //! cut hour, an hour sealed again since the plan) is read by the token's
-//! own read of that hour (`ColumnsReader::read`). Other reads (columns not
-//! pre-decoded, `with_*` groups, derived reads off) are merged per token
+//! own read of that hour alone. Other reads (columns not pre-decoded,
+//! `with_*` groups, derived reads off) are merged per token
 //! (`funrun_proto::many::read_merged`).
 //!
-//! Memory: one group of a hour's tokens at a time, its trades bounded by
-//! [`GROUP_TRADES`] (the trades of the chunks its tokens name), its chunks
-//! read [`READ_BYTES`] at a time and decoded one by one.
+//! Each call does a bounded share of work (a plan step, a group, or
+//! [`STEP_READS`] own reads) and looks at the cursor's stop between them.
+//!
+//! Memory: the plan holds each token's blocks per planned hour (the hours
+//! of its own trades and open hours; empty incomplete hours are found when
+//! reached), one group of an hour's tokens at a time, its trades bounded
+//! by [`GROUP_TRADES`] (the trades of the chunks its tokens name), its
+//! chunks read [`READ_BYTES`] at a time and decoded one by one.
 use crate::{
     ColumnsReader, Conn, HOUR, Target, compute::hour::Key, derived, empty_batch, error,
     hour_complete, read_error, reload_hours, require, sealed, slim,
 };
 use funrun_proto::columns::{BatchSource, HourBatch, ReadError, ReadRequest, column};
-use funrun_proto::many::{ManyBatch, ManyCursor, ManyRequest};
+use funrun_proto::many::{ManyBatch, ManyCursor, ManyRequest, ManyStep, STEP_READS};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use token_history::read_queue::{HintWork, Queue};
 use token_history::serve::query::{self, MAX_WINDOW_MS};
+use token_history::thp2::HourRow;
 
 /// Trades a group of tokens may gather at most (the trades of the chunks
-/// they name, counted once per token): ~56 MiB of `slim` trades.
-pub(crate) const GROUP_TRADES: u64 = 1 << 20;
+/// they name, counted once per token): ~15 MiB of `slim` trades, and the
+/// group's batches queued before delivery.
+pub(crate) const GROUP_TRADES: u64 = 1 << 18;
 /// Stored chunk bytes read together at most, and chunks (held decoded
 /// together: ~150 KB each at most).
 const READ_BYTES: u64 = 16 << 20;
 const READ_CHUNKS: usize = 256;
-/// Index lookups in flight while a plan is prewarmed (`many_prewarm`).
-const PREWARM: usize = 8;
+/// Tokens planned per call.
+const PLAN_TOKENS: usize = 256;
+/// Index prewarm (`many_prewarm`): lookups per job (short jobs: other
+/// callers' reads take turns with them), and slots of the read queue it
+/// leaves free (its jobs in flight: the queue's depth less these).
+const PREWARM_LOOKUPS: usize = 8;
+const PREWARM_SPARE: usize = 2;
 /// Planned hours hinted ahead of the one read, and their bytes at most.
 const AHEAD_HOURS: usize = 2;
 const AHEAD_BYTES: u64 = 64 << 20;
@@ -57,79 +72,127 @@ enum Entry {
     Empty(BatchSource),
 }
 
+/// A plan in progress (its read transaction open).
+struct Plan {
+    /// Tokens planned so far.
+    next: usize,
+    version: i64,
+    live: token_history::serve::open::LiveCoverage,
+    windows: HashMap<(i64, i64), usize>,
+}
+
 struct State {
     conn: Conn,
-    /// Coverage of each distinct window.
+    plan: Option<Plan>,
+    /// Coverage of each distinct window, the window, its tokens.
     coverage: Vec<Value>,
+    windows: Vec<(i64, i64)>,
+    tokens_of: Vec<Vec<usize>>,
     /// Window (index in `coverage`) of each token.
     window_of: Vec<usize>,
-    /// Hour → its tokens (in token order) and what each has there.
+    /// Hour → its tokens with data or an open hour (in token order), not
+    /// reached yet.
     hours: BTreeMap<i64, Vec<(usize, Entry)>>,
-    /// The hour being read and the position of its next entry.
-    at: Option<(i64, usize)>,
+    /// Hours some window does not cover fully, not reached yet: their
+    /// empty batches are made when reached.
+    incomplete: BTreeSet<i64>,
+    /// Sealed and open hours at the plan.
+    sealed: BTreeSet<i64>,
+    live: BTreeSet<i64>,
+    /// The row of each sealed hour planned with postings, at the plan.
+    rows: HashMap<i64, HourRow>,
+    /// The hour being read, its entries, the position of the next one.
+    at: Option<i64>,
+    current: Vec<(usize, Entry)>,
+    pos: usize,
     /// Batches made, not delivered yet (one group's at most).
     queue: VecDeque<ManyBatch>,
-    /// Hours whose chunks were hinted.
+    /// An error after the batches queued: delivered after them.
+    failed: Option<ReadError>,
+    /// Hours whose chunks were hinted, and the hint stream.
     hinted: BTreeSet<i64>,
+    stream: u64,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if !self.hinted.is_empty()
+            && let Some(q) = Queue::global()
+        {
+            q.hints_read_past(self.stream, i64::MAX);
+            q.hints_end(self.stream);
+        }
+    }
 }
 
 impl ColumnsReader {
-    pub(crate) fn read_many_cursor(
-        &self,
-        cursor: &mut ManyCursor,
-    ) -> Result<Option<ManyBatch>, ReadError> {
+    pub(crate) fn read_many_cursor(&self, cursor: &mut ManyCursor) -> Result<ManyStep, ReadError> {
         if cursor.done {
-            return Ok(None);
+            return Ok(ManyStep::Done);
         }
         let fast = self.reads_derived(&cursor.request.request(0, None));
         if !fast {
             return funrun_proto::many::read_merged(self, cursor);
         }
         let out = self.read_many_fast(cursor);
-        if !matches!(out, Ok(Some(_))) {
+        if !matches!(out, Ok(ManyStep::Batch(_) | ManyStep::Yield)) {
             cursor.done = true;
             cursor.state = None;
         }
         out
     }
 
-    fn read_many_fast(&self, cursor: &mut ManyCursor) -> Result<Option<ManyBatch>, ReadError> {
+    fn read_many_fast(&self, cursor: &mut ManyCursor) -> Result<ManyStep, ReadError> {
         if cursor.state.is_none() {
-            cursor.state = Some(Box::new(self.many_plan(&cursor.request)?));
+            cursor.state = Some(Box::new(self.many_open(&cursor.request)?));
         }
-        let st = cursor
+        let mut st = cursor
             .state
-            .as_mut()
-            .and_then(|s| s.downcast_mut::<State>())
+            .take()
+            .and_then(|s| s.downcast::<State>().ok())
             .ok_or_else(|| error("history_unavailable", "tokenTradesMany state".into(), None))?;
+        let out = self.many_next(cursor, &mut st);
+        cursor.state = Some(st);
+        out
+    }
+
+    fn many_next(&self, cursor: &ManyCursor, st: &mut State) -> Result<ManyStep, ReadError> {
+        let req = &cursor.request;
+        if st.plan.is_some() {
+            cursor.check()?;
+            if !self.many_plan_step(cursor, st)? {
+                return Ok(ManyStep::Yield);
+            }
+        }
+        let mut work = 0;
         loop {
             if let Some(b) = st.queue.pop_front() {
-                return Ok(Some(b));
+                return Ok(ManyStep::Batch(b));
             }
-            // The next hour with entries left.
-            let (hour, pos) = match st.at {
-                Some((h, p)) if p < st.hours[&h].len() => (h, p),
-                _ => {
-                    let after = st.at.map(|(h, _)| h);
-                    let next = match after {
-                        None => st.hours.keys().next().copied(),
-                        Some(h) => st.hours.range(h + 1..).next().map(|(h, _)| *h),
-                    };
-                    let Some(h) = next else {
-                        return Ok(None);
-                    };
-                    st.at = Some((h, 0));
-                    self.many_hint(st, h);
-                    (h, 0)
+            if let Some(e) = st.failed.take() {
+                return Err(e);
+            }
+            if work >= STEP_READS {
+                return Ok(ManyStep::Yield);
+            }
+            cursor.check()?;
+            if st.pos >= st.current.len() && !self.many_enter_next(st) {
+                return Ok(ManyStep::Done);
+            }
+            let hour = st.at.expect("an hour is being read");
+            match self.many_step(req, st, hour, &mut work) {
+                Ok(next) => st.pos = next,
+                Err(e) => {
+                    // Delivered after the batches already made.
+                    st.failed = Some(e);
+                    st.pos = st.current.len();
                 }
-            };
-            let next = self.many_step(&cursor.request, st, hour, pos)?;
-            st.at = Some((hour, next));
+            }
         }
     }
 
-    /// The plan of a read: every token's planned hours, in one read transaction.
-    fn many_plan(&self, req: &ManyRequest) -> Result<State, ReadError> {
+    /// Opens a read: its windows checked, its plan begun.
+    fn many_open(&self, req: &ManyRequest) -> Result<State, ReadError> {
         for t in &req.tokens {
             let (since, until) = (t.since_ms, t.until_ms);
             if since < 0 || until <= since || until.saturating_sub(since) > MAX_WINDOW_MS {
@@ -142,113 +205,162 @@ impl ColumnsReader {
                 ));
             }
         }
-        self.many_prewarm(req);
         let mut c = self.conn(None).map_err(read_error)?;
-        c.store
-            .db
-            .execute_batch("BEGIN")
-            .map_err(|e| read_error(e.into()))?;
-        let plan = self.many_plan_in(&mut c, req);
-        let end = c
-            .store
-            .db
-            .execute_batch(if plan.is_ok() { "COMMIT" } else { "ROLLBACK" });
-        let (coverage, window_of, hours) = plan.map_err(read_error)?;
-        end.map_err(|e| read_error(e.into()))?;
-        // As each token's read: the window's coverage checked first.
-        for cov in &coverage {
-            require(cov, req.allow_partial)?;
-        }
+        let begin = |c: &mut Conn| -> anyhow::Result<Plan> {
+            c.store.db.execute_batch("BEGIN")?;
+            let version: i64 = c
+                .store
+                .db
+                .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if c.version != Some(version) {
+                reload_hours(&mut c.store)?;
+                c.version = Some(version);
+            }
+            let live = self
+                .open
+                .as_ref()
+                .map(|o| o.curves().coverage(&c.store.hours))
+                .unwrap_or_default();
+            Ok(Plan {
+                next: 0,
+                version,
+                live,
+                windows: HashMap::new(),
+            })
+        };
+        let plan = begin(&mut c).map_err(read_error)?;
+        let sealed = c.store.hours.keys().copied().collect();
+        let live = plan.live.hours.clone();
         Ok(State {
             conn: c,
-            coverage,
-            window_of,
-            hours,
+            plan: Some(plan),
+            coverage: Vec::new(),
+            windows: Vec::new(),
+            tokens_of: Vec::new(),
+            window_of: Vec::with_capacity(req.tokens.len()),
+            hours: BTreeMap::new(),
+            incomplete: BTreeSet::new(),
+            sealed,
+            live,
+            rows: HashMap::new(),
             at: None,
+            current: Vec::new(),
+            pos: 0,
             queue: VecDeque::new(),
+            failed: None,
             hinted: BTreeSet::new(),
+            stream: token_history::read_queue::new_stream(),
         })
     }
 
-    /// A hint only: the index pages the plan's lookups visit (each
-    /// token's key, its postings), read on the read queue's I/O threads by
-    /// connections of their own, [`PREWARM`] lookups in flight, so that the
-    /// plan (one connection, one lookup after another) finds them cached.
-    fn many_prewarm(&self, req: &ManyRequest) {
-        let Some(q) = token_history::read_queue::Queue::global() else {
-            return;
-        };
-        if req.tokens.len() < 2 * PREWARM {
-            return;
-        }
-        let mut parts: Vec<Vec<(&str, (i64, i64))>> = vec![Vec::new(); PREWARM];
-        for (i, t) in req.tokens.iter().enumerate() {
-            let days = (t.since_ms / HOUR / 24 - 1, t.until_ms / HOUR / 24 + 1);
-            parts[i % PREWARM].push((t.mint.as_str(), days));
-        }
-        let _ = q.run_all(parts, |part| {
-            let s = token_history::thp2::Store::open(&self.dir)?;
-            for (mint, days) in part {
-                if let Some(id) = s.id(mint)? {
-                    sealed::TokenPostings::read(&s.db, 0, id, days)?;
-                }
+    /// Plans the next [`PLAN_TOKENS`] tokens (their index pages prewarmed
+    /// first); `true` once every token is planned (the transaction ended,
+    /// every window's coverage checked as each token's read checks it).
+    fn many_plan_step(&self, cursor: &ManyCursor, st: &mut State) -> Result<bool, ReadError> {
+        let req = &cursor.request;
+        let from = st.plan.as_ref().map_or(0, |p| p.next);
+        let to = (from + PLAN_TOKENS).min(req.tokens.len());
+        self.many_prewarm(cursor, from..to)?;
+        let step = self.many_plan_in(cursor, st, from..to);
+        let finished = step.as_ref().is_ok_and(|_| to == req.tokens.len());
+        if step.is_err() || finished {
+            st.plan = None;
+            let end =
+                st.conn
+                    .store
+                    .db
+                    .execute_batch(if step.is_ok() { "COMMIT" } else { "ROLLBACK" });
+            step?;
+            end.map_err(|e| read_error(e.into()))?;
+            for cov in &st.coverage {
+                require(cov, req.allow_partial)?;
             }
-            Ok(())
-        });
+            return Ok(true);
+        }
+        step?;
+        Ok(false)
     }
 
-    #[allow(clippy::type_complexity)]
+    /// A hint only: the index pages the plan's lookups of tokens `tokens`
+    /// visit (each token's key, its postings), read on the read queue's I/O
+    /// threads by connections of their own, in short jobs
+    /// ([`PREWARM_LOOKUPS`]), [`PREWARM_SPARE`] slots left free, so that the
+    /// plan (one connection, one lookup after another) finds them cached.
+    fn many_prewarm(
+        &self,
+        cursor: &ManyCursor,
+        tokens: std::ops::Range<usize>,
+    ) -> Result<(), ReadError> {
+        let Some(q) = Queue::global() else {
+            return Ok(());
+        };
+        let req = &cursor.request;
+        if req.tokens.len() < 2 * PREWARM_LOOKUPS {
+            return Ok(());
+        }
+        let all: Vec<(&str, (i64, i64))> = req.tokens[tokens]
+            .iter()
+            .map(|t| {
+                let days = (t.since_ms / HOUR / 24 - 1, t.until_ms / HOUR / 24 + 1);
+                (t.mint.as_str(), days)
+            })
+            .collect();
+        let jobs = q.depth().saturating_sub(PREWARM_SPARE).max(1);
+        for wave in all.chunks(PREWARM_LOOKUPS * jobs) {
+            cursor.check()?;
+            let jobs: Vec<&[(&str, (i64, i64))]> = wave.chunks(PREWARM_LOOKUPS).collect();
+            let _ = q.run_all(jobs, |job| {
+                let s = token_history::thp2::Store::open(&self.dir)?;
+                for (mint, days) in job {
+                    if let Some(id) = s.id(mint)? {
+                        sealed::TokenPostings::read(&s.db, 0, id, *days)?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
     fn many_plan_in(
         &self,
-        c: &mut Conn,
-        req: &ManyRequest,
-    ) -> anyhow::Result<(Vec<Value>, Vec<usize>, BTreeMap<i64, Vec<(usize, Entry)>>)> {
-        let version: i64 = c
-            .store
-            .db
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        if c.version != Some(version) {
-            reload_hours(&mut c.store)?;
-            c.version = Some(version);
-        }
-        let s = &c.store;
-        let live = self
-            .open
-            .as_ref()
-            .map(|o| o.curves().coverage(&s.hours))
-            .unwrap_or_default();
-        let mut windows: HashMap<(i64, i64), usize> = HashMap::new();
-        let mut coverage = Vec::new();
-        let mut window_of = Vec::with_capacity(req.tokens.len());
-        let mut hours: BTreeMap<i64, Vec<(usize, Entry)>> = BTreeMap::new();
-        // A mint asked for twice is planned once per window of days.
-        let mut postings: HashMap<(String, (i64, i64)), Option<sealed::TokenPostings>> =
-            HashMap::new();
-        for (i, t) in req.tokens.iter().enumerate() {
+        cursor: &ManyCursor,
+        st: &mut State,
+        tokens: std::ops::Range<usize>,
+    ) -> Result<(), ReadError> {
+        let req = &cursor.request;
+        let plan = st.plan.as_mut().expect("a plan in progress");
+        let s = &st.conn.store;
+        for i in tokens {
+            cursor.check()?;
+            let t = &req.tokens[i];
             let (since, until) = (t.since_ms, t.until_ms);
-            let w = match windows.get(&(since, until)) {
+            let w = match plan.windows.get(&(since, until)) {
                 Some(&w) => w,
                 None => {
-                    let gaps = query::stored_gaps(s, since, until)?;
-                    coverage.push(query::coverage_with_gaps(s, &live, since, until, gaps)?);
-                    windows.insert((since, until), coverage.len() - 1);
-                    coverage.len() - 1
+                    let gaps = query::stored_gaps(s, since, until).map_err(read_error)?;
+                    st.coverage.push(
+                        query::coverage_with_gaps(s, &plan.live, since, until, gaps)
+                            .map_err(read_error)?,
+                    );
+                    st.windows.push((since, until));
+                    st.tokens_of.push(Vec::new());
+                    plan.windows.insert((since, until), st.coverage.len() - 1);
+                    st.coverage.len() - 1
                 }
             };
-            window_of.push(w);
-            let cov = &coverage[w];
+            st.window_of.push(w);
+            st.tokens_of[w].push(i);
+            let cov = &st.coverage[w];
             // As `ColumnsReader::read_with` and `plan_in`.
             let (first, last) = (since.div_euclid(HOUR) - 1, (until - 1).div_euclid(HOUR) + 1);
             let days = (since / HOUR / 24 - 1, until / HOUR / 24 + 1);
-            let p = match postings.get(&(t.mint.clone(), days)) {
-                Some(p) => p,
-                None => {
-                    let p = match s.id(&t.mint)? {
-                        Some(id) => Some(sealed::TokenPostings::read(&s.db, version, id, days)?),
-                        None => None,
-                    };
-                    postings.entry((t.mint.clone(), days)).or_insert(p)
-                }
+            let p = match s.id(&t.mint).map_err(read_error)? {
+                Some(id) => Some(
+                    sealed::TokenPostings::read(&s.db, plan.version, id, days)
+                        .map_err(read_error)?,
+                ),
+                None => None,
             };
             let window = since.div_euclid(HOUR)..=(until - 1).div_euclid(HOUR);
             for hour in first..=last {
@@ -257,47 +369,110 @@ impl ColumnsReader {
                     .and_then(|p| p.hours.get(&hour))
                     .filter(|_| s.hours.contains_key(&hour));
                 let entry = if let Some(b) = blocks {
+                    if !st.rows.contains_key(&hour)
+                        && let Some(row) =
+                            token_history::thp2::hour_row(&s.db, hour).map_err(read_error)?
+                    {
+                        st.rows.insert(hour, row);
+                    }
                     Entry::Sealed(b.iter().copied().collect())
-                } else if live.hours.contains(&hour) {
+                } else if plan.live.hours.contains(&hour) {
                     Entry::Own
-                } else if window.contains(&hour) && !hour_complete(cov, hour, since, until) {
-                    Entry::Empty(if s.hours.contains_key(&hour) {
-                        BatchSource::Sealed
-                    } else {
-                        BatchSource::Live
-                    })
                 } else {
+                    if window.contains(&hour) && !hour_complete(cov, hour, since, until) {
+                        // Its empty batch is made when the hour is reached.
+                        st.incomplete.insert(hour);
+                    }
                     continue;
                 };
-                hours.entry(hour).or_default().push((i, entry));
+                st.hours.entry(hour).or_default().push((i, entry));
             }
+            plan.next = i + 1;
         }
-        Ok((coverage, window_of, hours))
+        Ok(())
     }
 
-    /// Readahead of the chunks of `hour` and of the next planned hours.
+    /// Moves to the next planned hour (`false`: none left): its entries,
+    /// with an empty batch for each token without data there whose window
+    /// does not cover it fully; its chunks and the next hours' hinted.
+    fn many_enter_next(&self, st: &mut State) -> bool {
+        let next = match (st.hours.keys().next(), st.incomplete.first()) {
+            (Some(&a), Some(&b)) => a.min(b),
+            (Some(&a), None) => a,
+            (None, Some(&b)) => b,
+            (None, None) => return false,
+        };
+        if let Some(prev) = st.at
+            && st.hinted.contains(&prev)
+            && let Some(q) = Queue::global()
+        {
+            // Read: no longer in flight at the disk, nor worth sending.
+            q.hints_read_past(st.stream, prev);
+        }
+        let mut entries = st.hours.remove(&next).unwrap_or_default();
+        if st.incomplete.remove(&next) && !st.live.contains(&next) {
+            let source = if st.sealed.contains(&next) {
+                BatchSource::Sealed
+            } else {
+                BatchSource::Live
+            };
+            let has: BTreeSet<usize> = entries.iter().map(|(t, _)| *t).collect();
+            let mut empty = Vec::new();
+            for (w, &(since, until)) in st.windows.iter().enumerate() {
+                let window = since.div_euclid(HOUR)..=(until - 1).div_euclid(HOUR);
+                if !window.contains(&next) || hour_complete(&st.coverage[w], next, since, until) {
+                    continue;
+                }
+                empty.extend(
+                    st.tokens_of[w]
+                        .iter()
+                        .filter(|t| !has.contains(t))
+                        .map(|&t| (t, Entry::Empty(source))),
+                );
+            }
+            if !empty.is_empty() {
+                entries.extend(empty);
+                entries.sort_by_key(|(t, _)| *t);
+            }
+        }
+        st.at = Some(next);
+        st.current = entries;
+        st.pos = 0;
+        self.many_hint(st, next);
+        true
+    }
+
+    /// Readahead of the chunks of `hour` and of the next planned hours,
+    /// queued on the read queue's hint thread (its in-flight bound and
+    /// fairness), one job per hour.
     fn many_hint(&self, st: &mut State, hour: i64) {
+        if Queue::global().is_none() {
+            return;
+        }
         let mut bytes = 0u64;
-        let next: Vec<i64> = st
-            .hours
-            .range(hour..)
+        let next: Vec<i64> = std::iter::once(hour)
+            .chain(st.hours.range(hour + 1..).map(|(h, _)| *h))
             .take(1 + AHEAD_HOURS)
-            .map(|(h, _)| *h)
             .collect();
         for h in next {
             if bytes >= AHEAD_BYTES {
                 break;
             }
-            if !st.hinted.insert(h) {
+            if st.hinted.contains(&h) {
                 continue;
             }
-            let Ok(Some(row)) = token_history::thp2::hour_row(&st.conn.store.db, h) else {
+            let Some(row) = st.rows.get(&h) else {
                 continue;
             };
-            let Ok(p) = self.derived_hour(&st.conn.store.db, h, &row) else {
+            let Ok(p) = self.derived_hour(&st.conn.store.db, h, row) else {
                 continue;
             };
-            let mut ranges: Vec<(u64, u64)> = st.hours[&h]
+            let entries = if h == hour {
+                &st.current
+            } else {
+                &st.hours[&h]
+            };
+            let mut ranges: Vec<(u64, u64)> = entries
                 .iter()
                 .filter_map(|(_, e)| match e {
                     Entry::Sealed(b) => Some(b),
@@ -316,34 +491,46 @@ impl ColumnsReader {
                     _ => runs.push((o, e)),
                 }
             }
+            // `(offset, length)` runs, within the room left.
             let room = AHEAD_BYTES - bytes;
-            let mut kept = Vec::new();
+            let mut kept = VecDeque::new();
             let mut sum = 0;
             for (o, e) in runs {
                 if sum >= room {
                     break;
                 }
-                let e = e.min(o + (room - sum));
-                sum += e - o;
-                kept.push((o, e));
+                let l = (e - o).min(room - sum);
+                sum += l;
+                kept.push_back((o, l));
             }
-            bytes += p.will_need_runs(&kept);
+            let work = HintWork::Ranges {
+                path: derived::path(&self.dir, &row.name),
+                ranges: kept,
+            };
+            if !token_history::pread::will_need_later(st.stream, h, work) {
+                break;
+            }
+            st.hinted.insert(h);
+            bytes += sum;
         }
     }
 
-    /// Reads the entries of `hour` from `pos` (one group of sealed entries,
-    /// or one other entry) into the queue; the position after them.
+    /// Reads the entries of the current `hour` from `st.pos` (one group of
+    /// sealed entries, or own reads up to the work left, or one empty
+    /// batch) into the queue; the position after them.
     fn many_step(
         &self,
         req: &ManyRequest,
         st: &mut State,
         hour: i64,
-        pos: usize,
+        work: &mut usize,
     ) -> Result<usize, ReadError> {
-        let (token, entry) = &st.hours[&hour][pos];
+        let pos = st.pos;
+        let (token, entry) = &st.current[pos];
         let token = *token;
         match entry {
             Entry::Own => {
+                *work += 1;
                 if let Some(b) = self.own_hour(req, token, hour)? {
                     st.queue.push_back(ManyBatch { token, batch: b });
                 }
@@ -360,27 +547,41 @@ impl ColumnsReader {
             }
             Entry::Sealed(_) => {}
         }
-        // A group: the sealed entries from `pos`, within GROUP_TRADES.
-        let row = token_history::thp2::hour_row(&st.conn.store.db, hour).map_err(read_error)?;
-        let part = row.as_ref().map(|row| {
-            self.derived_hour(&st.conn.store.db, hour, row)
-                .inspect_err(|u| derived::report(&row.name, u))
-        });
-        let entries = &st.hours[&hour];
+        *work += 1;
+        // The hour as planned: another revision since (sealed again) is
+        // read by each token's own read.
+        let planned = st.rows.get(&hour);
+        let now = token_history::thp2::hour_row(&st.conn.store.db, hour).map_err(read_error)?;
+        let part = match (planned, &now) {
+            (Some(planned), Some(now)) if planned == now => Some(
+                self.derived_hour(&st.conn.store.db, hour, planned)
+                    .inspect_err(|u| derived::report(&planned.name, u)),
+            ),
+            _ => None,
+        };
+        let (row, p) = match (now, part) {
+            (Some(row), Some(Ok(p))) => (row, p),
+            _ => {
+                // One token's own read (the next ones in the next steps).
+                if let Some(b) = self.own_hour(req, token, hour)? {
+                    st.queue.push_back(ManyBatch { token, batch: b });
+                }
+                return Ok(pos + 1);
+            }
+        };
+        // A group: the sealed entries from `pos`, within the group's trades.
+        let entries = &st.current;
         let mut end = pos;
         let mut sum = 0u64;
         while end < entries.len() {
             let Entry::Sealed(blocks) = &entries[end].1 else {
                 break;
             };
-            let n: u64 = match &part {
-                Some(Ok(p)) => blocks
-                    .iter()
-                    .filter_map(|&b| p.chunk_of(b).and_then(|i| p.chunk_loc(i)))
-                    .map(|(_, _, n)| n as u64)
-                    .sum(),
-                _ => 0,
-            };
+            let n: u64 = blocks
+                .iter()
+                .filter_map(|&b| p.chunk_of(b).and_then(|i| p.chunk_loc(i)))
+                .map(|(_, _, n)| n as u64)
+                .sum();
             if end > pos && sum + n > self.many_group_trades {
                 break;
             }
@@ -388,17 +589,7 @@ impl ColumnsReader {
             end += 1;
         }
         let group: Vec<usize> = (pos..end).collect();
-        let (Some(row), Some(Ok(p))) = (row, part) else {
-            // No current file (or no hour row): each token's own read.
-            for k in group {
-                let token = entries[k].0;
-                if let Some(b) = self.own_hour(req, token, hour)? {
-                    st.queue.push_back(ManyBatch { token, batch: b });
-                }
-            }
-            return Ok(end);
-        };
-        let scans = match self.group_scans(req, st, hour, &p, &group) {
+        let scans = match self.group_scans(req, st, &p, &group) {
             Ok(s) => s,
             Err(e) => {
                 derived::report(&row.name, &derived::Unusable::Corrupt(format!("{e:#}")));
@@ -411,7 +602,7 @@ impl ColumnsReader {
             .as_ref()
             == Some(&row);
         for (k, scan) in group.into_iter().zip(scans) {
-            let token = st.hours[&hour][k].0;
+            let token = st.current[k].0;
             let r = req.request(token, None);
             let t = target(&r);
             let scan = match scan {
@@ -452,19 +643,18 @@ impl ColumnsReader {
         Ok(end)
     }
 
-    /// The trades of each entry `group` of `hour` from file `p`, each chunk
+    /// The trades of each entry `group` of the current hour from file `p`, each chunk
     /// read and decoded once. `None` for a token the file cannot answer
     /// exactly (`slim::Acc::finish`).
     fn group_scans(
         &self,
         req: &ManyRequest,
         st: &State,
-        hour: i64,
         p: &derived::Partial,
         group: &[usize],
     ) -> anyhow::Result<Vec<Option<slim::Slim>>> {
         use anyhow::Context;
-        let entries = &st.hours[&hour];
+        let entries = &st.current;
         let requests: Vec<ReadRequest> = group
             .iter()
             .map(|&k| req.request(entries[k].0, None))
@@ -571,15 +761,18 @@ impl ColumnsReader {
         Ok(out)
     }
 
-    /// Token `token`'s batch of `hour`, from its own read of that hour.
+    /// Token `token`'s batch of `hour`, from its own read of that hour
+    /// alone (none when it has nothing there).
     fn own_hour(
         &self,
         req: &ManyRequest,
         token: usize,
         hour: i64,
     ) -> Result<Option<HourBatch>, ReadError> {
-        let b = self.read(&req.request(token, Some(hour - 1)))?;
-        Ok(b.filter(|b| b.hour == hour))
+        let r = req.request(token, Some(hour - 1));
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+        let o = self.read_bounded(&r, Some((1, far)), None)?;
+        Ok(o.batch.filter(|b| b.hour == hour))
     }
 }
 

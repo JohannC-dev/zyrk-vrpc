@@ -464,6 +464,14 @@ test("tokenTradesMany: each token's batches are those of its own read, hour by h
       for await (const b of ctx.data.tokenTradesMany({ tokens: a.mints, sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
         out.push([b.tokenIndex, b.hour, Array.from(b.line), Array.from(b.quoteAmount), b.token]);
       return out;
+    },
+    manyFirst: async (ctx, a) => {
+      for await (const b of ctx.data.tokenTradesMany({ tokens: a.mints, sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+        return b.tokenIndex;
+    },
+    ownFirst: async (ctx, a) => {
+      for await (const b of ctx.data.tokenTrades(a.mints[0], { sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+        return 0;
     },`;
   const args = { mints: [MINT, other], since: T0, until: T0 + 3 * H };
   const own = await runLocal(bundle(fns), "own", args, { data });
@@ -493,6 +501,14 @@ test("tokenTradesMany: each token's batches are those of its own read, hour by h
   assert.equal(
     many.executions[0]!.usage.readBytes,
     own.executions[0]!.usage.readBytes,
+  );
+  // Only the batches delivered are counted (not the other token's, read ahead).
+  const manyFirst = await runLocal(bundle(fns), "manyFirst", args, { data });
+  const ownFirst = await runLocal(bundle(fns), "ownFirst", args, { data });
+  assert.equal(manyFirst.result, 0);
+  assert.equal(
+    manyFirst.executions[0]!.usage.readBytes,
+    ownFirst.executions[0]!.usage.readBytes,
   );
   rmSync(data, { recursive: true });
 });

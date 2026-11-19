@@ -1010,6 +1010,10 @@ export class LocalRunner {
       charge(jsonBytes(value));
       return guestJson(value);
     };
+    // tokenTradesMany's reads ahead (`readManyNext`): their bytes counted
+    // when delivered, as the service counts them.
+    let readingAhead = false;
+    const aheadBytes = new WeakMap<object, number>();
     const N: Natives = {
       maxDepth: this.limits.account.maxDepth,
       // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
@@ -1111,7 +1115,8 @@ export class LocalRunner {
           this.#warn(
             "A read used a narrower window than its export: its edge hours were cut locally. Values are the service's; the address indexes and market.flags (chainBreak, chainUnchecked) of a cut hour may differ. Export the exact window for byte-identical batches.",
           );
-        charge(hour.bytes);
+        if (readingAhead) aheadBytes.set(hour.batch as object, hour.bytes);
+        else charge(hour.bytes);
         return hour.batch;
       },
       totals: (mint: unknown, quote: unknown) => {
@@ -1358,17 +1363,23 @@ export class LocalRunner {
       try {
         for (let i = 0; i < m.mints.length; i++) {
           if (m.pending[i] === null && !m.done[i]) {
-            const b = N.read(
-              "token",
-              m.mints[i],
-              m.windows[2 * i],
-              m.windows[2 * i + 1],
-              m.args[0],
-              m.args[1],
-              m.args[2],
-              m.after[i],
-              ...m.rest,
-            ) as { hour: number } | null;
+            readingAhead = true;
+            let b;
+            try {
+              b = N.read(
+                "token",
+                m.mints[i],
+                m.windows[2 * i],
+                m.windows[2 * i + 1],
+                m.args[0],
+                m.args[1],
+                m.args[2],
+                m.after[i],
+                ...m.rest,
+              ) as { hour: number } | null;
+            } finally {
+              readingAhead = false;
+            }
             if (b === null) m.done[i] = true;
             else {
               m.after[i] = b.hour;
@@ -1388,6 +1399,16 @@ export class LocalRunner {
       }
       const b = m.pending[best] as Record<string, unknown>;
       m.pending[best] = null;
+      const bytes = aheadBytes.get(b);
+      if (bytes !== undefined) {
+        aheadBytes.delete(b);
+        try {
+          charge(bytes);
+        } catch (error) {
+          many.delete(handle as number);
+          throw error;
+        }
+      }
       b.token = m.mints[best];
       b.tokenIndex = best;
       return b;

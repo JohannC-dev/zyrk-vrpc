@@ -669,15 +669,21 @@ fn a_missing_summary_is_due_and_rebuilt_alone() -> Result<()> {
 
 use funrun_proto::many::{ManyBatch, ManyCursor, ManyRequest, ManyToken};
 
+thread_local! {
+    /// `ManyCursor::ahead_limit` of the reads of `many`.
+    static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(funrun_proto::many::AHEAD_BYTES) };
+}
+
 /// Every batch of a `tokenTradesMany` read.
 fn many(reader: &ColumnsReader, req: ManyRequest) -> Result<Vec<ManyBatch>, ReadError> {
     let mut c = ManyCursor::new(req)?;
+    c.ahead_limit = AHEAD.with(|a| a.get());
     let mut out = Vec::new();
-    while let Some(b) = funrun_proto::columns::HistoryReader::read_many(reader, &mut c)? {
+    while let Some(b) = c.next_batch(reader)? {
         out.push(b);
     }
     // Done: nothing more.
-    assert!(funrun_proto::columns::HistoryReader::read_many(reader, &mut c)?.is_none());
+    assert!(c.next_batch(reader)?.is_none());
     Ok(out)
 }
 
@@ -852,6 +858,101 @@ fn token_trades_many_equals_each_tokens_own_read() -> Result<()> {
     std::fs::remove_file(file(H0 + 2))?;
     let (with, _) = readers(&f)?;
     assert_eq!(same_many_reads(&with), n);
+    Ok(())
+}
+
+/// Reads merged per token (columns not pre-decoded) keeping no batch read
+/// ahead, or a few: the batches of each token's own read all the same.
+#[test]
+fn token_trades_many_merged_reads_within_their_ahead_bytes() -> Result<()> {
+    let f = fixture()?;
+    let (with, _) = readers(&f)?;
+    let mask = column::PRICE | column::LINE | column::OP | column::QUOTE_AMOUNT;
+    for limit in [0, 2 << 10] {
+        AHEAD.with(|a| a.set(limit));
+        let mut n = 0;
+        for tokens in token_lists() {
+            for partial in [false, true] {
+                n += same_many(
+                    &with,
+                    &many_request(tokens.clone(), SideFilter::Any, partial, mask),
+                );
+            }
+        }
+        assert!(n > 100, "{n}");
+    }
+    Ok(())
+}
+
+/// An hour sealed again between the plan and its read (the same trades in
+/// other blocks, its derived file rebuilt): its blocks as planned name
+/// other chunks now, so each token's own read reads it; every token's
+/// batches stay those of its own read.
+#[test]
+fn token_trades_many_reads_an_hour_sealed_again_since_its_plan() -> Result<()> {
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    // The same trades, in blocks of another size.
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..OPEN).map(|h| (h, rows(h, false))).collect();
+    let other = build(&hours, 5, 64)?;
+    let blocks = |d: &std::path::Path| -> Result<u64> {
+        Ok(token_history::thp2::Store::open(d)?
+            .hour_files(H0 + 2)?
+            .unwrap()
+            .row
+            .blocks)
+    };
+    assert_ne!(blocks(&f.dir)?, blocks(other.dir.path())?);
+    let (with, _) = readers(&f)?;
+    let ws = windows();
+    let tokens: Vec<ManyToken> = every_mint()
+        .into_iter()
+        .map(|m| ManyToken {
+            mint: m,
+            since_ms: ws[0].0,
+            until_ms: ws[0].1,
+        })
+        .collect();
+    for mask in [column::FAST, column::FAST & !column::M_FLAGS] {
+        let req = many_request(tokens.clone(), SideFilter::Any, true, mask);
+        let mut c = ManyCursor::new(req.clone()).unwrap();
+        let mut got = Vec::new();
+        // Planned; the hours before H0 + 2 read.
+        while let Some(b) = c.next_batch(&with).unwrap() {
+            let h = b.batch.hour;
+            got.push(b);
+            if h > H0 {
+                break;
+            }
+        }
+        reseal_from(
+            &f.dir,
+            other.dir.path(),
+            H0 + 2,
+            true,
+            Some(&format!("again {mask}")),
+        )?;
+        assert!(matches!(
+            Builder::open(&f.dir)?.build(H0 + 2, false)?,
+            Built::Written(_)
+        ));
+        while let Some(b) = c.next_batch(&with).unwrap() {
+            got.push(b);
+        }
+        assert!(got.iter().any(|b| b.batch.hour == H0 + 2));
+        for i in 0..req.tokens.len() {
+            let own = exact(batches(&with, req.request(i, None))).unwrap();
+            let mine: Vec<HourBatch> = got
+                .iter()
+                .filter(|b| b.token == i)
+                .map(|b| b.batch.clone())
+                .collect();
+            assert_eq!(exact(Ok(mine)).unwrap(), own, "token {i} mask {mask}");
+        }
+    }
     Ok(())
 }
 

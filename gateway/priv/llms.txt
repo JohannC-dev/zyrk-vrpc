@@ -554,13 +554,24 @@ for await (const b of ctx.data.tokenTradesMany({
   appear twice (two windows): two series of batches.
 - **Fast with fast columns** only and no `with*` option. Otherwise it is
   still exact (same batches, same order) but reads each token as
-  `tokenTrades` does (no gain), holding one batch per token ahead.
+  `tokenTrades` does (no gain), holding at most 32 MB of batches read ahead
+  (one more is read again when its turn comes).
 - **Checked first.** Each window's coverage is checked at the first
-  `next()`: `partial_coverage` and `history_preparing` come before the first
-  batch.
+  `next()`: a coverage gap (`partial_coverage`) and `history_preparing` come
+  before the first batch. One exception, as with `tokenTrades`: without
+  `allowPartial`, an hour holding rejected operations fails with
+  `partial_coverage` at its batch, so possibly mid-read (earlier batches
+  already delivered).
+- **A snapshot at the start.** The read covers the hours as they are at the
+  first `next()`: an hour sealed or opened after that is not read (start a
+  new read to see it). An hour sealed again meanwhile is read as it is now.
 - **Limits.** 1 to 5000 tokens per read; at most 8 reads open at once per
   execution (`break`, an error or the end of a read closes it). Same read
-  limits as `tokenTrades`.
+  limits as `tokenTrades`; a long read stops between two pieces of work once
+  the read time is used up. Service memory stays bounded per open read: the
+  hours where each token has trades, one group of an hour's tokens at a time
+  (260,000 trades at most) and, without fast columns, at most 32 MB of
+  batches read ahead.
 - **Local runs** read each token from its own export, as `tokenTrades`.
 
 Measured cold (disk cache dropped before each run), one real day (24 h,

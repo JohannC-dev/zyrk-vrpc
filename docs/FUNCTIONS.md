@@ -434,16 +434,27 @@ ctx.data.tokenTradesMany({
   [colonnes rapides](#ne-lire-que-certaines-colonnes-columns) et sans option
   `with*`, la lecture se fait heure par heure comme décrit. Sinon elle reste
   juste (mêmes lots, même ordre) mais lit chaque token comme `tokenTrades`
-  (aucun gain), en gardant d'avance un lot par token.
+  (aucun gain), en gardant d'avance au plus 32 Mo de lots (un lot de plus
+  est relu quand vient son tour).
 - **Vérifié d'abord.** La couverture de chaque fenêtre est vérifiée au
-  premier `next()` : `partial_coverage` ou `history_preparing` arrivent
-  avant le premier lot, pas au milieu.
+  premier `next()` : un trou de couverture (`partial_coverage`) ou
+  `history_preparing` arrivent avant le premier lot. Seule exception, comme
+  avec `tokenTrades` : sans `allowPartial`, une heure qui contient des
+  opérations rejetées donne `partial_coverage` au moment de son lot, donc
+  possiblement au milieu de la lecture (les lots d'avant sont déjà livrés).
+- **Une photo prise au départ.** La lecture porte sur les heures telles
+  qu'elles sont au premier `next()` : une heure scellée ou ouverte après ce
+  moment n'est pas lue (relancez une lecture pour la voir). Une heure
+  scellée de nouveau entre-temps est lue telle qu'elle est maintenant.
 - **Limites.** 1 à 5 000 tokens par lecture ; 8 lectures ouvertes à la fois
   au plus par exécution (sortir de la boucle par `break`, une erreur ou la
   fin de la lecture la ferment). Mêmes limites de lecture
-  (`read_limit`, temps de lecture) que `tokenTrades`. La mémoire du service
-  reste bornée : il prépare au plus un groupe de tokens d'une heure à la
-  fois.
+  (`read_limit`, temps de lecture) que `tokenTrades` ; une lecture longue
+  s'arrête entre deux morceaux de travail quand le temps de lecture est
+  épuisé. La mémoire du service reste bornée, par lecture ouverte : la liste
+  des heures où chaque token a des trades, un groupe de tokens d'une heure à
+  la fois (260 000 trades au plus) et, hors colonnes rapides, 32 Mo de lots
+  lus d'avance au plus.
 - **En local**, `zyrk dev` lit chaque token dans son export, comme
   `tokenTrades` : exportez chaque token sur sa fenêtre.
 

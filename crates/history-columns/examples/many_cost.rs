@@ -205,7 +205,7 @@ fn main() -> Result<()> {
                     columns: Some(columns),
                 })
                 .expect("request");
-                while let Some(b) = reader.read_many(&mut cursor).expect("read") {
+                while let Some(b) = cursor.next_batch(&reader).expect("read") {
                     each(b.token, &b.batch);
                 }
             }

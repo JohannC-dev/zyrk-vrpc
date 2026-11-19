@@ -2,6 +2,7 @@
 //! never reachable from the global object.
 use funrun_proto::columns::{BatchSource, HourBatch, ReadRequest, Scope, SideFilter};
 use funrun_proto::ipc::{FailureKind, FromSandbox, HostOp};
+use funrun_proto::many::ManyStep;
 
 use std::sync::Arc;
 
@@ -470,7 +471,7 @@ fn read_many(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut 
     if !read_allowed(scope) {
         return;
     }
-    let cursor = match funrun_proto::many::ManyCursor::new(request) {
+    let mut cursor = match funrun_proto::many::ManyCursor::new(request) {
         Ok(c) => c,
         Err(e) => {
             throw(scope, &e.code, &e.message, e.retry_after_ms);
@@ -479,6 +480,13 @@ fn read_many(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut 
     };
     let slot = state(scope);
     let mut s = slot.borrow_mut();
+    // Looked at between the reader's token reads: the execution stopped
+    // (cancelled, a limit) or its read time used up.
+    let (running, reads) = (s.running.clone(), s.reads.clone());
+    let read_ns = s.limits.read_ms.saturating_mul(1_000_000);
+    cursor.stop = Some(Arc::new(move || {
+        running.as_ref().is_some_and(|r| r.reason().is_some()) || reads.ns() > read_ns
+    }));
     if s.many.len() >= MAX_MANY_OPEN {
         drop(s);
         let message = format!(
@@ -577,8 +585,9 @@ fn bytemuck_f64(v: &mut [f64]) -> &mut [u8] {
 
 /// `N.readManyNext(handle)`: the next batch of a `tokenTradesMany` read,
 /// with `token` (its mint) and `tokenIndex` (its place in the tokens asked
-/// for); `null` after the last (the read is then closed). An error closes
-/// the read too.
+/// for); `null` after the last (the read is then closed), `undefined` when
+/// the reader gave a turn back before its next batch (call again). An error
+/// closes the read too.
 fn read_many_next(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let Some(handle) = number_arg(args.get(0)).filter(|n| n.fract() == 0.0 && *n >= 0.0) else {
         throw(scope, codes::INVALID_ARGUMENT, "Invalid read handle", None);
@@ -598,11 +607,26 @@ fn read_many_next(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     s.read_calls += 1;
     let result = reads.measure(|| reader.read_many(&mut cursor));
     let many = match result {
-        Ok(None) => {
+        Ok(ManyStep::Done) => {
             rv.set_null();
             return;
         }
-        Ok(Some(many)) => many,
+        // Its share of work done: `undefined`, the bootstrap calls again
+        // (the execution can be stopped in between).
+        Ok(ManyStep::Yield) => {
+            s.many.insert(handle as u32, cursor);
+            return;
+        }
+        Ok(ManyStep::Batch(many)) => many,
+        Err(e) if e.code == funrun_proto::many::CANCELLED => {
+            let failure = match s.running.as_ref().and_then(|r| r.reason()) {
+                Some(reason) => crate::worker::stop_failure(reason, &s.limits),
+                None => crate::worker::read_time_failure(&s.limits),
+            };
+            drop(s);
+            throw(scope, &failure.code, &failure.message, None);
+            return;
+        }
         Err(e) => {
             drop(s);
             throw(scope, &e.code, &e.message, e.retry_after_ms);

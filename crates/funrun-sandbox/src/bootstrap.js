@@ -973,7 +973,9 @@
             try {
               if (handle === null)
                 handle = N.readMany(mints, windows, o.side, o.allowPartial, o.withSignatures, o.withMarket, o.withEvents, o.withOrder, o.withTx, o.columns);
-              batch = N.readManyNext(handle);
+              // undefined: the reader gave its turn back; call again.
+              do batch = N.readManyNext(handle);
+              while (batch === undefined);
             } catch (e) {
               close();
               throw e;

@@ -125,6 +125,15 @@ fn each_tokens_batches_are_those_of_its_own_read() {
             w("MintA", 0, 2),
             w("MintB", 2, 4),
         ],
+        // More tokens than one call reads (`STEP_READS`): turns given back.
+        (0..150)
+            .map(|i| match i % 50 {
+                0 => w("MintA", 0, 4),
+                17 => w("MintB", 1, 4),
+                33 => w("MintC", 0, 3),
+                _ => w(&format!("Nope{i}"), 0, 4),
+            })
+            .collect(),
     ];
     for batch in [false, true] {
         for tokens in &lists {

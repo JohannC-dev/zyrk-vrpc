@@ -1065,20 +1065,6 @@ impl Partial {
         decode_piece(&raw, c, self.f.hour * HOUR_MS, self.keys())
     }
 
-    /// Asynchronous readahead of byte ranges `runs` (`(offset, end)`) of the
-    /// file, one [`token_history::pread::HINT_STEP`] per call; the bytes hinted.
-    pub(crate) fn will_need_runs(&self, runs: &[(u64, u64)]) -> u64 {
-        let mut n = 0;
-        for &(mut o, e) in runs {
-            while o < e {
-                let step = token_history::pread::will_need_step(&self.file, o, e - o);
-                o += step;
-                n += step;
-            }
-        }
-        n
-    }
-
     /// The pages of keys holding `ids`, read together (merged ranges, the
     /// misses of the page cache overlapped: `pread::read_packed`) and
     /// checked; for [`Partial::addresses_in`].
