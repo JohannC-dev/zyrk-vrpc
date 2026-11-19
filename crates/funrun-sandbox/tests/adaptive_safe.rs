@@ -290,15 +290,40 @@ fn the_safe_copy_is_compiled_after_runs_and_dropped_when_unused() {
         tiering.phase("b", "many"),
         Some(Phase::Normal(NormalReason::SafeNotFaster))
     );
-    // The probes of `many` got a Safe copy, dropped after its decision:
-    // the scan's first probe compiles it again (inside, billed at most
-    // what Normal costs).
+    // The probes of `many` got a Safe copy compiled after a run, dropped
+    // after its decision; the scan gets it again the same way: never
+    // inside an execution.
+    let copies = TieringStats::get(&tiering.stats.safe_copies_compiled);
+    assert!(copies >= 1);
     let compiled = SandboxStats::get(&stats.compiled_in_run);
     runs(&mut fake, &tiering, "scan", 40);
     assert_eq!(tiering.phase("b", "scan"), Some(Phase::Safe));
-    let after = SandboxStats::get(&stats.compiled_in_run);
-    assert_eq!(after, compiled + 1, "dropped, then compiled again once");
+    assert!(TieringStats::get(&tiering.stats.safe_copies_compiled) > copies);
     runs(&mut fake, &tiering, "scan", 5);
-    assert_eq!(SandboxStats::get(&stats.compiled_in_run), after);
+    assert_eq!(SandboxStats::get(&stats.compiled_in_run), compiled);
     fake.shutdown();
+}
+
+/// Out of CPU in Safe: reported as a retryable infrastructure failure
+/// (`safe_mode_limit`); in Normal the usual `cpu_limit`.
+#[test]
+fn a_safe_run_out_of_cpu_is_retryable() {
+    let limits = funrun_proto::limits::ExecLimits {
+        cpu_ms: 15,
+        ..funrun_proto::limits::ExecLimits::default()
+    };
+    let failure = |tiering: AdaptiveSafe| {
+        let (mut fake, _) = sandbox(&Arc::new(tiering));
+        let f = fake
+            .run_limited("b", "many", json!({}), limits.clone())
+            .failure()
+            .clone();
+        fake.shutdown();
+        f
+    };
+    let normal = failure(AdaptiveSafe::new(false, Tuning::default()));
+    assert_eq!(normal.code, "cpu_limit");
+    let safe = failure(AdaptiveSafe::forced(TierMode::Safe));
+    assert_eq!(safe.code, "safe_mode_limit");
+    assert_eq!(safe.kind, funrun_proto::ipc::FailureKind::Infrastructure);
 }
