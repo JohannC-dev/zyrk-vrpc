@@ -119,11 +119,19 @@ faster, and runs it:
 
 - executions run Normal first; small functions (Normal median CPU < 3 ms)
   never leave Normal;
-- then one Safe probe at a time, only while every Normal sample seen is
-  below 50 % of the execution's CPU and wall limits; a probe is billed at
-  most what Normal would have cost (its same-size Normal sample, else the
-  cheapest Normal cost of its class); a probe never reported (worker gone)
-  is forgotten after the longest its execution could last;
+- then one Safe probe at a time, only for arguments of a size Normal
+  executions already had, and only when the slowest of them used less than
+  50 % of *this* execution's CPU and wall limits (limits vary with the
+  account's budget); a probe never reported (worker gone) is forgotten
+  after the longest its execution could last (and its key is never evicted
+  meanwhile);
+- billing of a Safe execution (probe or not): at most what its same-size
+  Normal run cost (same arguments length, reads within 10 %, scaled by the
+  MiB read); a probe without one at most the slowest Normal CPU of its
+  arguments size and the cheapest Normal cost of its class at its size; a
+  Safe execution without one as measured (like today). Never below half of
+  the CPU it used, so same-length arguments doing other work cannot make
+  probes cheap;
 - a probe is compared only with a Normal execution of the same size
   (arguments of about the same length, history read within 10 %), in both
   orders (Safe after Normal and Normal after Safe, so that a run of the
@@ -133,17 +141,25 @@ faster, and runs it:
   history, CPU otherwise; the class (reading or not) with the most CPU
   decides, and a key is learned again (twice at most) when the other class
   overtakes it (an `onWorker` that polls for a while, then scans);
+- a key decided Safe runs Normal for arguments of a size never run in
+  Safe, or when this execution's limits are below twice the slowest Safe
+  run of that size;
 - no periodic re-check: a key decided Safe is learned again only on drift
-  (its Safe median cost 15 % above the learned one, after 32 Safe runs and
-  10 minutes); a Safe execution hitting a limit turns the key Normal for
+  (the median Safe/Normal ratio of its Safe runs against Normal runs of the
+  same size 15 % above the learned one, after 32 Safe runs and 10
+  minutes); a Safe execution hitting a limit turns the key Normal for
   good; 32 probes without enough pairs: Normal for 10 minutes, then the
   learning goes on (pairs kept). A new bundle version is a new key;
 - Safe executions run their own compiled copy of the bundle in the
   isolate (same source and name, different host-defined options: another
   script for V8's compilation cache, same stack traces, compiled from the
   same code cache), so tiering decisions V8 caches on Normal functions never
-  leak into a Safe execution nor the reverse. No cleanup, no GC, no code
-  cache drop in the execution path;
+  leak into a Safe execution nor the reverse. The copy is compiled after an
+  execution (or when a recycled isolate is prewarmed) once a key of the
+  bundle runs Safe, and dropped after an execution once none does; at most
+  16 Safe copies per isolate, apart from the 64 Normal bundles (they never
+  push one out). No cleanup, no GC, no code cache drop in the execution
+  path;
 - at most 512 keys per process, least recently used evicted one at a time;
   the state is shared by the workers under one mutex.
 

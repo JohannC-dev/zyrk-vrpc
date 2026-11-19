@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use funrun_sandbox::headroom::SandboxStats;
+use funrun_sandbox::headroom::{MemoryConfig, SandboxStats};
 use funrun_sandbox::tiering::{AdaptiveSafe, NormalReason, Phase, TierMode, TieringStats, Tuning};
 use funrun_sandbox::{MemoryHistory, SandboxConfig};
 use serde_json::{Value, json};
@@ -224,5 +224,81 @@ fn off_never_calls_set_priority() {
     assert_eq!(TieringStats::get(&tiering.stats.set_priority_calls), 0);
     assert_eq!(TieringStats::get(&tiering.stats.probes), 0);
     assert!(tiering.snapshot().is_empty());
+    fake.shutdown();
+}
+
+/// Isolates recycled after every execution (a 1 MiB cap): once the scan is
+/// learned Safe, each new isolate is prewarmed with the bundle's Safe copy
+/// too, so no execution compiles the bundle in its billed time.
+#[test]
+fn a_safe_key_survives_recycles_without_compiling_in_executions() {
+    let tiering = Arc::new(AdaptiveSafe::new(true, Tuning::default()));
+    let stats = Arc::new(SandboxStats::default());
+    let config = SandboxConfig {
+        workers: 1,
+        memory: MemoryConfig {
+            cap_bytes: 1 << 20,
+            trim_percent: 0,
+            shed_percent: 0,
+            recycle_percent: 50,
+        },
+        tiering: tiering.clone(),
+        stats: stats.clone(),
+        ..SandboxConfig::default()
+    };
+    let mut fake = Fake::with_config(Arc::new(MemoryHistory::default()), config);
+    fake.load("b", &bundle()).unwrap();
+    for _ in 0..60 {
+        fake.run("b", "scan", json!({})).ok();
+        if tiering.phase("b", "scan") == Some(Phase::Safe) {
+            break;
+        }
+    }
+    assert_eq!(
+        tiering.phase("b", "scan"),
+        Some(Phase::Safe),
+        "{:?}",
+        tiering.snapshot()
+    );
+    // One more run (its after-run work prewarms the Safe copy), then none
+    // compiles in its execution.
+    fake.run("b", "scan", json!({})).ok();
+    let compiled = SandboxStats::get(&stats.compiled_in_run);
+    let recycles = SandboxStats::get(&stats.recycles);
+    let safe_runs = TieringStats::get(&tiering.stats.runs_safe);
+    for _ in 0..25 {
+        assert_eq!(
+            fake.run("b", "scan", json!({})).ok()["rows"],
+            json!(150_000)
+        );
+    }
+    assert!(SandboxStats::get(&stats.recycles) > recycles, "no recycle");
+    assert_eq!(TieringStats::get(&tiering.stats.runs_safe), safe_runs + 25);
+    assert_eq!(SandboxStats::get(&stats.compiled_in_run), compiled);
+    assert_eq!(SandboxStats::get(&stats.cache_rejected), 0);
+    fake.shutdown();
+}
+
+/// A kept isolate: the Safe copy is compiled after the decision, outside
+/// the executions, and dropped once no key of the bundle runs Safe.
+#[test]
+fn the_safe_copy_is_compiled_after_runs_and_dropped_when_unused() {
+    let tiering = Arc::new(AdaptiveSafe::new(true, Tuning::default()));
+    let (mut fake, stats) = sandbox(&tiering);
+    runs(&mut fake, &tiering, "many", 30);
+    assert_eq!(
+        tiering.phase("b", "many"),
+        Some(Phase::Normal(NormalReason::SafeNotFaster))
+    );
+    // The probes of `many` got a Safe copy, dropped after its decision:
+    // the scan's first probe compiles it again (inside, billed at most
+    // what Normal costs).
+    let compiled = SandboxStats::get(&stats.compiled_in_run);
+    runs(&mut fake, &tiering, "scan", 40);
+    assert_eq!(tiering.phase("b", "scan"), Some(Phase::Safe));
+    let after = SandboxStats::get(&stats.compiled_in_run);
+    assert_eq!(after, compiled + 1, "dropped, then compiled again once");
+    runs(&mut fake, &tiering, "scan", 5);
+    assert_eq!(SandboxStats::get(&stats.compiled_in_run), after);
     fake.shutdown();
 }

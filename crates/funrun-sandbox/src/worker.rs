@@ -34,6 +34,9 @@ use crate::watchdog::{
 pub const MAX_INVOKE_DEPTH: u32 = 32;
 /// Compiled bundles kept per isolate.
 const MAX_SCRIPTS: usize = 64;
+/// Safe copies of bundles kept per isolate (`crate::tiering`), apart: they
+/// never push out a Normal one.
+const MAX_SAFE_SCRIPTS: usize = 16;
 /// Validation of a bundle at `Load` (top-level code only), as v1.
 pub const LOAD_CPU_MS: u64 = 1_500;
 /// Largest JSON program declaration (`describe()`) accepted at `Load`, as
@@ -277,6 +280,8 @@ fn after_run(
     }
     if recycle {
         recycle_engine(engine, shared, slot, bundle);
+    } else if let Some(e) = engine.as_mut() {
+        e.sync_safe_copy(bundle, &shared.tiering);
     }
     if asked {
         slot.squeeze_done();
@@ -307,7 +312,7 @@ fn recycle_engine(engine: &mut Option<Engine>, shared: &Shared, slot: &Arc<Slot>
     let heap_bytes = old.heap_bytes;
     drop(old);
     let mut fresh = Engine::new(heap_bytes, slot, shared);
-    fresh.prewarm(bundle);
+    fresh.prewarm(bundle, shared.tiering.uses_safe(&bundle.hash));
     *engine = Some(fresh);
     stats.recycles.fetch_add(1, Ordering::Relaxed);
     stats
@@ -431,7 +436,49 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
 /// (`crate::tiering`) run their own copy of the bundle (its own functions,
 /// type feedback and tiering decisions), so that Normal executions of the
 /// same isolate never change how a Safe one runs, nor the reverse.
-type Scripts = HashMap<(String, TierMode), v8::Global<v8::UnboundScript>>;
+type Scripts = ScriptCache<v8::Global<v8::UnboundScript>>;
+
+/// Compiled bundles by hash and mode, bounded per mode: over
+/// [`MAX_SCRIPTS`] Normal ones everything is dropped (as before Safe
+/// copies existed), over [`MAX_SAFE_SCRIPTS`] Safe copies only those.
+struct ScriptCache<T> {
+    map: HashMap<(String, TierMode), T>,
+}
+
+impl<T> ScriptCache<T> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&self, hash: &str, mode: TierMode) -> Option<&T> {
+        self.map.get(&(hash.to_string(), mode))
+    }
+
+    fn contains(&self, hash: &str, mode: TierMode) -> bool {
+        self.get(hash, mode).is_some()
+    }
+
+    fn count(&self, mode: TierMode) -> usize {
+        self.map.keys().filter(|k| k.1 == mode).count()
+    }
+
+    fn insert(&mut self, hash: String, mode: TierMode, value: T) {
+        match mode {
+            TierMode::Normal if self.count(mode) >= MAX_SCRIPTS => self.map.clear(),
+            TierMode::Safe if self.count(mode) >= MAX_SAFE_SCRIPTS => {
+                self.map.retain(|k, _| k.1 != TierMode::Safe)
+            }
+            _ => {}
+        }
+        self.map.insert((hash, mode), value);
+    }
+
+    fn remove(&mut self, hash: &str, mode: TierMode) -> bool {
+        self.map.remove(&(hash.to_string(), mode)).is_some()
+    }
+}
 
 /// Field order matters: handles are dropped before the isolate, the isolate
 /// before the guard its callback points to.
@@ -481,7 +528,7 @@ impl Engine {
         isolate.add_gc_epilogue_callback(after_gc, data, v8::GCType::kGCTypeAll);
         slot.set_budget(Some(budget.clone()));
         let mut engine = Self {
-            scripts: HashMap::new(),
+            scripts: ScriptCache::new(),
             bootstrap: None,
             isolate,
             guard,
@@ -512,8 +559,9 @@ impl Engine {
 
     /// A new isolate, before its first execution: the bootstrap and
     /// `bundle` compiled (the bundle from its code cache) in a scratch
-    /// context, so the next execution starts as on a kept isolate.
-    fn prewarm(&mut self, bundle: &Bundle) {
+    /// context, so the next execution starts as on a kept isolate; its
+    /// Safe copy too with `safe`.
+    fn prewarm(&mut self, bundle: &Bundle, safe: bool) {
         let Engine {
             scripts,
             bootstrap,
@@ -530,8 +578,34 @@ impl Engine {
         {
             *bootstrap = Some(v8::Global::new(scope, script));
         }
-        if !scripts.contains_key(&(bundle.hash.clone(), TierMode::Normal)) {
-            compile_bundle(scope, scripts, bundle, *code_cache, stats, TierMode::Normal);
+        let modes: &[TierMode] = if safe {
+            &[TierMode::Normal, TierMode::Safe]
+        } else {
+            &[TierMode::Normal]
+        };
+        for &mode in modes {
+            if !scripts.contains(&bundle.hash, mode) {
+                compile_bundle(scope, scripts, bundle, *code_cache, stats, mode);
+            }
+        }
+    }
+
+    /// After an execution of `bundle` (unbilled): its Safe copy compiled
+    /// when a key of the bundle runs Safe, dropped when none does.
+    fn sync_safe_copy(&mut self, bundle: &Bundle, tiering: &AdaptiveSafe) {
+        if !tiering.enabled() {
+            return;
+        }
+        let wanted = tiering.uses_safe(&bundle.hash);
+        let compiled = self.scripts.contains(&bundle.hash, TierMode::Safe);
+        if wanted && !compiled {
+            self.prewarm(bundle, true);
+            tiering
+                .stats
+                .safe_copies_compiled
+                .fetch_add(1, Ordering::Relaxed);
+        } else if !wanted && compiled {
+            self.scripts.remove(&bundle.hash, TierMode::Safe);
         }
     }
 
@@ -543,7 +617,7 @@ impl Engine {
         if bundle.refreshed.load(Ordering::Relaxed) {
             return;
         }
-        let Some(global) = self.scripts.get(&(bundle.hash.clone(), TierMode::Normal)) else {
+        let Some(global) = self.scripts.get(&bundle.hash, TierMode::Normal) else {
             return;
         };
         v8::scope!(let scope, &mut self.isolate);
@@ -713,6 +787,7 @@ fn run_execution(
         &bundle.hash,
         &request.function,
         ExecBounds {
+            input_bytes: args_text.len() as u64,
             cpu_ms: limits.cpu_ms,
             wall_ms: limits.wall_ms,
             max_duration_ms: limits.wall_ms.saturating_add(limits.read_wait_ms),
@@ -1108,10 +1183,14 @@ fn run_in_context(
     };
 
     // Program bundle: compiled once per isolate (from its code cache).
-    let key = (bundle.hash.clone(), *mode);
-    let program = match scripts.get(&key) {
+    let program = match scripts.get(&bundle.hash, *mode) {
         Some(script) => Some(v8::Local::new(tc, script)),
-        None => compile_bundle(tc, scripts, bundle, *code_cache, stats, *mode),
+        None => {
+            if matches!(call, Call::Start { .. }) {
+                stats.compiled_in_run.fetch_add(1, Ordering::Relaxed);
+            }
+            compile_bundle(tc, scripts, bundle, *code_cache, stats, *mode)
+        }
     };
     let evaluated = program.and_then(|p| p.bind_to_current_context(tc).run(tc));
     if evaluated.is_none() {
@@ -1132,7 +1211,7 @@ fn run_in_context(
             match text {
                 Some(text) => {
                     if !bundle.has_cache()
-                        && let Some(script) = scripts.get(&key)
+                        && let Some(script) = scripts.get(&bundle.hash, *mode)
                     {
                         let script = v8::Local::new(tc, script);
                         if let Some(cache) = script.create_code_cache() {
@@ -1395,10 +1474,7 @@ fn compile_bundle<'s>(
     };
     counter.fetch_add(1, Ordering::Relaxed);
     if let Some(script) = compiled {
-        if scripts.len() >= MAX_SCRIPTS {
-            scripts.clear();
-        }
-        scripts.insert((bundle.hash.clone(), mode), v8::Global::new(scope, script));
+        scripts.insert(bundle.hash.clone(), mode, v8::Global::new(scope, script));
     }
     compiled
 }
@@ -1516,4 +1592,31 @@ fn describe_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Val
         .to_string(tc)
         .map(|s| s.to_rust_string_lossy(tc))
         .unwrap_or_else(|| "uncaught exception".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_copies_never_push_out_normal_scripts() {
+        let mut c = ScriptCache::new();
+        for i in 0..10 {
+            c.insert(format!("n{i}"), TierMode::Normal, i);
+        }
+        for i in 0..40 {
+            c.insert(format!("s{i}"), TierMode::Safe, i);
+            assert!(c.count(TierMode::Safe) <= MAX_SAFE_SCRIPTS);
+        }
+        assert_eq!(c.count(TierMode::Normal), 10);
+        assert!(c.contains("n0", TierMode::Normal));
+        assert!(c.contains("s39", TierMode::Safe));
+        // Over the Normal cap: everything dropped, as before.
+        for i in 10..MAX_SCRIPTS + 1 {
+            c.insert(format!("n{i}"), TierMode::Normal, i);
+        }
+        assert_eq!(c.count(TierMode::Normal), 1);
+        assert_eq!(c.count(TierMode::Safe), 0);
+        assert!(c.remove(&format!("n{MAX_SCRIPTS}"), TierMode::Normal));
+    }
 }
