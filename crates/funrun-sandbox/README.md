@@ -193,17 +193,17 @@ Measured 2026-11-19 (`taskset -c 2-5`, CPU pressure ≤ 20 % before each run,
 
 | Workload | today | feature | |
 | --- | --- | --- | --- |
-| real prod `swr-pipeline` replay, `onWorker` scans (86 % of prod CPU), CPU per MiB read, after learning | 114.9 ms | 90.9 ms (learned Safe in 2 rounds of 3; the third: not enough pairs yet, Normal) | −21 %; learning: −4 % |
+| real prod `swr-pipeline` replay, total CPU after learning (4 rounds) | 54.2 s | 45.9 s (learned Safe in 2 rounds: −9 % and −18 %; 1 still learning, 1 learned Normal) | −15 % (median, billed) |
 | real prod `zyrkv2` replay (analyze, backtest, reality, paper), total after learning | 57.3 s | 57.3 s (Normal, but `backtest` Safe in 1 round: 21.6 s against 23.3–23.6) | learning: −1.6 % |
-| `examples/adaptive_safe_bench.rs` `osr_scan` (scan of `bench/build-fresh.mjs`) | 50.7 ms | 44.4 ms (Safe) | −12 % |
+| `examples/adaptive_safe_bench.rs` `osr_scan` (scan of `bench/build-fresh.mjs`), 16 rounds | 51.7 ms, peak RSS 167–187 MiB | 45.0 ms, peak RSS 166–187 MiB (Safe) | −12 %, RSS = |
 | 300 functions × 1000 calls / 50 × 3000 / hybrid / `poly_deopt` / long object loop | 20.3 / 6.28 / 54.3 / 7.19 / 44.6 ms | 20.3 / 6.15 / 53.7 / 7.04 / 43.5 ms (all Normal) | noise |
 | tiny handler | 0.50 ms | 0.49 ms (never probed) | noise |
 | `rss8` (8 streams, recycling on): CPU per execution / peak RSS | 9.19 ms / 987 MiB | 9.22 ms / 987 MiB | = |
 
-Sandbox peak RSS in the replays: −7 % (swr) and −5 % (zyrkv2). The Safe
-copy of a bundle costs memory while it is kept (up to +20 MiB peak seen on
-the 300-function `hybrid` bench before copies were dropped once no key
-runs Safe; −4 MiB after). `rss8` was measured before the review fixes.
+Sandbox peak RSS in the replays: swr 892 → 911 MiB (medians; ranges 885–955 and 897–923), zyrkv2 −5 %. The Normal
+copy is dropped while every key of a bundle runs Safe, and copies are synced after
+`Finished` so the next execution stays on its isolate (`osr_scan` peak RSS = today).
+Billed CPU while learning is at most the pre-probing cost; `rss8` was measured before the review fixes.
 
 ## Limits and codes
 
