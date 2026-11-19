@@ -787,7 +787,7 @@ impl ColumnsReader {
             }
         };
         let ids: Vec<u32> = blocks.iter().map(|b| b.id).collect();
-        p.will_need_blocks(&ids);
+        p.will_need_blocks(&self.dir, &ids, next);
     }
 
     /// Bounds of the derived files kept: open, and bytes of tails kept

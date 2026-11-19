@@ -973,6 +973,9 @@ impl Meta {
 /// checks read once ([`Meta`]), each chunk and page of keys read and checked
 /// when asked for. The file stays open while this lives: a rebuild (rename)
 /// does not change what this one reads.
+/// Most bytes of chunks one read of a token hints ahead.
+const AHEAD_MAX: u64 = 4 << 20;
+
 pub struct Partial {
     file: File,
     pub meta: std::sync::Arc<Meta>,
@@ -1166,27 +1169,35 @@ impl Partial {
         decode_piece(&raw, c, self.meta.f.hour * HOUR_MS, self.keys())
     }
 
-    /// Asks the kernel to read the chunks of blocks `ids` now (a hint;
-    /// contiguous chunks in one call).
-    pub(crate) fn will_need_blocks(&self, ids: &[u32]) {
-        let mut run: Option<(u64, u64)> = None;
+    /// Hints the chunks of blocks `ids` (contiguous chunks in one range, at
+    /// most [`AHEAD_MAX`] bytes) through the process's read queue
+    /// ([`token_history::pread::will_need_later`]): behind real reads, a
+    /// small step at a time, as every other hint (`tag`: the hour).
+    pub(crate) fn will_need_blocks(&self, dir: &Path, ids: &[u32], tag: i64) {
         let mut chunks: Vec<usize> = ids.iter().filter_map(|&b| self.chunk_of(b)).collect();
         chunks.sort_unstable();
+        let mut ranges: std::collections::VecDeque<(u64, u64)> = Default::default();
+        let mut left = AHEAD_MAX;
         for i in chunks {
             let c = &self.meta.table[i];
-            let (o, e) = (c.offset, c.offset + c.length as u64);
-            run = match run {
-                Some((a, b)) if o <= b => Some((a, b.max(e))),
-                Some((a, b)) => {
-                    token_history::pread::will_need(&self.file, a, b - a);
-                    Some((o, e))
-                }
-                None => Some((o, e)),
-            };
+            let (o, n) = (c.offset, (c.length as u64).min(left));
+            if n == 0 {
+                break;
+            }
+            left -= n;
+            match ranges.back_mut() {
+                Some((a, l)) if o <= *a + *l => *l = (*l).max(o + n - *a),
+                _ => ranges.push_back((o, n)),
+            }
         }
-        if let Some((a, b)) = run {
-            token_history::pread::will_need(&self.file, a, b - a);
+        if ranges.is_empty() {
+            return;
         }
+        let work = token_history::read_queue::HintWork::Ranges {
+            path: path(dir, &self.meta.row.name),
+            ranges,
+        };
+        token_history::pread::will_need_later(token_history::read_queue::new_stream(), tag, work);
     }
 
     /// Compressed bytes of chunk `i`.
