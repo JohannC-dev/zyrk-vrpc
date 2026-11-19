@@ -998,6 +998,7 @@ impl ColumnsReader {
                 with_order: run.order && !creations_only,
                 with_tx: false,
                 columns: None,
+                market_columns_listed: false,
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
             let Some(b) = got.batch else { break };

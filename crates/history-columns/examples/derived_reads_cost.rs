@@ -364,6 +364,7 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
                         with_order: false,
                         with_tx: false,
                         columns: Some(mask),
+                        market_columns_listed: false,
                     };
                     let x = read(&with, r.clone());
                     let y = read(&without, r.clone());

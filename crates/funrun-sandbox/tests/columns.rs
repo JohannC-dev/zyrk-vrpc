@@ -73,6 +73,29 @@ fn code() -> String {
           try {{ for await (const b of ctx.data.tokenTrades("MintA", {{ {W}, columns: a.columns }})) {{}} return "ok"; }}
           catch (e) {{ return e.code; }}
         }},
+        listed: async (ctx, a) => {{
+          const out = [];
+          for await (const b of ctx.data.tokenTrades(a.mint, {{
+            {W},
+            withMarket: !!a.withMarket,
+            withEvents: !!a.withEvents,
+            columns: a.columns,
+            marketColumns: a.marketColumns,
+          }})) {{
+            out.push({{
+              keys: Object.keys(b),
+              market: b.market ? Object.keys(b.market) : null,
+              length: b.length,
+            }});
+          }}
+          return out;
+        }},
+        badMarketCols: async (ctx, a) => {{
+          try {{
+            for await (const b of ctx.data.tokenTrades("MintA", {{ {W}, columns: ["line"], marketColumns: a.mc }})) {{}}
+            return "ok";
+          }} catch (e) {{ return e.code; }}
+        }},
         "#
     ))
 }
@@ -189,5 +212,38 @@ fn batched_reads_and_their_hints_carry_the_columns() {
         let hinted = r.hinted.lock().unwrap();
         assert!(hinted.iter().all(|c| *c == Some(mask)));
         assert_eq!(hinted.is_empty(), !batch);
+    }
+}
+
+#[test]
+fn market_columns_listed_keeps_only_listed_market_columns() {
+    let r = reader();
+    // Default (`marketColumns` omitted / "all"): `withEvents` keeps all 12 non-signed market columns.
+    let (all, _) = run(
+        r.clone(),
+        false,
+        "listed",
+        json!({ "mint": "MintA", "withEvents": true, "columns": ["line", "market.event", "market.flags"] }),
+    );
+    assert_eq!(all[0]["market"].as_array().unwrap().len(), 12);
+
+    // Opt-in `marketColumns: "listed"`: keeps ONLY the listed market columns.
+    let (listed, _) = run(
+        r.clone(),
+        false,
+        "listed",
+        json!({
+            "mint": "MintA",
+            "withEvents": true,
+            "columns": ["line", "market.event", "market.flags"],
+            "marketColumns": "listed"
+        }),
+    );
+    assert_eq!(listed[0]["market"], json!(["flags", "event"]));
+
+    // Invalid `marketColumns` value is refused with `invalid_argument`.
+    for bad in [json!("none"), json!(true), json!(1)] {
+        let (v, _) = run(r.clone(), false, "badMarketCols", json!({ "mc": bad }));
+        assert_eq!(v, json!("invalid_argument"), "{bad}");
     }
 }

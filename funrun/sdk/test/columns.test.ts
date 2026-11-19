@@ -186,3 +186,70 @@ test("a columns hour file: its set in the header, the columns it lists, the byte
   assert.equal((again as unknown as Record<string, unknown>).price, undefined);
   assert.deepEqual(Array.from(again.timeMs), [T0 + 10, T0 + 20]);
 });
+
+test('marketColumns: "listed" keeps only listed market columns in local reads', async () => {
+  const base = makeBatch(H0, [row(1, T0 + 10, "buy", 1)]);
+  const n = base.length;
+  const nan = () => new Float64Array(n).fill(Number.NaN);
+  const b = {
+    ...base,
+    market: {
+      tokenReserve: new BigUint64Array(n),
+      quoteReserve: new BigUint64Array(n),
+      virtualTokenReserve: new BigUint64Array(n),
+      virtualQuoteReserve: new BigUint64Array(n),
+      poolFeeBps: nan(),
+      routeFeeBps: nan(),
+      holderRewardsBps: nan(),
+      creatorFeeRecipient: new Int32Array(n).fill(-1),
+      signer: new Int32Array(n).fill(-1),
+      priorityFeeRaw: new BigUint64Array(n).fill(2n ** 64n - 1n),
+      flags: new Uint16Array(n),
+      event: new Uint8Array(n),
+    },
+  };
+  const data = dataset([b], {
+    spec: { scope: "token", key: MINT, withMarket: true, withEvents: true },
+  });
+  const code = bundle(`
+    read: async (ctx, a) => {
+      const out = [];
+      for await (const h of ctx.data.tokenTrades(a.mint, {
+        sinceMs: a.since, untilMs: a.until,
+        withEvents: true, columns: a.columns, marketColumns: a.marketColumns,
+      })) {
+        out.push({ market: h.market ? Object.keys(h.market) : null, length: h.length });
+      }
+      return out;
+    },
+  `);
+  const def = await runLocal(
+    code,
+    "read",
+    { mint: MINT, since: T0, until: T0 + H, columns: ["line", "market.flags", "market.event"] },
+    { data },
+  );
+  assert.equal(def.status, "succeeded", JSON.stringify(def.error));
+  assert.equal(
+    ((def.result as { market: string[] }[])[0]!.market).length,
+    12,
+  );
+  const listed = await runLocal(
+    code,
+    "read",
+    {
+      mint: MINT,
+      since: T0,
+      until: T0 + H,
+      columns: ["line", "market.flags", "market.event"],
+      marketColumns: "listed",
+    },
+    { data },
+  );
+  assert.equal(listed.status, "succeeded", JSON.stringify(listed.error));
+  assert.deepEqual(
+    (listed.result as { market: string[] }[])[0]!.market,
+    ["flags", "event"],
+  );
+  rmSync(data, { recursive: true });
+});

@@ -1036,6 +1036,7 @@ export class LocalRunner {
         withOrder: unknown,
         withTx: unknown,
         columns: unknown,
+        marketColumnsListed: unknown,
       ) => {
         if (typeof key !== "string")
           throw sdkError(
@@ -1081,6 +1082,8 @@ export class LocalRunner {
                     ? []
                     : columns.split(",")
                   : null,
+              marketColumns:
+                marketColumnsListed === true ? "listed" : undefined,
             }),
             sinceMs,
             untilMs,

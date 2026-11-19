@@ -126,6 +126,10 @@ pub(crate) struct Scan {
     with_tx: bool,
     /// `Target::signed_virtual`.
     signed_virtual: bool,
+    /// `allhours`: emit both the event row and any trade ops of an event row
+    /// (e.g. a `migrate` carrying a buy), and compute trade chain bits without
+    /// events so `Piece::market_flags` matches a plain (`events: false`) read.
+    keep_event_trades: bool,
     /// The transaction of the next journal row (`Scan::live_tx`).
     live_tx: Option<RowTx>,
 }
@@ -148,8 +152,13 @@ impl Scan {
             tx: None,
             with_tx: t.tx,
             signed_virtual: t.signed_virtual,
+            keep_event_trades: false,
             live_tx: None,
         }
+    }
+
+    pub fn set_keep_event_trades(&mut self, on: bool) {
+        self.keep_event_trades = on;
     }
 
     /// Opens the hour's `order.t2` when the read asks for the order and the
@@ -349,7 +358,11 @@ impl Scan {
                 }
             }
             // A create's initial buy is still a trade of the same line.
-            if !kind_create {
+            // Under `keep_event_trades` (`allhours`), we also keep trades of
+            // other event rows (e.g. a `migrate` carrying a buy) so both
+            // `withEvents: false` and `withEvents: true` can be served from
+            // `cols.t2`.
+            if !kind_create && !self.keep_event_trades {
                 return Ok(());
             }
         }
@@ -582,7 +595,32 @@ impl Scan {
         if market.is_some() {
             // After the sort above: with `with_order` the check follows the
             // on-chain order of the pool.
-            chain(&mut entries, !self.wallet && self.all_sides);
+            if self.keep_event_trades {
+                // Compute chain bits on trades only (matching `events: false`)
+                // so `Piece::market_flags` is identical to a plain read; event
+                // rows get unchecked chain bits here (`slim.rs` recomputes
+                // chain bits for v4 reads).
+                let mut trades: Vec<Entry> = Vec::with_capacity(entries.len());
+                let mut events: Vec<Entry> = Vec::new();
+                for e in entries {
+                    if e.side > 1 {
+                        events.push(e);
+                    } else {
+                        trades.push(e);
+                    }
+                }
+                compute_chain(&mut trades, !self.wallet && self.all_sides);
+                for e in &mut events {
+                    if let Some(m) = &mut e.market {
+                        m.flags |= mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
+                    }
+                }
+                entries = trades;
+                entries.extend(events);
+                entries.sort_by_key(|e| (e.line, e.op));
+            } else {
+                compute_chain(&mut entries, !self.wallet && self.all_sides);
+            }
         }
         for e in entries {
             if let Some(t) = &mut tx {
@@ -694,6 +732,72 @@ struct QuotePrev {
     reserve: u64,
 }
 
+/// Row interface shared by [`Scan::finish`] and [`crate::slim`] for
+/// [`compute_chain`].
+pub(crate) trait ChainEntry {
+    fn line(&self) -> u64;
+    fn pool(&self) -> u32;
+    fn side(&self) -> u8;
+    fn protocol(&self) -> u8;
+    fn token_raw(&self) -> u64;
+    fn quote_raw(&self) -> u64;
+    fn event(&self) -> u8;
+    fn reserves(&self) -> Option<(u64, u64)>;
+    fn virtual_quote_signed(&self) -> Option<i64>;
+    fn pool_fee_bps(&self) -> f64;
+    fn route_fee_bps(&self) -> f64;
+    fn inverted(&self) -> bool;
+    fn has_market(&self) -> bool;
+    fn add_flags(&mut self, bits: u16);
+}
+
+impl ChainEntry for Entry {
+    fn line(&self) -> u64 {
+        self.line
+    }
+    fn pool(&self) -> u32 {
+        self.pool
+    }
+    fn side(&self) -> u8 {
+        self.side
+    }
+    fn protocol(&self) -> u8 {
+        self.protocol
+    }
+    fn token_raw(&self) -> u64 {
+        self.token_raw
+    }
+    fn quote_raw(&self) -> u64 {
+        self.quote_raw
+    }
+    fn event(&self) -> u8 {
+        self.market.as_ref().map_or(mf::EVENT_NONE, |m| m.event)
+    }
+    fn reserves(&self) -> Option<(u64, u64)> {
+        self.market.as_ref().and_then(|m| m.reserves)
+    }
+    fn virtual_quote_signed(&self) -> Option<i64> {
+        self.market.as_ref().and_then(|m| m.virtual_quote_signed)
+    }
+    fn pool_fee_bps(&self) -> f64 {
+        self.market.as_ref().map_or(f64::NAN, |m| m.pool_fee_bps)
+    }
+    fn route_fee_bps(&self) -> f64 {
+        self.market.as_ref().map_or(f64::NAN, |m| m.route_fee_bps)
+    }
+    fn inverted(&self) -> bool {
+        self.market.as_ref().is_some_and(|m| m.inverted)
+    }
+    fn has_market(&self) -> bool {
+        self.market.is_some()
+    }
+    fn add_flags(&mut self, bits: u16) {
+        if let Some(m) = &mut self.market {
+            m.flags |= bits;
+        }
+    }
+}
+
 /// Sets [`mf::CHAIN_BREAK`] / [`mf::CHAIN_UNCHECKED`] and
 /// [`mf::QUOTE_CHAIN_BREAK`] / [`mf::QUOTE_CHAIN_UNCHECKED`]. Only a token
 /// read with every side sees every row of its pools.
@@ -710,40 +814,37 @@ struct QuotePrev {
 /// and its `virtualQuoteInPool` is the value before the trade, so the
 /// reserve that follows is the effective one before each row; pump.fun's
 /// `quoteInPool` follows exactly.
-fn chain(entries: &mut [Entry], checkable: bool) {
+pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
     let mut last: HashMap<u32, Prev> = HashMap::new();
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
         let mut j = i + 1;
-        while j < entries.len() && entries[j].line == entries[i].line {
+        while j < entries.len() && entries[j].line() == entries[i].line() {
             j += 1;
         }
-        let pool = entries[i].pool;
+        let pool = entries[i].pool();
         // A fee distribution leaves the pool's reserves as they were: the
         // next trade is checked against the trade before it.
-        if entries[i..j].iter().all(|e| {
-            e.market
-                .as_ref()
-                .is_some_and(|m| m.event >= mf::EVENT_FEE_HOLDERS)
-        }) {
+        if entries[i..j]
+            .iter()
+            .all(|e| e.has_market() && e.event() >= mf::EVENT_FEE_HOLDERS)
+        {
             for e in &mut entries[i..j] {
-                if let Some(m) = &mut e.market {
-                    m.flags |= mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
-                }
+                e.add_flags(mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED);
             }
             i = j;
             continue;
         }
         let row = &entries[i..j];
-        let after = row[0].market.as_ref().and_then(|m| m.reserves);
+        let after = row[0].reserves();
         let delta: i128 = row
             .iter()
             .map(|e| {
-                let event = e.market.as_ref().map_or(mf::EVENT_NONE, |m| m.event);
-                match (e.side, event) {
-                    (0, _) | (_, mf::EVENT_REMOVE) => -(e.token_raw as i128),
-                    (1, _) | (_, mf::EVENT_ADD) => e.token_raw as i128,
+                let event = e.event();
+                match (e.side(), event) {
+                    (0, _) | (_, mf::EVENT_REMOVE) => -(e.token_raw() as i128),
+                    (1, _) | (_, mf::EVENT_ADD) => e.token_raw() as i128,
                     _ => 0,
                 }
             })
@@ -785,9 +886,7 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             }
         };
         for e in &mut entries[i..j] {
-            if let Some(m) = &mut e.market {
-                m.flags |= flag | quote_flag;
-            }
+            e.add_flags(flag | quote_flag);
         }
         match after {
             Some((t, _)) => {
@@ -810,21 +909,23 @@ fn chain(entries: &mut [Entry], checkable: bool) {
 
 /// The quote side of a provider row with reserves, `None` without them or
 /// on a protocol without quote check.
-fn quote_side(row: &[Entry]) -> Option<QuotePrev> {
-    let m = row[0].market.as_ref()?;
-    let (_, q) = m.reserves?;
+fn quote_side<E: ChainEntry>(row: &[E]) -> Option<QuotePrev> {
+    if !row[0].has_market() {
+        return None;
+    }
+    let (_, q) = row[0].reserves()?;
     let flow: i128 = row
         .iter()
         .map(|e| {
-            let event = e.market.as_ref().map_or(mf::EVENT_NONE, |m| m.event);
-            match (e.side, event) {
-                (0, _) | (_, mf::EVENT_ADD) => e.quote_raw as i128,
-                (1, _) | (_, mf::EVENT_REMOVE) => -(e.quote_raw as i128),
+            let event = e.event();
+            match (e.side(), event) {
+                (0, _) | (_, mf::EVENT_ADD) => e.quote_raw() as i128,
+                (1, _) | (_, mf::EVENT_REMOVE) => -(e.quote_raw() as i128),
                 _ => 0,
             }
         })
         .sum();
-    match row[0].protocol {
+    match row[0].protocol() {
         0 => Some(QuotePrev {
             protocol: 0,
             effective: i128::from(q),
@@ -837,25 +938,26 @@ fn quote_side(row: &[Entry]) -> Option<QuotePrev> {
         1 => {
             let trade_fees: Vec<Option<i128>> = row
                 .iter()
-                .filter(|e| e.side <= 1)
+                .filter(|e| e.side() <= 1)
                 .map(|e| {
-                    let m = e.market.as_ref()?;
-                    let bps = match (m.pool_fee_bps.is_finite(), m.route_fee_bps.is_finite()) {
-                        (true, true) => m.pool_fee_bps.max(m.route_fee_bps),
-                        (true, false) => m.pool_fee_bps,
-                        (false, true) => m.route_fee_bps,
+                    if !e.has_market() {
+                        return None;
+                    }
+                    let (pf, rf) = (e.pool_fee_bps(), e.route_fee_bps());
+                    let bps = match (pf.is_finite(), rf.is_finite()) {
+                        (true, true) => pf.max(rf),
+                        (true, false) => pf,
+                        (false, true) => rf,
                         (false, false) => return None,
                     };
                     let bps = bps.round().max(0.0) as i128;
-                    Some((i128::from(e.quote_raw) * bps + 9_999) / 10_000)
+                    Some((i128::from(e.quote_raw()) * bps + 9_999) / 10_000)
                 })
                 .collect();
             // The SOL side of an inverted pool takes no fee (fees are taken
             // in tokens there): no fee tolerance, so that a small missing
             // SOL flow still shows.
-            let inverted = row
-                .iter()
-                .any(|e| e.market.as_ref().is_some_and(|m| m.inverted));
+            let inverted = row.iter().any(|e| e.inverted());
             let (fees, fees_but_last) = if inverted {
                 (Some(0), Some(0))
             } else {
@@ -868,10 +970,11 @@ fn quote_side(row: &[Entry]) -> Option<QuotePrev> {
                         .sum::<Option<i128>>(),
                 )
             };
+            let vqs = row[0].virtual_quote_signed();
             Some(QuotePrev {
                 protocol: 1,
-                effective: i128::from(q) - flow + i128::from(m.virtual_quote_signed.unwrap_or(0)),
-                virtual_given: m.virtual_quote_signed.is_some(),
+                effective: i128::from(q) - flow + i128::from(vqs.unwrap_or(0)),
+                virtual_given: vqs.is_some(),
                 flow,
                 fees,
                 fees_but_last,
@@ -916,12 +1019,11 @@ fn float_slack(v: u64) -> i128 {
 /// The token fees one entry may leave out of the provider's token reserve:
 /// `[0]` but for a trade of an inverted pool ([`inverted_fee_adjustment`]),
 /// `None` when its fee is unknown.
-fn token_fees(e: &Entry) -> Option<Vec<i128>> {
-    match e.market.as_ref() {
-        Some(m) if m.inverted && m.event == mf::EVENT_NONE => {
-            inverted_fee_adjustment(e.side, e.token_raw, m.pool_fee_bps)
-        }
-        _ => Some(vec![0]),
+fn token_fees<E: ChainEntry>(e: &E) -> Option<Vec<i128>> {
+    if e.has_market() && e.inverted() && e.event() == mf::EVENT_NONE {
+        inverted_fee_adjustment(e.side(), e.token_raw(), e.pool_fee_bps())
+    } else {
+        Some(vec![0])
     }
 }
 

@@ -88,6 +88,7 @@ fn main() -> Result<()> {
                     with_order: false,
                     with_tx: false,
                     columns: None,
+                    market_columns_listed: false,
                 };
                 let t = Instant::now();
                 let mut out = Vec::new();

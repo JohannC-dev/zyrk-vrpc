@@ -80,6 +80,7 @@ fn main() -> Result<()> {
                 with_order: false,
                 with_tx: false,
                 columns: None,
+                market_columns_listed: false,
             };
             let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
                 continue;

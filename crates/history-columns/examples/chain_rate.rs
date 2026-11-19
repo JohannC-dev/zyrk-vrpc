@@ -94,6 +94,7 @@ fn main() -> Result<()> {
                 columns: Some(
                     column::LINE | column::SIDE | column::PROTOCOL | column::MARKET_SIGNED,
                 ),
+                market_columns_listed: false,
             };
             let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
                 continue;

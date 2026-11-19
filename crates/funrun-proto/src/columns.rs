@@ -53,11 +53,20 @@ pub struct ReadRequest {
     #[serde(default)]
     pub with_tx: bool,
     /// Only these columns ([`column`] bits); `None`: every column. The
-    /// groups the `with_*` flags ask for come whole. With only
-    /// [`column::FAST`] columns and no `with_*` flag, a reader may serve the
-    /// read from pre-decoded columns: same values (see [`HourBatch::select`]).
+    /// groups the `with_*` flags ask for come whole unless
+    /// [`Self::market_columns_listed`] is set. With only [`column::FAST`]
+    /// (and, on v4 derived files, [`column::FAST_V4`]) columns and neither
+    /// `with_signatures` nor `with_tx`, a reader may serve the read from
+    /// pre-decoded columns: same values (see [`HourBatch::select`]).
     #[serde(default)]
     pub columns: Option<u64>,
+    /// Opt-in (`marketColumns: "listed"` in the SDK): when set alongside
+    /// `columns`, `with_market` and `with_events` do not add every
+    /// [`column::MARKET`] column to the batch — only the market columns
+    /// explicitly listed in `columns` are kept. Without it (default `false`),
+    /// `with_market` / `with_events` keep all [`column::MARKET`] columns.
+    #[serde(default)]
+    pub market_columns_listed: bool,
 }
 
 impl ReadRequest {
@@ -71,19 +80,30 @@ impl ReadRequest {
                 .is_some_and(|m| m & (column::MARKET | column::MARKET_SIGNED) != 0)
     }
     /// The columns of the batch answered ([`HourBatch::select`]): those of
-    /// `columns`, and every market one with `with_market`.
+    /// `columns`, and every market one with `with_market`/`with_events`
+    /// unless [`Self::market_columns_listed`] is set.
     pub fn batch_columns(&self) -> Option<u64> {
         self.columns.map(|m| {
-            if self.with_market || self.with_events {
+            if (self.with_market || self.with_events) && !self.market_columns_listed {
                 m | column::MARKET
             } else {
                 m
             }
         })
     }
-    /// Only pre-decoded columns ([`column::FAST`]) and no `with_*` group
-    /// (`signalFlags` too: joined to any batch once read).
+    /// Served from pre-decoded columns (`cols.t2`, v4 or v3): every column in
+    /// [`Self::batch_columns`] is held by `cols.t2` (plus `signalFlags`,
+    /// joined afterwards) and neither `with_signatures` nor `with_tx` is set.
+    /// Old v3 files serve only [`Self::fast_v3`] reads; v4 files also serve
+    /// [`column::FAST_V4`], `with_events` and `with_order`.
     pub fn fast(&self) -> bool {
+        self.batch_columns()
+            .is_some_and(|m| m & !(column::FAST | column::FAST_V4 | column::SIGNAL_FLAGS) == 0)
+            && !(self.with_signatures || self.with_tx)
+    }
+    /// Served from v3 pre-decoded columns too: only [`column::FAST`] (plus
+    /// `signalFlags`) and no `with_*` group.
+    pub fn fast_v3(&self) -> bool {
         self.columns
             .is_some_and(|m| m & !(column::FAST | column::SIGNAL_FLAGS) == 0)
             && !(self.with_signatures
@@ -197,8 +217,8 @@ pub mod column {
     pub const EVERY: u64 = BASE | MARKET;
     /// Every column a read can name.
     pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS;
-    /// The columns pre-decoded files hold (the price is not one of them:
-    /// `quoteAmount / tokenAmount` is the execution price).
+    /// The columns pre-decoded files (v3 and v4) hold (the price is not one
+    /// of them: `quoteAmount / tokenAmount` is the execution price).
     pub const FAST: u64 = LINE
         | OP
         | SLOT
@@ -215,6 +235,18 @@ pub mod column {
         | TOKEN_AMOUNT
         | QUOTE_AMOUNT
         | M_FLAGS;
+    /// Additional columns pre-decoded v4 files hold (`pool`, `market.event`,
+    /// reserves, signed virtual reserves, pool/route fee rates).
+    pub const FAST_V4: u64 = POOL
+        | M_EVENT
+        | M_TOKEN_RESERVE
+        | M_QUOTE_RESERVE
+        | M_VIRTUAL_TOKEN_RESERVE
+        | M_VIRTUAL_QUOTE_RESERVE
+        | M_VIRTUAL_TOKEN_RESERVE_SIGNED
+        | M_VIRTUAL_QUOTE_RESERVE_SIGNED
+        | M_POOL_FEE_BPS
+        | M_ROUTE_FEE_BPS;
 
     /// The bit of a column name.
     pub fn of(name: &str) -> Option<u64> {
@@ -1117,17 +1149,36 @@ mod tests {
             with_order: false,
             with_tx: false,
             columns: None,
+            market_columns_listed: false,
         };
         assert!(!r.fast());
+        assert!(!r.fast_v3());
         r.columns = Some(column::FAST);
-        assert!(r.fast() && r.reads_market());
+        assert!(r.fast() && r.fast_v3() && r.reads_market());
         r.columns = Some(column::LINE | column::PRICE);
         assert!(!r.fast());
         r.columns = Some(column::LINE);
         r.with_order = true;
+        assert!(r.fast() && !r.fast_v3());
+        r.with_tx = true;
         assert!(!r.fast());
+        r.with_tx = false;
+        r.with_signatures = true;
+        assert!(!r.fast());
+        r.with_signatures = false;
         r.with_order = false;
         r.with_market = true;
         assert_eq!(r.batch_columns(), Some(column::LINE | column::MARKET));
+        assert!(!r.fast());
+        // Opt-in `marketColumns: "listed"`: only listed market columns are kept.
+        r.market_columns_listed = true;
+        r.with_events = true;
+        r.with_order = true;
+        r.columns = Some(column::FAST | column::FAST_V4);
+        assert_eq!(r.batch_columns(), Some(column::FAST | column::FAST_V4));
+        assert!(r.fast() && !r.fast_v3());
+        // Adding a non-fast market column falls back to blocks.
+        r.columns = Some(column::FAST | column::FAST_V4 | column::M_SIGNER);
+        assert!(!r.fast());
     }
 }

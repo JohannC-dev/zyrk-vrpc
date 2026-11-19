@@ -370,9 +370,9 @@ fn columns_reads_from_derived_files_equal_reads_from_blocks() -> Result<()> {
         got.iter()
             .all(|b| b.columns == Some(column::FAST) && b.market.is_some())
     );
-    // `market.flags`: hour H0 holds a trade of the token timestamped before
-    // the window, so its chain bits come from the blocks.
-    assert_eq!(with.derived_hours() - before, HOURS.count() as u64 - 1);
+    // `market.flags`: v4 recomputes chain bits even when hour H0 is cut by
+    // the window, so every sealed hour comes from its derived file.
+    assert_eq!(with.derived_hours() - before, HOURS.count() as u64);
     r.columns = Some(column::FAST & !column::M_FLAGS);
     let before = with.derived_hours();
     batches(&with, r).unwrap();
@@ -662,5 +662,477 @@ fn a_missing_summary_is_due_and_rebuilt_alone() -> Result<()> {
     assert_eq!(std::fs::metadata(&cols)?.modified()?, cols_before);
     assert!(matches!(b.status(H0)?, Some(Ok(()))));
     assert!(matches!(b.check_full(H0)?, Some(Ok(()))));
+    Ok(())
+}
+
+/// Rich fixture with Pump.fun, PumpSwap (normal + inverted), negative virtual
+/// reserves, pool/route fees, and every pool event kind (`create`, `migrate`
+/// with and without buy, `createPool`, `add`, `remove`, `distributeFees`).
+fn rich_rows(hour: i64, journal: bool) -> Vec<Value> {
+    let mut v = Vec::new();
+    let mut line = 0u64;
+    let mut push = |v: &mut Vec<Value>, mut r: Value| {
+        if journal {
+            r = live(r, line);
+        } else {
+            r["_archiveLine"] = line.into();
+        }
+        line += 1;
+        v.push(r);
+    };
+    let m0 = mint(0); // Pump.fun -> migrate -> PumpSwap
+    let m1 = mint(1); // Inverted PumpSwap + negative virtual reserves + fees
+    let m2 = mint(2); // Event-only in some blocks (create + add + remove + distributeFees)
+    let p_curve0 = address("pool", 10);
+    let p_amm0 = address("pool", 11);
+    let p_inv1 = address("pool", 12);
+    let p_amm2 = address("pool", 13);
+
+    // m0: create with initial buy on Pump.fun
+    {
+        let mut r = row(
+            &m0,
+            hour * H + 10_000,
+            0,
+            SOL_MINT,
+            &[("buy", &wallet(10), "1000000", "0.5")],
+        );
+        r["action"] = "create".into();
+        r["pool"] = "pump".into();
+        r["poolId"] = p_curve0.clone().into();
+        r["txSigner"] = wallet(10).into();
+        r["initialBuy"] = n("1000000");
+        r["tokensInPool"] = n("792100000");
+        r["quoteInPool"] = n("0.5");
+        r["vTokensInBondingCurve"] = n("1072000000");
+        r["vQuoteInBondingCurve"] = n("30.5");
+        r["poolFeeRate"] = n("0.01");
+        push(&mut v, r);
+    }
+    // m0: Pump.fun trades (multi-op and single-op) with exact flowing reserves
+    let mut tok_res = 792_100_000.0f64;
+    let mut quo_res = 0.5f64;
+    let mut vt_res = 1_072_000_000.0f64;
+    let mut vq_res = 30.5f64;
+    for i in 0..18u64 {
+        let ts = hour * H + 30_000 + i as i64 * 40_000;
+        let is_buy = i % 3 != 1;
+        let tok_d = 1000.0 + (i as f64) * 50.0;
+        let quo_d = 0.05 + (i as f64) * 0.002;
+        if is_buy {
+            tok_res -= tok_d;
+            quo_res += quo_d;
+            vt_res -= tok_d;
+            vq_res += quo_d;
+        } else {
+            tok_res += tok_d;
+            quo_res -= quo_d;
+            vt_res += tok_d;
+            vq_res -= quo_d;
+        }
+        let mut r = row(
+            &m0,
+            ts,
+            0,
+            SOL_MINT,
+            &[(
+                if is_buy { "buy" } else { "sell" },
+                &wallet(i % 6),
+                &format!("{tok_d:.6}"),
+                &format!("{quo_d:.9}"),
+            )],
+        );
+        r["pool"] = "pump".into();
+        r["poolId"] = p_curve0.clone().into();
+        r["tokensInPool"] = n(&format!("{tok_res:.6}"));
+        r["quoteInPool"] = n(&format!("{quo_res:.9}"));
+        r["vTokensInBondingCurve"] = n(&format!("{vt_res:.6}"));
+        r["vQuoteInBondingCurve"] = n(&format!("{vq_res:.9}"));
+        r["poolFeeRate"] = n("0.01");
+        r["solRouteFeeRate"] = n("0.0025");
+        push(&mut v, r);
+    }
+    // m0: migrate carrying a buy op (trade when !withEvents, event when withEvents)
+    {
+        let mut r = row(
+            &m0,
+            hour * H + 20 * MIN,
+            0,
+            SOL_MINT,
+            &[("buy", &wallet(3), "500000", "2.0")],
+        );
+        r["action"] = "migrate".into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_amm0.clone().into();
+        r["tokensInPool"] = n("200000000");
+        r["quoteInPool"] = n("85.0");
+        r["virtualQuoteInPool"] = n("-0.012345");
+        r["poolFeeRate"] = n("0.0025");
+        push(&mut v, r);
+    }
+    // m0: PumpSwap trades with negative virtual quote reserve and fee changes
+    for i in 0..16u64 {
+        let ts = hour * H + 21 * MIN + i as i64 * 45_000;
+        let (w1, w2, wi) = (wallet(1), wallet(2), wallet(i % 5));
+        let ops: Vec<(&str, &str, &str, &str)> = if i % 4 == 0 {
+            vec![
+                ("buy", w1.as_str(), "10000", "0.1"),
+                ("sell", w2.as_str(), "5000", "0.049"),
+            ]
+        } else {
+            vec![(
+                if i % 2 == 0 { "buy" } else { "sell" },
+                wi.as_str(),
+                "2500",
+                "0.025",
+            )]
+        };
+        let mut r = row(&m0, ts, 0, SOL_MINT, &ops);
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_amm0.clone().into();
+        r["tokensInPool"] = n(&format!("{:.6}", 200_000_000.0 - i as f64 * 1000.0));
+        r["quoteInPool"] = n(&format!("{:.9}", 85.0 + i as f64 * 0.02));
+        r["virtualQuoteInPool"] = n(if i % 3 == 0 { "-0.005" } else { "0.002" });
+        r["poolFeeRate"] = n(if i < 8 { "0.0025" } else { "0.003" });
+        if i % 2 == 0 {
+            r["solRouteFeeRate"] = n("0.001");
+        }
+        push(&mut v, r);
+    }
+    // m1: inverted PumpSwap pool (`virtualTokensInPool` present, no `virtualQuoteInPool`)
+    // + createPool, add, remove events
+    {
+        let mut r = row(&m1, hour * H + 5 * MIN, 0, SOL_MINT, &[]);
+        r["action"] = "createPool".into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_inv1.clone().into();
+        r["tokensInPool"] = n("50000000");
+        r["quoteInPool"] = n("10.0");
+        r["virtualTokensInPool"] = n("0");
+        r["poolFeeRate"] = n("0.003");
+        push(&mut v, r);
+    }
+    for i in 0..14u64 {
+        let ts = hour * H + 6 * MIN + i as i64 * 60_000;
+        let mut r = row(
+            &m1,
+            ts,
+            0,
+            SOL_MINT,
+            &[(
+                if i % 2 == 0 { "buy" } else { "sell" },
+                &wallet(i % 4),
+                "10000",
+                "0.05",
+            )],
+        );
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_inv1.clone().into();
+        r["tokensInPool"] = n(&format!("{:.6}", 50_000_000.0 - i as f64 * 5000.0));
+        r["quoteInPool"] = n(&format!("{:.9}", 10.0 + i as f64 * 0.05));
+        r["virtualTokensInPool"] = n(if i % 3 == 0 { "-50" } else { "0" });
+        r["poolFeeRate"] = n("0.003");
+        push(&mut v, r);
+    }
+    // m1: add & remove liquidity events
+    {
+        let mut r = row(
+            &m1,
+            hour * H + 30 * MIN,
+            0,
+            SOL_MINT,
+            &[("add", &wallet(7), "100000", "0.5")],
+        );
+        r["action"] = "add".into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_inv1.clone().into();
+        r["tokensInPool"] = n("50100000");
+        r["quoteInPool"] = n("11.2");
+        r["virtualTokensInPool"] = n("0");
+        push(&mut v, r);
+    }
+    {
+        let mut r = row(
+            &m1,
+            hour * H + 35 * MIN,
+            0,
+            SOL_MINT,
+            &[("remove", &wallet(7), "50000", "0.25")],
+        );
+        r["action"] = "remove".into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_inv1.clone().into();
+        r["tokensInPool"] = n("50050000");
+        r["quoteInPool"] = n("10.95");
+        r["virtualTokensInPool"] = n("0");
+        push(&mut v, r);
+    }
+    // m2: event-only rows (create without buy + distributeFees holders + creator)
+    {
+        let mut r = row(&m2, hour * H + 12 * MIN, 0, SOL_MINT, &[]);
+        r["action"] = "create".into();
+        r["pool"] = "pump".into();
+        r["poolId"] = p_amm2.clone().into();
+        r["txSigner"] = wallet(12).into();
+        push(&mut v, r);
+    }
+    {
+        let mut r = row(&m2, hour * H + 40 * MIN, 0, SOL_MINT, &[]);
+        r["action"] = "distributeFees".into();
+        r["type"] = "holders".into();
+        r["feeMint"] = SOL_MINT.into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_amm2.clone().into();
+        r["recipients"] = json!({ wallet(1): { "amount": n("0.123456789") } });
+        push(&mut v, r);
+    }
+    v
+}
+
+/// Equivalence for v4 fast path (`marketColumns: "listed"`, `withEvents`,
+/// `withOrder`, `FAST_V4` columns) across tokens, sides, windows, and corrupt
+/// file fallback.
+#[test]
+fn v4_market_events_order_reads_equal_reads_from_blocks() -> Result<()> {
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..H0 + 3).map(|h| (h, rich_rows(h, false))).collect();
+    let built = build(&hours, 8, 64)?;
+    let dir = built.dir.path().to_owned();
+    append(&dir, H0 + 3, &rich_rows(H0 + 3, true))?;
+    set_rx(&dir, (H0 + 3) * H + 50 * MIN)?;
+    // Reorder transactions in H0 and H0 + 1 via order.t2.
+    order_file(&dir, H0)?;
+    order_file(&dir, H0 + 1)?;
+    let open = Arc::new(OpenHours::new());
+    open.tick(&dir, token_history::serve::query::now_ms())?;
+
+    let mut builder = Builder::open(&dir)?;
+    for h in H0..H0 + 3 {
+        assert!(matches!(builder.build(h, false)?, Built::Written(_)));
+        assert_eq!(builder.verify(h)?, Verified::Same, "hour {h}");
+    }
+
+    let with = ColumnsReader::open(&dir, Live::Shared(open.clone()))?;
+    let without =
+        ColumnsReader::open(&dir, Live::Shared(open.clone()))?.with_options(ReadOptions {
+            derived_reads: false,
+            ..ReadOptions::default()
+        });
+
+    // Exact zyrkv2 column list + subsets + non-fast fallback.
+    let zyrkv2_cols = column::LINE
+        | column::OP
+        | column::SLOT
+        | column::TIME_MS
+        | column::SIDE
+        | column::PROTOCOL
+        | column::MINT
+        | column::TRADER
+        | column::QUOTE_MINT
+        | column::TOKEN_RAW
+        | column::QUOTE_RAW
+        | column::POOL
+        | column::M_FLAGS
+        | column::M_EVENT
+        | column::M_TOKEN_RESERVE
+        | column::M_QUOTE_RESERVE
+        | column::M_VIRTUAL_TOKEN_RESERVE
+        | column::M_VIRTUAL_QUOTE_RESERVE
+        | column::M_VIRTUAL_TOKEN_RESERVE_SIGNED
+        | column::M_VIRTUAL_QUOTE_RESERVE_SIGNED
+        | column::M_POOL_FEE_BPS
+        | column::M_ROUTE_FEE_BPS;
+    let col_sets = [
+        zyrkv2_cols,
+        column::FAST | column::FAST_V4,
+        column::TIME_MS | column::SIDE | column::POOL | column::M_EVENT | column::M_FLAGS,
+        column::LINE | column::M_VIRTUAL_QUOTE_RESERVE_SIGNED | column::M_POOL_FEE_BPS,
+        column::TIME_MS | column::SIDE,
+        0,
+        // Non-fast column: must fall back to blocks and still match byte-for-byte.
+        zyrkv2_cols | column::M_SIGNER,
+    ];
+    let wins = [
+        (H0 * H, (H0 + 4) * H),
+        (H0 * H + 7 * MIN, (H0 + 2) * H + 25 * MIN),
+        (H0 * H + 15 * MIN, H0 * H + 38 * MIN),
+        ((H0 + 1) * H - 60_000, (H0 + 3) * H + 30 * MIN),
+    ];
+    let mut fast_hits = 0u64;
+    for m in [mint(0), mint(1), mint(2), address("mint", 99)] {
+        for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+            for &(since, until) in &wins {
+                for &with_events in &[false, true] {
+                    for &with_order in &[false, true] {
+                        for &listed in &[false, true] {
+                            for &cols in &col_sets {
+                                let mut r = request(
+                                    &Scope::Token(m.clone()),
+                                    side,
+                                    since,
+                                    until,
+                                    true,
+                                    false,
+                                );
+                                r.with_events = with_events;
+                                r.with_market = with_events;
+                                r.with_order = with_order;
+                                r.columns = Some(cols);
+                                r.market_columns_listed = listed;
+
+                                let before = with.derived_hours();
+                                let a = exact(batches(&with, r.clone()));
+                                let used = with.derived_hours() - before;
+                                let b = exact(batches(&without, r.clone()));
+                                assert_eq!(a, b, "mismatch for {r:?}");
+                                assert_eq!(without.derived_hours(), 0);
+                                if r.fast() {
+                                    fast_hits += used;
+                                } else {
+                                    assert_eq!(used, 0, "non-fast read used derived: {r:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        fast_hits > 500,
+        "expected many fast v4 hits, got {fast_hits}"
+    );
+
+    // Verify default behaviour (`market_columns_listed: false`) with `with_events`
+    // still returns ALL `column::MARKET` columns and never uses derived files.
+    let mut r_legacy = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        (H0 + 3) * H,
+        true,
+        false,
+    );
+    r_legacy.with_events = true;
+    r_legacy.with_market = true;
+    r_legacy.with_order = true;
+    r_legacy.columns = Some(zyrkv2_cols);
+    r_legacy.market_columns_listed = false;
+    let before = with.derived_hours();
+    let legacy_batches = batches(&with, r_legacy.clone()).unwrap();
+    assert_eq!(with.derived_hours(), before);
+    assert!(
+        legacy_batches
+            .iter()
+            .all(|b| b.columns == Some(zyrkv2_cols | column::MARKET))
+    );
+
+    // Same query with `market_columns_listed: true`: served from v4 cols.t2,
+    // returns ONLY the listed market columns (no signer/priorityFee/etc.).
+    r_legacy.market_columns_listed = true;
+    let before = with.derived_hours();
+    let fast_batches = batches(&with, r_legacy.clone()).unwrap();
+    assert_eq!(with.derived_hours() - before, 3);
+    assert!(fast_batches.iter().all(|b| {
+        b.columns == Some(zyrkv2_cols)
+            && b.market.as_ref().is_some_and(|m| m.signer.is_empty())
+            && b.order.is_some()
+    }));
+
+    // Corrupt every chunk of H0's v4 file: fallback to blocks still matches byte-for-byte.
+    let name = token_history::thp2::hour_name(H0 * H);
+    let fpath = history_columns::derived::path(&dir, &name);
+    let chunks_end = history_columns::derived::sections(&dir, &name).unwrap()[0].1;
+    let mut bytes = std::fs::read(&fpath)?;
+    for at in (3..chunks_end).step_by(97) {
+        bytes[at as usize] ^= 0x55;
+    }
+    std::fs::write(&fpath, bytes)?;
+    let fresh = ColumnsReader::open(&dir, Live::Shared(open.clone()))?;
+    assert_eq!(
+        exact(batches(&fresh, r_legacy.clone())),
+        exact(batches(&without, r_legacy))
+    );
+    // H0 fell back, H0+1 and H0+2 came from v4 cols.t2.
+    assert_eq!(fresh.derived_hours(), 2);
+    Ok(())
+}
+
+/// Old v3 `cols.t2` files keep working for v3 fast reads, fall back to blocks
+/// for v4 features (`withEvents`, `withOrder`, `FAST_V4`), and are reported
+/// stale and upgraded to v4 by `Builder`.
+#[test]
+fn old_v3_files_keep_working_and_upgrade_to_v4() -> Result<()> {
+    use history_columns::derived::Unusable;
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        assert!(matches!(b.build_v3(h)?, Built::Written(_)));
+        // Builder reports v3 as stale ("version"), ready to be rebuilt.
+        assert!(matches!(
+            b.status(h)?,
+            Some(Err(Unusable::Stale("version")))
+        ));
+        assert!(matches!(
+            b.check_full(h)?,
+            Some(Err(Unusable::Stale("version")))
+        ));
+    }
+
+    let (with, without) = readers(&f)?;
+    // 1. Existing v3 fast read (no `with_*`, `column::FAST & !M_FLAGS`): still uses v3 files.
+    let mut r_v3 = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r_v3.columns = Some(column::FAST & !column::M_FLAGS);
+    let before = with.derived_hours();
+    assert_eq!(
+        exact(batches(&with, r_v3.clone())),
+        exact(batches(&without, r_v3))
+    );
+    assert_eq!(with.derived_hours() - before, HOURS.count() as u64);
+
+    // 2. v4 read (`withEvents` + `withOrder` + `FAST_V4` + `market_columns_listed`):
+    // falls back to blocks on v3 files, byte-identical result.
+    let mut r_v4 = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r_v4.with_events = true;
+    r_v4.with_market = true;
+    r_v4.with_order = true;
+    r_v4.columns = Some(column::FAST | column::FAST_V4);
+    r_v4.market_columns_listed = true;
+    let before = with.derived_hours();
+    assert_eq!(
+        exact(batches(&with, r_v4.clone())),
+        exact(batches(&without, r_v4.clone()))
+    );
+    assert_eq!(with.derived_hours(), before);
+
+    // 3. Normal `Builder::build(h, false)` upgrades v3 -> v4.
+    for h in HOURS {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+        assert!(matches!(b.status(h)?, Some(Ok(()))));
+        assert!(matches!(b.check_full(h)?, Some(Ok(()))));
+        assert_eq!(b.verify(h)?, Verified::Same, "hour {h}");
+    }
+
+    // 4. Fresh reader now serves the v4 read from v4 `cols.t2`!
+    let (with2, _) = readers(&f)?;
+    let before = with2.derived_hours();
+    assert_eq!(
+        exact(batches(&with2, r_v4.clone())),
+        exact(batches(&without, r_v4))
+    );
+    assert_eq!(with2.derived_hours() - before, HOURS.count() as u64);
     Ok(())
 }

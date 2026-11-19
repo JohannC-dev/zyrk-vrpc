@@ -95,6 +95,7 @@ fn request(m: &str, since: i64, until: i64, after: Option<i64>, events: bool) ->
         with_order: !events,
         with_tx: false,
         columns: None,
+        market_columns_listed: false,
     }
 }
 

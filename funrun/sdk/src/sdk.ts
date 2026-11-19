@@ -82,50 +82,56 @@ export interface TradeQuery extends Window {
    * Only these columns of each {@link HourBatch} (the others are
    * `undefined`; `hour`, `source`, `complete`, `skipped`, `length` and
    * `addresses` are always there, and the groups `withMarket`, `withOrder`,
-   * `withTx`, `withSignatures` ask for come whole). Same values as without
-   * `columns`, but `addresses` holds only the addresses these columns name,
-   * so their indexes differ. Token reads of {@link FastColumn}s only (no
-   * `with*` option) are served from pre-decoded columns: several times
-   * faster for backtests over many tokens. Fewer columns also count less
-   * against the read limit.
+   * `withTx`, `withSignatures` ask for come whole unless
+   * `marketColumns: "listed"` is set). Same values as without `columns`,
+   * but `addresses` holds only the addresses these columns name, so their
+   * indexes differ. Token reads of {@link FastColumn}s (and, with
+   * `marketColumns: "listed"`, {@link FastMarketColumn}s, `withEvents` and
+   * `withOrder`) are served from pre-decoded columns: several times faster
+   * for backtests over many tokens. Fewer columns also count less against
+   * the read limit.
    */
   readonly columns?: readonly Column[];
+  /**
+   * Controls which `market.*` columns are kept when `withMarket` or
+   * `withEvents` is set alongside `columns`:
+   * - `"all"` (default): every non-signed `market.*` column is included,
+   *   even if not listed in `columns` (existing behaviour).
+   * - `"listed"`: only the `market.*` columns explicitly listed in `columns`
+   *   are returned. When `columns` names only {@link FastColumn}s and
+   *   {@link FastMarketColumn}s (plus `signalFlags`), `tokenTrades` reads
+   *   with `withEvents` and/or `withOrder` are served from pre-decoded
+   *   columns (`cols.t2`).
+   */
+  readonly marketColumns?: "all" | "listed";
 }
 
 /** A column of {@link HourBatch} a read can ask for (`columns`). */
 export type Column =
   | FastColumn
+  | FastMarketColumn
   /**
    * Manipulation signals ({@link SignalFlag}), only sent when named; a read
-   * of {@link FastColumn}s and `signalFlags` is still served from the
-   * pre-decoded columns.
+   * of {@link FastColumn}s / {@link FastMarketColumn}s and `signalFlags` is
+   * still served from the pre-decoded columns.
    */
   | "signalFlags"
   | "receivedMs"
-  | "pool"
   | "price"
   | "priceSol"
   | "priceUsd"
   | "quotePriceUsd"
   | "usdValue"
-  | "market.tokenReserve"
-  | "market.quoteReserve"
-  | "market.virtualTokenReserve"
-  | "market.virtualQuoteReserve"
-  | "market.poolFeeBps"
-  | "market.routeFeeBps"
   | "market.holderRewardsBps"
   | "market.creatorFeeRecipient"
   | "market.signer"
-  | "market.priorityFeeRaw"
-  | "market.event"
-  | "market.virtualTokenReserveSigned"
-  | "market.virtualQuoteReserveSigned";
+  | "market.priorityFeeRaw";
 
 /**
- * Columns kept pre-decoded: a token read asking for these only is served
- * from them. The execution price is `quoteAmount[i] / tokenAmount[i]` (or
- * exactly, from `quoteRaw` and `tokenRaw`).
+ * Columns kept pre-decoded in `cols.t2` (v3 and v4): a token read asking for
+ * these only is served from them. The execution price is
+ * `quoteAmount[i] / tokenAmount[i]` (or exactly, from `quoteRaw` and
+ * `tokenRaw`).
  */
 export type FastColumn =
   | "line"
@@ -144,6 +150,23 @@ export type FastColumn =
   | "tokenAmount"
   | "quoteAmount"
   | "market.flags";
+
+/**
+ * Additional pool/market columns kept pre-decoded in `cols.t2` v4: served
+ * from pre-decoded columns together with {@link FastColumn}s, including with
+ * `withEvents` and/or `withOrder` when `marketColumns: "listed"` is set.
+ */
+export type FastMarketColumn =
+  | "pool"
+  | "market.event"
+  | "market.tokenReserve"
+  | "market.quoteReserve"
+  | "market.virtualTokenReserve"
+  | "market.virtualQuoteReserve"
+  | "market.virtualTokenReserveSigned"
+  | "market.virtualQuoteReserveSigned"
+  | "market.poolFeeBps"
+  | "market.routeFeeBps";
 
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;

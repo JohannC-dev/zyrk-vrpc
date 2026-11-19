@@ -170,6 +170,7 @@ fn main() -> Result<()> {
             with_order: false,
             with_tx: false,
             columns: None,
+            market_columns_listed: false,
         };
         loop {
             let t0 = Instant::now();

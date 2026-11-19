@@ -358,6 +358,7 @@ fn read_request(
         with_order: args.get(10).is_true(),
         with_tx: args.get(11).is_true(),
         columns,
+        market_columns_listed: args.get(13).is_true(),
     })
 }
 

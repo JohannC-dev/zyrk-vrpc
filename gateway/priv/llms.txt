@@ -403,7 +403,7 @@ long reads do not extend it.
 `ctx.data.walletTrades(wallet, q)` and `ctx.data.tokenTrades(mint, q)` are
 async iterators of `HourBatch`, one hour per batch, oldest first (break out
 of the loop to stop reading), with
-`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?, columns?}`.
+`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?, columns?, marketColumns?}`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -416,6 +416,7 @@ of the loop to stop reading), with
 | `withOrder` | false | `batch.order` and on-chain sort |
 | `withTx` | false | `batch.tx` (transaction of each trade); order unchanged |
 | `columns` | all | only these batch columns, by name; see "Only some columns" below |
+| `marketColumns` | `"all"` | `"listed"`: with `withMarket`/`withEvents`, keep only the `market.*` columns named in `columns` (enables fast pre-decoded reads) |
 
 **What a read contains.**
 
@@ -481,15 +482,28 @@ changes.
   batch.trader[i])` is the same address. `columns: []` reads lengths only.
 - **Fast columns**: `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
   `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
-  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`. A
-  `tokenTrades` read of these only, with no `with*` option, is served from
-  pre-decoded data (measured, the 500 busiest tokens over 24 h: about 2.5x
-  less service CPU, 2x faster). Other columns and `with*` options read as
-  without `columns`. Execution price = `quoteRaw / tokenRaw` (`price` is the
-  provider's).
-- `market.flags` alone gives `batch.market.flags` only. Its chain bits
-  depend on the batch: an hour whose trades of the token the window cuts is
-  read the slow way (same result). Whole-hour windows are always fast.
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`, plus (v4
+  pre-decoded files) `pool`, `market.event`, `market.tokenReserve`,
+  `market.quoteReserve`, `market.virtualTokenReserve`,
+  `market.virtualQuoteReserve`, `market.virtualTokenReserveSigned`,
+  `market.virtualQuoteReserveSigned`, `market.poolFeeBps`,
+  `market.routeFeeBps` (and `signalFlags`, joined afterwards).
+  - Without `marketColumns: "listed"`, `withMarket` and `withEvents` add
+    every `market.*` column (including `market.signer`, `market.priorityFeeRaw`,
+    etc.), which reads from blocks (existing behavior unchanged).
+  - With **`marketColumns: "listed"`**, `withMarket` and `withEvents` keep
+    only the `market.*` columns named in `columns`. A `tokenTrades` read of
+    the fast columns above with `marketColumns: "listed"` plus `withEvents`
+    and/or `withOrder` is served from pre-decoded files (same values,
+    including exact `market.flags` chain bits on cut hours and under
+    `withOrder`). Other columns (`price`, `receivedMs`, provider prices,
+    `market.holderRewardsBps`, `market.creatorFeeRecipient`, `market.signer`,
+    `market.priorityFeeRaw`), `withSignatures`, and `withTx` read from blocks.
+    Execution price = `quoteRaw / tokenRaw` (`price` is the provider's).
+- `market.flags` alone gives `batch.market.flags` only. On v4 pre-decoded
+  files even cut hours and `withOrder` are served fast; older v3 files fall
+  back to blocks for cut-hour chain bits, v4 columns, `withEvents` and
+  `withOrder` (same result).
 - `walletTrades` accepts `columns` (smaller batch) but is not served fast.
 - **Read limit**: a batch counts the bytes of its columns only
   (`readBytes`), so the same limit reads about 4x more trades with 4
