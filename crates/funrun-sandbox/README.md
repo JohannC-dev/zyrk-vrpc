@@ -127,12 +127,10 @@ faster, and runs it:
   meanwhile). Probes start only once the worker's isolate has the bundle's
   Safe copy (compiled after a run, unbilled); a run that compiled the
   bundle (new isolate) is no sample;
-- billing: a probe at most what its same-size Normal run cost (same
-  arguments length, reads within 10 %, scaled by the MiB read), as measured
-  without one; a Normal execution while the key learns at most what its
-  size cost before probing began (learning never costs more than today);
-  every other execution, decided Safe included, as measured (Safe is chosen
-  only when faster: it costs less by itself);
+- billing: always the CPU an execution used, in every mode (no discount).
+  Learning may cost a little more, once per function and bundle version:
+  a few probes that turn out slower (the adversarial benches below: +15 to
+  +30 ms in all over their first 12 executions);
 - a probe is compared only with a Normal execution of the same size
   (arguments of about the same length, history read within 10 %), in both
   orders (Safe after Normal and Normal after Safe, so that a run of the
@@ -153,10 +151,10 @@ faster, and runs it:
   same size 15 % above the learned one, after 32 Safe runs and 10
   minutes); a Safe execution hitting a limit turns the key Normal for
   good, and one out of CPU, wall time or stack fails with
-  `safe_mode_limit` (Infrastructure), billed nothing: funrun runs it again
-  at once, in Normal, without counting the attempt (no attempt, no workflow
-  budget, no usage measured). Its side effects may be redone, as for any
-  retry; 32 probes without enough pairs: Normal for 10 minutes, then the
+  `safe_mode_limit` (Infrastructure), billed and measured as used: funrun
+  runs it again at once, in Normal, giving back its workflow attempt (not
+  its budget), once per job (`Job::safe_retried`); a second one follows the
+  usual retry policy. Its side effects may be redone, as for any retry; 32 probes without enough pairs: Normal for 10 minutes, then the
   learning goes on (pairs kept). A new bundle version is a new key;
 - Safe executions run their own compiled copy of the bundle in the
   isolate (same source and name, different host-defined options: another
@@ -169,12 +167,8 @@ faster, and runs it:
   Normal bundles (they never push one out), the least recently used evicted
   first; a full Safe cache makes room only for a bundle decided Safe (with
   more than 16 bundles decided Safe on an isolate, a bundle still learning
-  waits for a slot there; it learns on the other isolates). While every key
-  of a bundle runs Safe, its Normal copy is dropped (one copy per isolate:
-  no extra memory); a Normal execution then needed (a new function, a size
-  never run in Safe) runs Safe once and the Normal copy is compiled after
-  it, or compiles it inside the run for a key still learning (that run is
-  no sample). No cleanup, no GC, no code cache drop in the execution
+  waits for a slot there; it learns on the other isolates). The Normal copy
+  is always kept. No cleanup, no GC, no code cache drop in the execution
   path;
 - at most 512 keys per process, least recently used evicted one at a time;
   the state is shared by the workers under one mutex.

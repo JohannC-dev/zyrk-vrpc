@@ -148,8 +148,7 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
     assert_eq!(TieringStats::get(&tiering.stats.set_priority_calls), 0);
     assert_eq!(tiering.phase("b", "tiny"), Some(Phase::Learning));
 
-    // Many functions + hot kernel: Safe is far slower, the key stays Normal;
-    // every probe is billed at most the Normal median.
+    // Many functions + hot kernel: Safe is far slower, the key stays Normal.
     let many = runs(&mut fake, &tiering, "many", 30);
     assert!(many.windows(2).all(|w| w[0].0 == w[1].0));
     assert_eq!(
@@ -158,15 +157,8 @@ fn learns_safe_for_a_long_scan_and_normal_for_many_functions() {
         "{:?}",
         tiering.snapshot()
     );
-    let mut normal: Vec<f64> = many[1..].iter().filter(|r| !r.2).map(|r| r.1).collect();
-    normal.sort_by(f64::total_cmp);
-    let probes: Vec<f64> = many.iter().filter(|r| r.2).map(|r| r.1).collect();
-    assert!(!probes.is_empty());
-    assert!(
-        probes.iter().all(|p| *p <= normal[normal.len() - 1]),
-        "probes billed {probes:?}, Normal {normal:?}"
-    );
-    assert!(TieringStats::get(&tiering.stats.probe_unbilled_us) > 0);
+    // Probed, billed as used like every execution.
+    assert!(many.iter().any(|r| r.2));
 
     // Long scan in the same bundle: learns Safe, same results, fresh
     // context each time.
@@ -329,9 +321,9 @@ fn a_safe_run_out_of_cpu_is_retryable() {
     assert_eq!(safe.kind, funrun_proto::ipc::FailureKind::Infrastructure);
 }
 
-/// Out of stack in Safe: `safe_mode_limit` too, billed nothing.
+/// Out of stack in Safe: `safe_mode_limit` too, billed as used.
 #[test]
-fn a_safe_run_out_of_stack_is_retryable_and_free() {
+fn a_safe_run_out_of_stack_is_retryable_and_billed() {
     let (mut normal, _) = sandbox(&Arc::new(AdaptiveSafe::new(false, Tuning::default())));
     assert_eq!(
         normal.run("b", "deep", json!({})).failure().code,
@@ -341,6 +333,6 @@ fn a_safe_run_out_of_stack_is_retryable_and_free() {
     let (mut safe, _) = sandbox(&Arc::new(AdaptiveSafe::forced(TierMode::Safe)));
     let ran = safe.run("b", "deep", json!({}));
     assert_eq!(ran.failure().code, "safe_mode_limit");
-    assert_eq!(ran.usage.cpu_ms, 0.0);
+    assert!(ran.usage.cpu_ms > 0.0, "billed as used");
     safe.shutdown();
 }

@@ -378,10 +378,12 @@ impl<'a, H: Host> Interp<'a, H> {
             }
         } else if s.contains_key("crash") {
             std::process::exit(1);
-        } else if s.contains_key("safeLimitOnce") {
-            // The real sandbox's `safe_mode_limit`, once per process.
-            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        } else if let Some(n) = s.get("safeLimitTimes") {
+            // The real sandbox's `safe_mode_limit`, the first `n` times in
+            // this process.
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = as_f64(&self.eval(n)?)? as u32;
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < n {
                 return Err(fail(FailureKind::Infrastructure, "safe_mode_limit"));
             }
         } else if let Some(n) = s.get("crashIfAttempt") {

@@ -317,14 +317,7 @@ fn recycle_engine(engine: &mut Option<Engine>, shared: &Shared, slot: &Arc<Slot>
     let heap_bytes = old.heap_bytes;
     drop(old);
     let mut fresh = Engine::new(heap_bytes, slot, shared);
-    let mut modes = Vec::new();
-    if !shared.tiering.enabled() || shared.tiering.uses_normal(&bundle.hash) {
-        modes.push(TierMode::Normal);
-    }
-    if shared.tiering.uses_safe(&bundle.hash) {
-        modes.push(TierMode::Safe);
-    }
-    fresh.prewarm_modes(bundle, &modes);
+    fresh.prewarm(bundle, shared.tiering.uses_safe(&bundle.hash));
     *engine = Some(fresh);
     stats.recycles.fetch_add(1, Ordering::Relaxed);
     stats
@@ -646,19 +639,11 @@ impl Engine {
     }
 
     /// After an execution of `bundle` (unbilled): its Safe copy compiled
-    /// when a key of the bundle runs Safe, dropped when none does; its
-    /// Normal copy dropped while every key runs Safe, compiled again when
-    /// one needs it.
+    /// when a key of the bundle runs Safe or is ready to probe, dropped when
+    /// none does. The Normal copy is always kept.
     fn sync_safe_copy(&mut self, bundle: &Bundle, tiering: &AdaptiveSafe) {
         if !tiering.enabled() {
             return;
-        }
-        let normal = tiering.uses_normal(&bundle.hash);
-        let has_normal = self.scripts.contains(&bundle.hash, TierMode::Normal);
-        if normal && !has_normal {
-            self.prewarm_modes(bundle, &[TierMode::Normal]);
-        } else if !normal && has_normal {
-            self.scripts.remove(&bundle.hash, TierMode::Normal);
         }
         let wanted = tiering.uses_safe(&bundle.hash);
         let compiled = self.scripts.contains(&bundle.hash, TierMode::Safe);
@@ -861,7 +846,6 @@ fn run_execution(
             wall_ms: limits.wall_ms,
             max_duration_ms: limits.wall_ms.saturating_add(limits.read_wait_ms),
             safe_ready: engine_ref.scripts.contains(&bundle.hash, TierMode::Safe),
-            normal_ready: engine_ref.scripts.contains(&bundle.hash, TierMode::Normal),
         },
     );
     engine_ref.set_mode(ticket.mode, &shared.tiering);
@@ -997,7 +981,7 @@ fn run_execution(
         output_bytes,
         running.upkeep_ns(),
     );
-    // A Safe probe is billed at most what its same-size Normal run cost.
+    // Billed as measured, whatever the mode.
     let ended = ended(&outcome);
     usage.cpu_ms = shared.tiering.record(
         &bundle.hash,
@@ -1013,9 +997,9 @@ fn run_execution(
         },
     );
     // Out of CPU, wall time or stack in Safe where Normal might have
-    // passed: the key is Normal for good now (`crate::tiering`); the attempt
-    // is billed nothing and does not count (funrun runs it again at once,
-    // in Normal: `funrun::error::kinds::SAFE_MODE_LIMIT`).
+    // passed: the key is Normal for good now (`crate::tiering`). Billed as
+    // measured; funrun retries it once without counting an attempt
+    // (`funrun::error::kinds::SAFE_MODE_LIMIT`), in Normal.
     let outcome = match outcome {
         Outcome::Failed(f)
             if ticket.mode == TierMode::Safe
@@ -1023,7 +1007,6 @@ fn run_execution(
                 && [codes::CPU_LIMIT, codes::WALL_LIMIT, codes::STACK_LIMIT]
                     .contains(&f.code.as_str()) =>
         {
-            usage.cpu_ms = 0.0;
             Outcome::Failed(codes::infrastructure(
                 codes::SAFE_MODE_LIMIT,
                 format!(

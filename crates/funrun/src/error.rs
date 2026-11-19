@@ -64,8 +64,10 @@ pub mod kinds {
     /// `safe_mode_limit` (`infrastructure`): the sandbox ran the execution
     /// in V8's efficiency mode (`funrun_sandbox::tiering`) and it ran out of
     /// CPU, wall time or stack there; the function runs in normal mode from
-    /// then on. The attempt does not count: no attempt, no budget, no usage,
-    /// and it is run again at once (`crate::attempt`).
+    /// then on. Billed and measured like any attempt, but its first one per
+    /// job is retried at once without counting as an attempt
+    /// (`crate::attempt`, `Job::safe_retried`); a second one follows the
+    /// usual retry policy.
     pub const SAFE_MODE_LIMIT: &str = "safe_mode_limit";
 
     /// Whether a failure on attempt `attempt` (1 for the first run) is

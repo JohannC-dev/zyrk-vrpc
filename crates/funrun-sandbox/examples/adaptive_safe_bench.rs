@@ -313,7 +313,7 @@ fn child(workload: &str, mode: &str) -> Value {
         "{workload}: results differ"
     );
     write_frame(&mut ours, &ToSandbox::Shutdown).unwrap();
-    let unbilled = TieringStats::get(&tiering.stats.probe_unbilled_us) as f64 / 1e3;
+    let unbilled = 0.0; // billing is always the CPU used
     let learn: f64 = billed[..RUNS - STEADY].iter().sum::<f64>() + unbilled;
     let mut steady = billed[RUNS - STEADY..].to_vec();
     let phase = tiering

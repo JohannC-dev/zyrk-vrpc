@@ -2433,11 +2433,13 @@ Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
 `safe_mode_limit` : le service fait tourner certaines fonctions dans un mode
 du moteur JavaScript plus économe quand il les a mesurées plus rapides ainsi ;
 si une exécution y manque de temps CPU, de temps ou de pile, la fonction
-repasse pour de bon au mode normal et l'exécution est relancée aussitôt.
-Cette tentative ne compte pas : ni tentative, ni budget du workflow, ni CPU
-facturé. Comme toute nouvelle tentative, elle recommence la fonction depuis
-le début : ses effets déjà faits (écritures, travaux lancés, webhooks) peuvent
-se refaire.
+repasse pour de bon au mode normal et l'exécution est relancée aussitôt, une
+fois par exécution, sans compter comme une tentative (une deuxième fois suit
+la règle habituelle). Le CPU et les lectures de la tentative échouée sont
+facturés comme toujours (la facturation est toujours le CPU utilisé ; trouver
+le mode le plus rapide peut coûter un peu plus, une fois par fonction). Comme
+toute nouvelle tentative, elle recommence la fonction depuis le début : ses
+effets déjà faits (écritures, travaux lancés, webhooks) peuvent se refaire.
 
 Deux codes pour la mémoire :
 

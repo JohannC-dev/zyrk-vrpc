@@ -665,7 +665,6 @@ fn child(workload: &str, dir: &std::path::Path, mode: &str) -> Value {
         "execs_per_s": executions as f64 / elapsed,
         "probes": TieringStats::get(&tiering.stats.probes) as f64,
         "runs_safe": TieringStats::get(&tiering.stats.runs_safe) as f64,
-        "probe_unbilled_ms": TieringStats::get(&tiering.stats.probe_unbilled_us) as f64 / 1e3,
     });
     let mut value = json!({
         "workload": workload,
