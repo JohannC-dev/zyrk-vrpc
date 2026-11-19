@@ -395,6 +395,7 @@ fn random_filter(g: &mut Rng, depth: u32, with_stage: bool) -> Value {
         }
         7 => json!({"isCreator": g.below(2) == 0}),
         8 => json!({"timeMs": {"gte": (H0 + g.below(5) as i64) * H + 20 * MIN}}),
+        9 if g.below(2) == 0 => json!({"marketFlags": {"hasNone": g.pick(&[8, 16, 128])}}),
         9 => json!({"execPrice": {"gt": 1e-6}}),
         _ => {
             let v = [0.0, 0.5, 2.0][g.below(3) as usize];

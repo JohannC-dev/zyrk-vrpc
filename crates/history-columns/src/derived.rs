@@ -660,7 +660,7 @@ pub struct DerivedHour {
 
 /// What [`DerivedHour::open_blocks`] read besides the file's tail.
 struct Part {
-    /// Each chunk decompressed, when read.
+    /// Each chunk compressed (its CRC checked), when read.
     chunks: Vec<Option<Vec<u8>>>,
     /// Each page of keys ([`PAGE`] bytes), when read.
     pages: Vec<Option<Vec<u8>>>,
@@ -895,7 +895,9 @@ impl DerivedHour {
                 }
                 let raw = zstd::bulk::decompress(z, MAX_CHUNK).map_err(|e| corrupt(e.into()))?;
                 chunk_ids(&raw, traders, &mut ids).map_err(corrupt)?;
-                chunks[i] = Some(raw);
+                // Held compressed (as a whole read holds its file): the
+                // memory of an hour stays under its file's size.
+                chunks[i] = Some(z.to_vec());
             }
         }
         let nbin = f.nbin as usize;
@@ -1108,7 +1110,8 @@ impl DerivedHour {
                     .get(i)
                     .and_then(Option::as_deref)
                     .context("chunk not read")?;
-                decode_piece(raw, c, base, keys.len() as u64)
+                let raw = zstd::bulk::decompress(raw, MAX_CHUNK)?;
+                decode_piece(&raw, c, base, keys.len() as u64)
             }
         }
     }

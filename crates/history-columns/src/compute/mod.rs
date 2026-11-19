@@ -99,11 +99,13 @@ const TOKEN_COLUMNS: u64 = {
         | QUOTE_DECIMALS
         | LINE
         | OP
-        | M_FLAGS
         | SLOT
 };
 const _: () = assert!(
-    (TOKEN_COLUMNS | funrun_proto::columns::column::TRADER) & !funrun_proto::columns::column::FAST
+    (TOKEN_COLUMNS
+        | funrun_proto::columns::column::TRADER
+        | funrun_proto::columns::column::M_FLAGS)
+        & !funrun_proto::columns::column::FAST
         == 0
 );
 
@@ -320,6 +322,9 @@ struct Run<'a> {
     signals: bool,
     /// A plan reads the trader ([`reads_trader`]).
     trader: bool,
+    /// A plan reads `marketFlags` (else a token read leaves the column out:
+    /// a window cutting an hour is then still served from the derived file).
+    market_flags: bool,
     /// The blocks of the sealed hours the plans of the call can need
     /// (`None`: every block).
     blocks: Option<HourBlocks>,
@@ -527,6 +532,7 @@ impl ColumnsReader {
                 .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
             signals: plans.iter().any(|p| p.needs(pc::Field::SignalFlags)),
             trader: plans.iter().any(reads_trader),
+            market_flags: plans.iter().any(|p| p.needs(pc::Field::MarketFlags)),
             blocks: None,
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -574,7 +580,7 @@ impl ColumnsReader {
             {
                 // Postings that cannot be read: every block, as before.
                 run.blocks = self
-                    .hour_blocks(&mints, &sealed_hours, control.budget.threads)
+                    .hour_blocks(&mints, &sealed_hours, control.budget.threads, &run)
                     .ok();
             }
         }
@@ -1097,7 +1103,13 @@ impl ColumnsReader {
     /// reads: a cold read waits on the disk for several together). Postings
     /// read after a new seal of an hour are not used for it: that seal has
     /// another revision than the one read first ([`HourBlocks::of`]).
-    fn hour_blocks(&self, mints: &[String], hours: &[i64], threads: usize) -> Result<HourBlocks> {
+    fn hour_blocks(
+        &self,
+        mints: &[String],
+        hours: &[i64],
+        threads: usize,
+        run: &Run,
+    ) -> Result<HourBlocks> {
         let (first, last) = (
             hours.iter().min().copied().unwrap_or(0),
             hours.iter().max().copied().unwrap_or(0),
@@ -1129,6 +1141,8 @@ impl ColumnsReader {
             .map(|d| (d, (first - d * 24).max(0), (last - d * 24).min(23)))
             .collect();
         let postings = |mints: &[String]| -> Result<Vec<(i64, u32)>> {
+            // Its CPU charged to the call; stopped with it.
+            let mut cpu = thread_cpu_ns();
             let c = self.conn(None)?;
             let s = &c.store;
             let out = token_history::thp2::in_read_tx(&s.db, || {
@@ -1149,6 +1163,9 @@ impl ColumnsReader {
                 ids.sort_unstable();
                 let mut out = Vec::new();
                 for id in ids {
+                    if run.stopped() {
+                        anyhow::bail!("stopped");
+                    }
                     for &(day, lo, hi) in &days {
                         for mut q in [
                             day_rows.query(rusqlite::params![id, day])?,
@@ -1170,6 +1187,7 @@ impl ColumnsReader {
             if out.is_ok() {
                 self.give(c);
             }
+            run.charge(&mut cpu)?;
             out
         };
         let per = mints.len().div_ceil(threads.clamp(1, 16)).max(1);
@@ -1238,10 +1256,11 @@ impl ColumnsReader {
                 // Only the columns a piece takes (`Piece::push_rows`): the
                 // read is then served from the derived files when current
                 // (`crate::slim`, same values), else from the blocks.
-                columns: fast.then_some(if run.trader {
-                    TOKEN_COLUMNS | funrun_proto::columns::column::TRADER
-                } else {
+                columns: fast.then_some({
+                    use funrun_proto::columns::column::{M_FLAGS, TRADER};
                     TOKEN_COLUMNS
+                        | if run.trader { TRADER } else { 0 }
+                        | if run.market_flags { M_FLAGS } else { 0 }
                 }),
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
