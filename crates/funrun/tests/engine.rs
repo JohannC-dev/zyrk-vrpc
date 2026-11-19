@@ -990,3 +990,23 @@ async fn a_parent_holding_a_reservation_does_not_starve_its_child() {
         h.close().await;
     }
 }
+
+/// `safe_mode_limit` (the sandbox's efficiency mode ran out of time): the
+/// attempt does not count. Run again at once with the same attempt number,
+/// no workflow attempt nor reads (nor CPU) charged for it.
+#[tokio::test]
+async fn a_safe_mode_limit_attempt_does_not_count() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 60_000);
+    let code = program(json!({
+        "work": [{"cpu": 40}, {"read": 1000}, {"safeLimitOnce": true}, {"return": "done"}],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let launched = h.launch("alice", "analysis", "work", json!(null), "w");
+    let done = h.settle("alice", &launched.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    assert_eq!(done.attempt, 1);
+    let usage = h.db.tx(|s| s.workflow_usage(&launched.id)).unwrap();
+    assert_eq!(usage.attempts, 1);
+    assert_eq!(usage.reads, 1000);
+    h.close().await;
+}

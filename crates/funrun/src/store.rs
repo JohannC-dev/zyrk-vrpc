@@ -1474,6 +1474,24 @@ impl Store {
     }
 
     /// Adds to a workflow's usage.
+    /// Undoes an attempt's admission on its workflow (one attempt and its
+    /// reservation): an attempt that does not count
+    /// (`crate::error::kinds::SAFE_MODE_LIMIT`).
+    pub fn uncharge_attempt(
+        &self,
+        job: &Job,
+        cpu_ms: f64,
+        read_bytes: i64,
+        read_ms: f64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workflows SET attempts=MAX(attempts-1,0), cpu=cpu-?, reads=reads-?,
+               read_ms=read_ms-? WHERE id=?",
+            params![cpu_ms, read_bytes, read_ms, job.workflow],
+        )?;
+        Ok(())
+    }
+
     pub fn charge_workflow(&self, job: &Job, charge: &Charge) -> Result<()> {
         self.conn.execute(
             "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs,read_ms) VALUES(?,?,?,?,?,?,?)

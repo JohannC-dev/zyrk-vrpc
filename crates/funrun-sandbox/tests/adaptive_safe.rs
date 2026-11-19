@@ -104,6 +104,7 @@ function hotKernel(arr) {
             return acc;
         },
         tiny: async (ctx, args) => (args.q ?? 1) * 2,
+        deep: async () => { const f = (n) => n === 0 ? 0 : 1 + f(n - 1); return f(1e7); },
         boom: async () => { function inner() { throw new Error("boom"); } inner(); }
         "#,
     )
@@ -326,4 +327,20 @@ fn a_safe_run_out_of_cpu_is_retryable() {
     let safe = failure(AdaptiveSafe::forced(TierMode::Safe));
     assert_eq!(safe.code, "safe_mode_limit");
     assert_eq!(safe.kind, funrun_proto::ipc::FailureKind::Infrastructure);
+}
+
+/// Out of stack in Safe: `safe_mode_limit` too, billed nothing.
+#[test]
+fn a_safe_run_out_of_stack_is_retryable_and_free() {
+    let (mut normal, _) = sandbox(&Arc::new(AdaptiveSafe::new(false, Tuning::default())));
+    assert_eq!(
+        normal.run("b", "deep", json!({})).failure().code,
+        "stack_limit"
+    );
+    normal.shutdown();
+    let (mut safe, _) = sandbox(&Arc::new(AdaptiveSafe::forced(TierMode::Safe)));
+    let ran = safe.run("b", "deep", json!({}));
+    assert_eq!(ran.failure().code, "safe_mode_limit");
+    assert_eq!(ran.usage.cpu_ms, 0.0);
+    safe.shutdown();
 }

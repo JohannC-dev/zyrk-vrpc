@@ -129,8 +129,10 @@ faster, and runs it:
   bundle (new isolate) is no sample;
 - billing: a probe at most what its same-size Normal run cost (same
   arguments length, reads within 10 %, scaled by the MiB read), as measured
-  without one; every other execution, decided Safe included, as measured
-  (Safe is chosen only when faster: it costs less by itself);
+  without one; a Normal execution while the key learns at most what its
+  size cost before probing began (learning never costs more than today);
+  every other execution, decided Safe included, as measured (Safe is chosen
+  only when faster: it costs less by itself);
 - a probe is compared only with a Normal execution of the same size
   (arguments of about the same length, history read within 10 %), in both
   orders (Safe after Normal and Normal after Safe, so that a run of the
@@ -139,7 +141,9 @@ faster, and runs it:
   ties stay Normal. Costs are CPU per MiB read for executions that read
   history, CPU otherwise; the class (reading or not) with the most CPU
   decides, and a key is learned again (twice at most) when the other class
-  overtakes it (an `onWorker` that polls for a while, then scans);
+  overtakes it (an `onWorker` that polls for a while, then scans); only
+  probes that fall in the deciding class count toward the 32-probe budget
+  (128 probes in all at most);
 - a key decided Safe runs Normal for arguments of a size never run in
   Safe, when this execution's limits are below twice the slowest Safe run
   of that size, and one execution in 32 (a control); those Normal runs keep
@@ -148,11 +152,11 @@ faster, and runs it:
   (the median Safe/Normal ratio of its Safe runs against Normal runs of the
   same size 15 % above the learned one, after 32 Safe runs and 10
   minutes); a Safe execution hitting a limit turns the key Normal for
-  good, and one out of CPU or wall time fails with `safe_mode_limit`
-  (Infrastructure: funrun retries it, now in Normal). Known risk: work of
-  the same arguments length but much larger (variable reads) can still run
-  out of time in Safe where Normal would pass; the retry costs that
-  execution's CPU once more (billed as measured); 32 probes without enough pairs: Normal for 10 minutes, then the
+  good, and one out of CPU, wall time or stack fails with
+  `safe_mode_limit` (Infrastructure), billed nothing: funrun runs it again
+  at once, in Normal, without counting the attempt (no attempt, no workflow
+  budget, no usage measured). Its side effects may be redone, as for any
+  retry; 32 probes without enough pairs: Normal for 10 minutes, then the
   learning goes on (pairs kept). A new bundle version is a new key;
 - Safe executions run their own compiled copy of the bundle in the
   isolate (same source and name, different host-defined options: another
@@ -163,7 +167,14 @@ faster, and runs it:
   bundle runs Safe or is ready to probe, and dropped after an execution
   once none does; at most 16 Safe copies per isolate, apart from the 64
   Normal bundles (they never push one out), the least recently used evicted
-  first; a full Safe cache makes room only for a bundle decided Safe. No cleanup, no GC, no code cache drop in the execution
+  first; a full Safe cache makes room only for a bundle decided Safe (with
+  more than 16 bundles decided Safe on an isolate, a bundle still learning
+  waits for a slot there; it learns on the other isolates). While every key
+  of a bundle runs Safe, its Normal copy is dropped (one copy per isolate:
+  no extra memory); a Normal execution then needed (a new function, a size
+  never run in Safe) runs Safe once and the Normal copy is compiled after
+  it, or compiles it inside the run for a key still learning (that run is
+  no sample). No cleanup, no GC, no code cache drop in the execution
   path;
 - at most 512 keys per process, least recently used evicted one at a time;
   the state is shared by the workers under one mutex.

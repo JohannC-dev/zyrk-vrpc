@@ -301,6 +301,11 @@ pub struct ExecBounds {
     /// The worker's isolate has the bundle's Safe copy compiled: without
     /// it, no Safe execution (it would compile inside a billed run).
     pub safe_ready: bool,
+    /// The worker's isolate has the bundle's Normal copy (dropped while
+    /// every key of the bundle runs Safe): without it, a key decided Safe
+    /// runs its controls and held-back executions Safe and asks for it
+    /// ([`AdaptiveSafe::uses_normal`]).
+    pub normal_ready: bool,
 }
 
 fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
@@ -427,6 +432,14 @@ struct Entry {
     /// of both orders).
     after_probe: bool,
     probes: u32,
+    /// Probes whose execution fell in the deciding class (the budget).
+    deciding_probes: u32,
+    /// Normal samples when probing began: Normal executions during the
+    /// learning are billed at most what these cost at the same size.
+    baseline: Vec<Sample>,
+    /// A Safe execution ran for lack of the Normal copy where Normal was
+    /// wanted: the workers compile it again.
+    normal_wanted: bool,
     learned: Option<Learned>,
     class_switches: u32,
     /// Safe executions since the decision.
@@ -445,6 +458,9 @@ impl Entry {
             probe: None,
             after_probe: false,
             probes: 0,
+            deciding_probes: 0,
+            baseline: Vec::new(),
+            normal_wanted: false,
             learned: None,
             class_switches: 0,
             safe_runs: 0,
@@ -476,6 +492,22 @@ impl Entry {
     /// other execution as measured (Safe is learned faster: it costs less
     /// by itself).
     fn bill(&self, ticket: Ticket, s: &Sample) -> f64 {
+        if ticket.mode == TierMode::Normal && self.phase == Phase::Learning {
+            // Learning never costs more than before it: a Normal execution
+            // between probes at most what its size cost before probing.
+            let at_size = median(
+                self.baseline
+                    .iter()
+                    .filter(|b| b.same_size(s))
+                    .map(Sample::cost),
+            );
+            return match at_size {
+                Some(cost) => s
+                    .cpu_ms
+                    .min(cost * if s.read_bytes > 0 { s.mib() } else { 1.0 }),
+                None => s.cpu_ms,
+            };
+        }
         if !ticket.is_probe() {
             return s.cpu_ms;
         }
@@ -515,6 +547,8 @@ impl Entry {
         }
         self.probe = None;
         self.probes = 0;
+        self.deciding_probes = 0;
+        self.baseline.clear();
         self.learned = None;
         self.safe_runs = 0;
     }
@@ -717,19 +751,23 @@ impl AdaptiveSafe {
                     cpu = cpu.max(p.cpu_ms);
                     wall = wall.max(p.wall_ms);
                 }
-                if !bounds.safe_ready
-                    || !seen
-                    || 2.0 * cpu > bounds.cpu_ms as f64
-                    || 2.0 * wall > bounds.wall_ms as f64
-                {
+                let hold_back =
+                    !seen || 2.0 * cpu > bounds.cpu_ms as f64 || 2.0 * wall > bounds.wall_ms as f64;
+                if !bounds.safe_ready || (hold_back && bounds.normal_ready) {
                     self.stats.safe_held_back.fetch_add(1, Ordering::Relaxed);
                     return Ticket::NORMAL;
                 }
-                entry.since_control += 1;
-                if entry.since_control >= t.control_every {
-                    entry.since_control = 0;
-                    self.stats.controls.fetch_add(1, Ordering::Relaxed);
-                    return Ticket::NORMAL;
+                if hold_back {
+                    // No Normal copy here: Safe this time, the copy is
+                    // compiled after the run.
+                    entry.normal_wanted = true;
+                } else {
+                    entry.since_control += 1;
+                    if entry.since_control >= t.control_every && bounds.normal_ready {
+                        entry.since_control = 0;
+                        self.stats.controls.fetch_add(1, Ordering::Relaxed);
+                        return Ticket::NORMAL;
+                    }
                 }
                 self.stats.runs_safe.fetch_add(1, Ordering::Relaxed);
                 return Ticket::SAFE;
@@ -742,6 +780,7 @@ impl AdaptiveSafe {
             {
                 entry.phase = Phase::Learning;
                 entry.probes = 0;
+                entry.deciding_probes = 0;
                 entry.learned = None;
             }
             Phase::Normal(_) => return Ticket::NORMAL,
@@ -787,6 +826,13 @@ impl AdaptiveSafe {
                 + Duration::from_millis(bounds.max_duration_ms.max(bounds.wall_ms))
                 + t.probe_grace,
         });
+        if entry.baseline.is_empty() {
+            entry.baseline = entry
+                .classes
+                .iter()
+                .flat_map(|c| c.normal.iter().copied())
+                .collect();
+        }
         entry.probes += 1;
         entry.after_probe = true;
         self.stats.probes.fetch_add(1, Ordering::Relaxed);
@@ -900,6 +946,9 @@ impl AdaptiveSafe {
                 }
             }
             (TierMode::Safe, Phase::Learning) if ticket.is_probe() => {
+                if class == entry.deciding() {
+                    entry.deciding_probes += 1;
+                }
                 let c = &mut entry.classes[class];
                 c.safe.push(sample.cost());
                 if let Some(n) = c.matching(&sample) {
@@ -914,6 +963,8 @@ impl AdaptiveSafe {
             (mode, Phase::Safe) if !ticket.is_probe() => {
                 if mode == TierMode::Safe {
                     entry.safe_runs += 1;
+                } else {
+                    entry.normal_wanted = false;
                 }
                 let Some(learned) = &entry.learned else {
                     return;
@@ -1004,7 +1055,9 @@ impl AdaptiveSafe {
             } else {
                 Phase::Normal(NormalReason::SafeNotFaster)
             }
-        } else if probe && entry.probes >= t.max_probes {
+        } else if probe
+            && (entry.deciding_probes >= t.max_probes || entry.probes >= 4 * t.max_probes)
+        {
             Phase::Normal(NormalReason::Inconclusive)
         } else {
             return false;
@@ -1018,6 +1071,7 @@ impl AdaptiveSafe {
         entry.phase = phase;
         entry.probe = None;
         entry.safe_runs = 0;
+        entry.baseline.clear();
         if phase != Phase::Normal(NormalReason::Inconclusive) {
             entry.classes[deciding].safe = Window::default();
         }
@@ -1074,6 +1128,24 @@ impl AdaptiveSafe {
         })
     }
 
+    /// Some key of bundle `code_hash` needs the bundle's Normal copy: not
+    /// decided Safe, or decided Safe but asking for it. With none, the
+    /// workers drop it (memory: one copy of the bundle per isolate).
+    pub fn uses_normal(&self, code_hash: &str) -> bool {
+        if !self.enabled || self.forced.is_some() {
+            return self.forced != Some(TierMode::Safe);
+        }
+        let mut keys = 0;
+        let used = self.lock().keys.iter().any(|((h, _), e)| {
+            if h != code_hash {
+                return false;
+            }
+            keys += 1;
+            e.phase != Phase::Safe || e.normal_wanted
+        });
+        used || keys == 0
+    }
+
     /// Some key of bundle `code_hash` is decided Safe.
     pub fn decided_safe(&self, code_hash: &str) -> bool {
         self.enabled
@@ -1104,6 +1176,7 @@ mod tests {
         wall_ms: 60_000,
         max_duration_ms: 60_000,
         safe_ready: true,
+        normal_ready: true,
     };
     const MIB: u64 = 1_048_576;
 
@@ -1366,6 +1439,7 @@ mod tests {
             wall_ms: 60_000,
             max_duration_ms: 60_000,
             safe_ready: true,
+            normal_ready: true,
         };
         for _ in 0..20 {
             let t = a.begin_at("h", "big", bounds(100), now);
@@ -1386,6 +1460,7 @@ mod tests {
             wall_ms: 150,
             max_duration_ms: 150,
             safe_ready: true,
+            normal_ready: true,
         };
         for _ in 0..20 {
             assert_eq!(a.begin_at("h", "big", wall_tight, now), Ticket::NORMAL);
@@ -1785,6 +1860,133 @@ mod tests {
         let names: Vec<_> = a.snapshot().into_iter().map(|v| v.function).collect();
         assert_eq!(names, ["a", "c"]);
         assert_eq!(a.record_at("h", "a", p, Ended::Ok, sample(60.0), now), 50.0);
+    }
+
+    /// Normal executions while a key learns cost at most what their size
+    /// cost before probing began; after the learning, as measured.
+    #[test]
+    fn learning_never_bills_normal_runs_above_before() {
+        let a = on();
+        let now = Instant::now();
+        let mut learning = 0;
+        for _ in 0..60 {
+            let learning_now = a.phase("h", "f").is_none_or(|p| p == Phase::Learning);
+            // Around probes, Normal runs cost 10 % more.
+            let (t, billed) = run(
+                &a,
+                "f",
+                |m| if m == TierMode::Safe { 120.0 } else { 110.0 },
+                now,
+            );
+            if t.mode == TierMode::Normal && learning_now && TieringStats::get(&a.stats.probes) > 0
+            {
+                learning += 1;
+                assert!(billed <= 110.0);
+            }
+        }
+        assert!(learning > 0);
+        let a = on();
+        let mut before = true;
+        for _ in 0..60 {
+            let probes = TieringStats::get(&a.stats.probes);
+            let cpu = if before { 100.0 } else { 110.0 };
+            let (t, billed) = run(
+                &a,
+                "g",
+                |m| if m == TierMode::Safe { 120.0 } else { cpu },
+                now,
+            );
+            before &= probes == 0 && !t.is_probe();
+            if !before && t.mode == TierMode::Normal && a.phase("h", "g") == Some(Phase::Learning) {
+                assert_eq!(billed, 100.0, "the size cost 100 before probing");
+            }
+        }
+        assert_eq!(
+            a.phase("h", "g"),
+            Some(Phase::Normal(NormalReason::SafeNotFaster))
+        );
+        let (_, billed) = run(&a, "g", |_| 110.0, now);
+        assert_eq!(billed, 110.0);
+    }
+
+    /// Probes landing in the class that does not decide (idle polls) do not
+    /// use the probe budget.
+    #[test]
+    fn only_probes_of_the_deciding_class_use_the_budget() {
+        let a = AdaptiveSafe::new(
+            true,
+            Tuning {
+                max_probes: 3,
+                control_every: u64::MAX,
+                ..Tuning::default()
+            },
+        );
+        let now = Instant::now();
+        // Scans (reads, heavy) decide; then only idle polls come.
+        for _ in 0..6 {
+            let t = a.begin_at("h", "w", BOUNDS, now);
+            a.record_at("h", "w", t, Ended::Ok, reads(2000.0, 2 * MIB), now);
+        }
+        for _ in 0..20 {
+            let t = a.begin_at("h", "w", BOUNDS, now);
+            a.record_at("h", "w", t, Ended::Ok, sample(10.0), now);
+        }
+        assert!(TieringStats::get(&a.stats.probes) > 3, "{:?}", a.snapshot());
+        assert_eq!(
+            a.phase("h", "w"),
+            Some(Phase::Learning),
+            "{} {:?}",
+            TieringStats::get(&a.stats.probes),
+            a.snapshot()
+        );
+        // Up to 4 × the budget in all.
+        for _ in 0..600 {
+            let t = a.begin_at("h", "w", BOUNDS, now);
+            a.record_at("h", "w", t, Ended::Ok, sample(10.0), now);
+        }
+        assert_eq!(TieringStats::get(&a.stats.probes), 12);
+        assert_eq!(
+            a.phase("h", "w"),
+            Some(Phase::Normal(NormalReason::Inconclusive))
+        );
+    }
+
+    /// The Normal copy is needed unless every key of the bundle runs Safe;
+    /// a key decided Safe without it runs Safe and asks for it.
+    #[test]
+    fn the_normal_copy_is_needed_unless_every_key_runs_safe() {
+        let a = on();
+        let now = Instant::now();
+        assert!(a.uses_normal("h"));
+        learn(&a, "f", 100.0, 80.0, now);
+        assert!(!a.uses_normal("h"));
+        let bigger = ExecBounds {
+            input_bytes: 5_000,
+            normal_ready: false,
+            ..BOUNDS
+        };
+        assert_eq!(a.begin_at("h", "f", bigger, now), Ticket::SAFE);
+        assert!(a.uses_normal("h"));
+        let held = ExecBounds {
+            input_bytes: 5_000,
+            ..BOUNDS
+        };
+        let t = a.begin_at("h", "f", held, now);
+        assert_eq!(t, Ticket::NORMAL);
+        a.record_at(
+            "h",
+            "f",
+            t,
+            Ended::Ok,
+            Sample {
+                input_bytes: 5_000,
+                ..sample(100.0)
+            },
+            now,
+        );
+        assert!(!a.uses_normal("h"));
+        run(&a, "other", |_| 1.0, now);
+        assert!(a.uses_normal("h"));
     }
 
     #[test]

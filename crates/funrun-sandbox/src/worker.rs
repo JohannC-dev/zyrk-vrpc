@@ -312,7 +312,14 @@ fn recycle_engine(engine: &mut Option<Engine>, shared: &Shared, slot: &Arc<Slot>
     let heap_bytes = old.heap_bytes;
     drop(old);
     let mut fresh = Engine::new(heap_bytes, slot, shared);
-    fresh.prewarm(bundle, shared.tiering.uses_safe(&bundle.hash));
+    let mut modes = Vec::new();
+    if !shared.tiering.enabled() || shared.tiering.uses_normal(&bundle.hash) {
+        modes.push(TierMode::Normal);
+    }
+    if shared.tiering.uses_safe(&bundle.hash) {
+        modes.push(TierMode::Safe);
+    }
+    fresh.prewarm_modes(bundle, &modes);
     *engine = Some(fresh);
     stats.recycles.fetch_add(1, Ordering::Relaxed);
     stats
@@ -600,6 +607,16 @@ impl Engine {
     /// context, so the next execution starts as on a kept isolate; its
     /// Safe copy too with `safe`.
     fn prewarm(&mut self, bundle: &Bundle, safe: bool) {
+        let modes: &[TierMode] = if safe {
+            &[TierMode::Normal, TierMode::Safe]
+        } else {
+            &[TierMode::Normal]
+        };
+        self.prewarm_modes(bundle, modes);
+    }
+
+    /// [`Self::prewarm`] of the copies `modes`.
+    fn prewarm_modes(&mut self, bundle: &Bundle, modes: &[TierMode]) {
         let Engine {
             scripts,
             bootstrap,
@@ -616,11 +633,6 @@ impl Engine {
         {
             *bootstrap = Some(v8::Global::new(scope, script));
         }
-        let modes: &[TierMode] = if safe {
-            &[TierMode::Normal, TierMode::Safe]
-        } else {
-            &[TierMode::Normal]
-        };
         for &mode in modes {
             if !scripts.contains(&bundle.hash, mode) {
                 compile_bundle(scope, scripts, bundle, *code_cache, stats, mode);
@@ -629,10 +641,19 @@ impl Engine {
     }
 
     /// After an execution of `bundle` (unbilled): its Safe copy compiled
-    /// when a key of the bundle runs Safe, dropped when none does.
+    /// when a key of the bundle runs Safe, dropped when none does; its
+    /// Normal copy dropped while every key runs Safe, compiled again when
+    /// one needs it.
     fn sync_safe_copy(&mut self, bundle: &Bundle, tiering: &AdaptiveSafe) {
         if !tiering.enabled() {
             return;
+        }
+        let normal = tiering.uses_normal(&bundle.hash);
+        let has_normal = self.scripts.contains(&bundle.hash, TierMode::Normal);
+        if normal && !has_normal {
+            self.prewarm_modes(bundle, &[TierMode::Normal]);
+        } else if !normal && has_normal {
+            self.scripts.remove(&bundle.hash, TierMode::Normal);
         }
         let wanted = tiering.uses_safe(&bundle.hash);
         let compiled = self.scripts.contains(&bundle.hash, TierMode::Safe);
@@ -835,6 +856,7 @@ fn run_execution(
             wall_ms: limits.wall_ms,
             max_duration_ms: limits.wall_ms.saturating_add(limits.read_wait_ms),
             safe_ready: engine_ref.scripts.contains(&bundle.hash, TierMode::Safe),
+            normal_ready: engine_ref.scripts.contains(&bundle.hash, TierMode::Normal),
         },
     );
     engine_ref.set_mode(ticket.mode, &shared.tiering);
@@ -985,15 +1007,18 @@ fn run_execution(
             compiled: engine_ref.compiled,
         },
     );
-    // Out of CPU or wall time in Safe where Normal might have passed: the
-    // key is Normal for good now (`crate::tiering`), and the failure is
-    // retried (infrastructure), in Normal.
+    // Out of CPU, wall time or stack in Safe where Normal might have
+    // passed: the key is Normal for good now (`crate::tiering`); the attempt
+    // is billed nothing and does not count (funrun runs it again at once,
+    // in Normal: `funrun::error::kinds::SAFE_MODE_LIMIT`).
     let outcome = match outcome {
         Outcome::Failed(f)
             if ticket.mode == TierMode::Safe
                 && f.kind == FailureKind::Limit
-                && (f.code == codes::CPU_LIMIT || f.code == codes::WALL_LIMIT) =>
+                && [codes::CPU_LIMIT, codes::WALL_LIMIT, codes::STACK_LIMIT]
+                    .contains(&f.code.as_str()) =>
         {
+            usage.cpu_ms = 0.0;
             Outcome::Failed(codes::infrastructure(
                 codes::SAFE_MODE_LIMIT,
                 format!(

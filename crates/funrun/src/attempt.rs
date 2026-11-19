@@ -1763,9 +1763,50 @@ impl Attempt {
         Ok(self.continuation.take().map(Box::new))
     }
 
+    /// `safe_mode_limit`: the attempt did not count. Its admission is undone
+    /// (attempt and reservation), nothing is settled nor measured, and the
+    /// job is queued again at once with the same attempt number. `false`
+    /// when it is no longer running (then failed as usual).
+    fn retry_uncounted(&mut self) -> bool {
+        let engine = self.engine.clone();
+        let job = self.job.clone();
+        let r = self.reserved;
+        let retried = engine.db.tx(|s| {
+            if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+                return Ok(false);
+            }
+            s.release_output_hold(&job)?;
+            s.uncharge_attempt(&job, r.cpu_ms as f64, r.read_bytes as i64, r.read_ms as f64)?;
+            let mut retry = job.clone();
+            retry.status = JobStatus::Queued;
+            retry.attempt = retry.attempt.saturating_sub(1);
+            retry.available_at = Some(now_ms());
+            s.put_job(&retry)?;
+            Ok(true)
+        });
+        let retried = matches!(retried, Ok(true));
+        if retried {
+            engine.job_changed();
+        }
+        retried
+    }
+
     /// [`Attempt::fail`] of an inline attempt: settles in memory, then a
     /// retry, a cancelled or failed record, or [`InlineEnd::NeedsJobs`].
     fn fail_inline(mut self, reason: Fault, reported: Option<&SandboxUsage>) -> InlineEnd {
+        if reason.code() == kinds::SAFE_MODE_LIMIT
+            && let Some(before) = self.workflow_before.take()
+        {
+            // As `retry_uncounted`: the workflow as before the attempt,
+            // nothing measured, run again with the same attempt number.
+            let memory = self.inline.clone().expect("inline attempt");
+            ReplayMemory::lock(&memory)
+                .workflows
+                .insert(self.job.workflow.clone(), before);
+            let mut job = self.job;
+            job.attempt = job.attempt.saturating_sub(1);
+            return InlineEnd::Retry(0, Box::new(job));
+        }
         if let Some(reported) = reported {
             self.absorb(reported);
         }
@@ -1848,6 +1889,9 @@ impl Attempt {
     /// Records the failed execution (usage, CPU settlement, retry or failure)
     /// in one transaction.
     fn fail(mut self, reason: Fault, reported: Option<&SandboxUsage>) {
+        if reason.code() == kinds::SAFE_MODE_LIMIT && self.retry_uncounted() {
+            return;
+        }
         if let Some(reported) = reported {
             self.absorb(reported);
         }

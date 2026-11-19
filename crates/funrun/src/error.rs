@@ -61,6 +61,13 @@ pub mod kinds {
     /// once, on its first attempt only.
     pub const ACCOUNT_MEMORY_LIMIT: &str = "account_memory_limit";
 
+    /// `safe_mode_limit` (`infrastructure`): the sandbox ran the execution
+    /// in V8's efficiency mode (`funrun_sandbox::tiering`) and it ran out of
+    /// CPU, wall time or stack there; the function runs in normal mode from
+    /// then on. The attempt does not count: no attempt, no budget, no usage,
+    /// and it is run again at once (`crate::attempt`).
+    pub const SAFE_MODE_LIMIT: &str = "safe_mode_limit";
+
     /// Whether a failure on attempt `attempt` (1 for the first run) is
     /// retried, with `max` attempts in all.
     pub fn retried_failure(kind: Kind, code: &str, attempt: u32, max: u32) -> bool {
