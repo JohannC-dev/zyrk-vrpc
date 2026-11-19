@@ -495,7 +495,7 @@ fn token_plan(
 /// (`crate::slim`): given the index, the hour's row and the token's planned
 /// block ids, `None` when the file cannot serve it.
 pub(crate) type FromDerived<'a> =
-    &'a dyn Fn(&Connection, &HourRow, &[u32]) -> Option<crate::slim::Slim>;
+    &'a dyn Fn(&Connection, &HourRow, &[(u32, u32)]) -> Option<crate::slim::Slim>;
 
 pub(crate) fn hour(
     c: &mut crate::Conn,
@@ -547,7 +547,10 @@ pub(crate) fn hour(
             && let Some(slim) = from(
                 &c.store.db,
                 &row,
-                &blocks.iter().map(|b| b.loc.id).collect::<Vec<_>>(),
+                &blocks
+                    .iter()
+                    .map(|b| (b.loc.id, b.loc.row_start))
+                    .collect::<Vec<_>>(),
             )
         {
             // As for blocks: what was read is the planned revision's.

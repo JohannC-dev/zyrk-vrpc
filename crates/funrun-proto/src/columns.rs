@@ -82,15 +82,14 @@ impl ReadRequest {
         })
     }
     /// Only pre-decoded columns ([`column::FAST`]) and no `with_*` group
-    /// (`signalFlags` too: joined to any batch once read).
+    /// (`signalFlags` too: joined to any batch once read) but the order and
+    /// transaction ones (joined by row), except the order with
+    /// `market.flags` (chained in the on-chain order).
     pub fn fast(&self) -> bool {
-        self.columns
-            .is_some_and(|m| m & !(column::FAST | column::SIGNAL_FLAGS) == 0)
-            && !(self.with_signatures
-                || self.with_market
-                || self.with_events
-                || self.with_order
-                || self.with_tx)
+        self.columns.is_some_and(|m| {
+            m & !(column::FAST | column::SIGNAL_FLAGS) == 0
+                && !(self.with_order && m & column::M_FLAGS != 0)
+        }) && !(self.with_signatures || self.with_market || self.with_events)
     }
 }
 
@@ -1125,8 +1124,17 @@ mod tests {
         assert!(!r.fast());
         r.columns = Some(column::LINE);
         r.with_order = true;
+        assert!(r.fast());
+        r.columns = Some(column::FAST);
         assert!(!r.fast());
         r.with_order = false;
+        r.with_tx = true;
+        assert!(r.fast());
+        r.with_tx = false;
+        r.columns = Some(column::LINE);
+        r.with_events = true;
+        assert!(!r.fast());
+        r.with_events = false;
         r.with_market = true;
         assert_eq!(r.batch_columns(), Some(column::LINE | column::MARKET));
     }

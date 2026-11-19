@@ -867,35 +867,156 @@ pub fn current(dir: &Path, files: &HourFiles, seal: Content) -> Result<(), Unusa
     check_footer(&f, files, seal)
 }
 
-/// A current file opened for reads of a few chunks and addresses (a token's
-/// blocks of the hour, its traders): its footer, chunk table, texts and
-/// checks read once (a few KB to a few hundred KB), each chunk and page of
-/// keys read and checked when asked for. The file stays open: a rebuild
-/// (rename) does not change what this one reads.
-pub struct Partial {
-    file: File,
+/// What a current file's tail tells once checked (footer, chunk table,
+/// texts, checks of the key pages: a few tens of KB): kept by a reader for
+/// many hours without holding the file open ([`Partial::reopen`]).
+pub struct Meta {
+    /// The file it was read from (device, inode, length, change time):
+    /// a reopened file is used only when it is that one.
+    id: FileId,
     f: Footer,
     table: Vec<ChunkLoc>,
-    by_block: std::collections::HashMap<u32, usize>,
+    /// Chunk of each block, when it is not the block id itself.
+    by_block: Option<std::collections::HashMap<u32, usize>>,
     /// Keys stored as text (ids from `f.nbin`).
     texts: Vec<Key>,
     /// CRC32 of each page of the keys.
     pages: Vec<u32>,
-    /// What it was checked against: the hour's revision and content hash.
-    pub revision: [u8; 32],
+    /// What it was checked against: the hour's row and content hash.
+    pub row: token_history::thp2::HourRow,
     pub seal: Content,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+/// A derived file opened for reads of a few ranges: the kernel reads what
+/// is asked for, no readahead around it (each range is asked for exactly).
+fn open_ranges(p: &Path) -> std::io::Result<File> {
+    let f = File::open(p)?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid descriptor; advice only.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    Ok(f)
+}
+
+impl FileId {
+    fn of(file: &File) -> std::io::Result<FileId> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(FileId {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+}
+
+/// Bytes read from the end of a file to open it, at first: its footer and,
+/// on a real hour (70 to 200 KB from the checks to the end), the chunk
+/// table, texts and checks too, in one read. Then what the last file opened
+/// needed and a quarter more ([`TAIL_GUESS`]); a longer tail is read in two.
+const TAIL: u64 = 256 << 10;
+const TAIL_MAX: u64 = 1 << 20;
+/// What the last file opened needed from its end (0: none opened yet).
+static TAIL_GUESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes to read from the end of a file of `len` bytes to open it.
+fn tail_len(len: u64) -> u64 {
+    let last = TAIL_GUESS.load(std::sync::atomic::Ordering::Relaxed);
+    let guess = if last == 0 {
+        TAIL
+    } else {
+        (last + last / 4).next_multiple_of(4096).min(TAIL_MAX)
+    };
+    guess.clamp(FOOTER as u64, len)
+}
+/// Gaps between a token's chunks read rather than split (one read fewer).
+const CHUNK_GAP: u64 = 0;
+/// Gaps between pages of keys read rather than split.
+const PAGE_GAP: u64 = 0;
+
+impl Meta {
+    /// Bytes this holds, about (a reader's cache is bounded by them).
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Meta>()
+            + self.table.capacity() * std::mem::size_of::<ChunkLoc>()
+            + self.by_block.as_ref().map_or(0, |m| m.capacity() * 16)
+            + self.pages.capacity() * 4
+            + self
+                .texts
+                .iter()
+                .map(|k| {
+                    std::mem::size_of::<Key>()
+                        + match k {
+                            Key::Bin(_) => 0,
+                            Key::Text(t) => t.len(),
+                        }
+                })
+                .sum::<usize>()
+            + self.row.name.capacity()
+            + self.row.receipt.capacity()
+            + self.row.blocks_file.capacity()
+    }
+}
+
+/// A current file opened for reads of a few chunks and addresses (a token's
+/// blocks of the hour, its traders): its footer, chunk table, texts and
+/// checks read once ([`Meta`]), each chunk and page of keys read and checked
+/// when asked for. The file stays open while this lives: a rebuild (rename)
+/// does not change what this one reads.
+pub struct Partial {
+    file: File,
+    pub meta: std::sync::Arc<Meta>,
+}
+
 impl Partial {
-    /// The footer of hour `row`'s file, checked against its revision and
-    /// content hash `seal` (not its layout: [`Partial::open`]).
-    pub fn probe(
+    /// Opens the file of hour `hour` planned as `row`, current for its
+    /// revision, its content hash `seal` and its block layout (the hour's
+    /// `blocks` rows, read in one short transaction with its row). Serial
+    /// I/O: the file's tail (one read on a real hour), then the index rows;
+    /// the footer is checked first (a missing or stale file reads no row).
+    pub fn open_planned(
         dir: &Path,
+        db: &Connection,
         row: &token_history::thp2::HourRow,
         hour: i64,
         seal: Content,
-    ) -> Result<(), Unusable> {
-        let (_, _, f) = tail(dir, &row.name)?;
+    ) -> Result<Partial, Unusable> {
+        let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+        let file = match open_ranges(&path(dir, &row.name)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Missing),
+            Err(e) => return Err(Unusable::Unreadable(e.to_string())),
+        };
+        let id = FileId::of(&file).map_err(|e| corrupt(e.into()))?;
+        let len = id.len;
+        if len < FOOTER as u64 {
+            return Err(Unusable::Corrupt("shorter than its footer".into()));
+        }
+        let at = len - tail_len(len);
+        let mut tail = vec![0u8; (len - at) as usize];
+        token_history::pread::read_exact_at(&file, &mut tail, at).map_err(|e| corrupt(e.into()))?;
+        let fb = &tail[tail.len() - FOOTER..];
+        if older_footer(fb) {
+            return Err(Unusable::Stale("version"));
+        }
+        let f = footer(fb).map_err(corrupt)?;
+        if f.version != VERSION {
+            return Err(Unusable::Stale("version"));
+        }
+        if f.rules != RULES {
+            return Err(Unusable::Stale("rules"));
+        }
+        // As `probe` did, before any index row is read.
         if f.hour != hour {
             return Err(Unusable::Stale("hour"));
         }
@@ -905,15 +1026,21 @@ impl Partial {
         if f.seal != seal {
             return Err(Unusable::Stale("seal"));
         }
-        Ok(())
-    }
-
-    /// Opens the file of the hour `files` planned, current for it and its
-    /// content hash `seal`.
-    pub fn open(dir: &Path, files: &HourFiles, seal: Content) -> Result<Partial, Unusable> {
-        let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
-        let (file, len, f) = tail(dir, &files.name)?;
-        check_footer(&f, files, seal)?;
+        // The layout the file was cut along, from the hour's current rows
+        // (`thp2::hour_files` without opening the blocks file).
+        let (now, blocks) = layout_rows(db, hour).map_err(corrupt)?;
+        let Some(now) = now.filter(|r| r.revision() == row.revision()) else {
+            return Err(Unusable::Stale("revision"));
+        };
+        if blocks.len() as u64 != now.blocks {
+            return Err(Unusable::Corrupt(format!("blocks of hour {hour}")));
+        }
+        if f.rows != now.rows
+            || f.chunks as usize != blocks.len()
+            || f.layout != layout_digest(now.rows, &blocks)
+        {
+            return Err(Unusable::Stale("layout"));
+        }
         let keys_end = f
             .dict_off
             .checked_add(f.nbin as u64 * 32)
@@ -929,10 +1056,21 @@ impl Partial {
         {
             return Err(Unusable::Corrupt("sections".into()));
         }
-        // Checks, texts and table: one read.
-        let mut b = vec![0u8; (ca - keys_end) as usize];
-        token_history::pread::read_exact_at(&file, &mut b, keys_end)
-            .map_err(|e| corrupt(e.into()))?;
+        TAIL_GUESS.store(
+            len - keys_end.min(len),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Checks, texts and table: in the tail read, or one more read.
+        let other;
+        let b: &[u8] = if keys_end >= at {
+            &tail[(keys_end - at) as usize..(ca - at) as usize]
+        } else {
+            let mut v = vec![0u8; (ca - keys_end) as usize];
+            token_history::pread::read_exact_at(&file, &mut v, keys_end)
+                .map_err(|e| corrupt(e.into()))?;
+            other = v;
+            &other
+        };
         let nc = checks_len(f.nbin) as usize;
         let (checks, rest) = b.split_at(nc);
         let (texts_b, table_z) = rest.split_at(tl as usize);
@@ -944,43 +1082,8 @@ impl Partial {
             return Err(Unusable::Corrupt("texts CRC".into()));
         }
         let pages: Vec<u32> = (2..nc / 4).map(u32_at).collect();
-        let read = || -> Result<(Vec<ChunkLoc>, Vec<Key>)> {
-            let t = zstd::bulk::decompress(table_z, (f.chunks as usize) * 48 + 64)?;
-            let mut c = Cur(&t);
-            let mut table = Vec::with_capacity(f.chunks as usize);
-            let mut offset = 0u64;
-            for _ in 0..f.chunks {
-                let block = u32::try_from(c.uint()?)?;
-                let length = u32::try_from(c.uint()?)?;
-                let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
-                let trades = u32::try_from(c.uint()?)?;
-                let runs = u32::try_from(c.uint()?)?;
-                let t_min = unzz(c.uint()?);
-                let t_max = unzz(c.uint()?);
-                table.push(ChunkLoc {
-                    block,
-                    offset,
-                    length,
-                    crc,
-                    trades,
-                    runs,
-                    t_min,
-                    t_max,
-                });
-                offset += length as u64;
-            }
-            ensure!(c.done() && offset == f.dict_off, "chunk table");
-            let mut c = Cur(texts_b);
-            let n = c.uint()?;
-            let mut texts = Vec::new();
-            for _ in 0..n {
-                texts.push(take_key(&mut c)?);
-            }
-            ensure!(c.done(), "texts");
-            Ok((table, texts))
-        };
-        let (table, texts) = read().map_err(corrupt)?;
-        for (c, b) in table.iter().zip(&files.blocks) {
+        let (table, texts) = read_table(table_z, texts_b, &f).map_err(corrupt)?;
+        for (c, b) in table.iter().zip(&blocks) {
             if c.block != b.id {
                 return Err(Unusable::Stale("layout"));
             }
@@ -988,76 +1091,142 @@ impl Partial {
         let by_block = table
             .iter()
             .enumerate()
-            .map(|(i, c)| (c.block, i))
-            .collect();
+            .any(|(i, c)| c.block as usize != i)
+            .then(|| {
+                table
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.block, i))
+                    .collect()
+            });
+        drop(tail);
         Ok(Partial {
             file,
-            revision: f.revision,
-            f,
-            table,
-            by_block,
-            texts,
-            pages,
-            seal,
+            meta: std::sync::Arc::new(Meta {
+                id,
+                f,
+                table,
+                by_block,
+                texts,
+                pages,
+                row: row.clone(),
+                seal,
+            }),
+        })
+    }
+
+    /// The file `meta` was read from, opened again: `None` when the hour's
+    /// file is now another one (rebuilt, removed).
+    pub fn reopen(dir: &Path, meta: &std::sync::Arc<Meta>) -> Option<Partial> {
+        let file = open_ranges(&path(dir, &meta.row.name)).ok()?;
+        (FileId::of(&file).ok()? == meta.id).then(|| Partial {
+            file,
+            meta: meta.clone(),
         })
     }
 
     /// Ids of the hour's addresses: `0..keys()`.
     pub(crate) fn keys(&self) -> u64 {
-        self.f.nbin as u64 + self.texts.len() as u64
+        self.meta.f.nbin as u64 + self.meta.texts.len() as u64
     }
 
     /// The chunk of block `id`.
     pub(crate) fn chunk_of(&self, id: u32) -> Option<usize> {
-        self.by_block.get(&id).copied()
-    }
-
-    /// Asks the kernel to read chunks `chunks` now (a cold read then waits
-    /// on the disk once for all of them, not once per chunk).
-    pub(crate) fn will_need(&self, chunks: &[usize]) {
-        if chunks.len() < 2 {
-            return;
-        }
-        for &i in chunks {
-            if let Some(c) = self.table.get(i) {
-                token_history::pread::will_need(&self.file, c.offset, c.length as u64);
-            }
+        match &self.meta.by_block {
+            Some(m) => m.get(&id).copied(),
+            None => ((id as usize) < self.meta.table.len()).then_some(id as usize),
         }
     }
 
-    /// Chunk `i`, read and checked against its CRC.
-    pub(crate) fn piece(&self, i: usize) -> Result<Piece> {
-        let c = self.table.get(i).context("chunk")?;
-        let mut z = vec![0u8; c.length as usize];
-        token_history::pread::read_exact_at(&self.file, &mut z, c.offset)?;
-        ensure!(crc32fast::hash(&z) == c.crc, "chunk {i} CRC");
-        let raw = zstd::bulk::decompress(&z, MAX_CHUNK)?;
-        decode_piece(&raw, c, self.f.hour * HOUR_MS, self.keys())
+    /// Chunks `chunks`, read together (the cache first, what it misses
+    /// overlapped: a cold read waits on the disk about once for all of
+    /// them, not once per chunk), each checked against its CRC.
+    pub(crate) fn raw_chunks(&self, chunks: &[usize]) -> Result<Vec<Vec<u8>>> {
+        let ranges = chunks
+            .iter()
+            .map(|&i| {
+                let c = self.meta.table.get(i).context("chunk")?;
+                Ok((c.offset, c.length as u64))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let read = token_history::pread::read_slices(&self.file, &ranges, CHUNK_GAP)?.into_vecs();
+        for (z, &i) in read.iter().zip(chunks) {
+            ensure!(
+                crc32fast::hash(z) == self.meta.table[i].crc,
+                "chunk {i} CRC"
+            );
+        }
+        Ok(read)
+    }
+
+    /// Chunk `i` decoded from its bytes `z` ([`Partial::raw_chunks`]).
+    pub(crate) fn decode(&self, i: usize, z: &[u8]) -> Result<Piece> {
+        let c = self.meta.table.get(i).context("chunk")?;
+        let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
+        decode_piece(&raw, c, self.meta.f.hour * HOUR_MS, self.keys())
+    }
+
+    /// Asks the kernel to read the chunks of blocks `ids` now (a hint;
+    /// contiguous chunks in one call).
+    pub(crate) fn will_need_blocks(&self, ids: &[u32]) {
+        let mut run: Option<(u64, u64)> = None;
+        let mut chunks: Vec<usize> = ids.iter().filter_map(|&b| self.chunk_of(b)).collect();
+        chunks.sort_unstable();
+        for i in chunks {
+            let c = &self.meta.table[i];
+            let (o, e) = (c.offset, c.offset + c.length as u64);
+            run = match run {
+                Some((a, b)) if o <= b => Some((a, b.max(e))),
+                Some((a, b)) => {
+                    token_history::pread::will_need(&self.file, a, b - a);
+                    Some((o, e))
+                }
+                None => Some((o, e)),
+            };
+        }
+        if let Some((a, b)) = run {
+            token_history::pread::will_need(&self.file, a, b - a);
+        }
+    }
+
+    /// Compressed bytes of chunk `i`.
+    pub(crate) fn chunk_len(&self, i: usize) -> u64 {
+        self.meta.table.get(i).map_or(0, |c| c.length as u64)
     }
 
     /// The addresses of `ids` (sorted, unique), each page of keys read once
-    /// and checked.
+    /// (all of them together) and checked.
     pub(crate) fn addresses(&self, ids: &[u32]) -> Result<Vec<Key>> {
-        let nbin = self.f.nbin;
-        let mut out = Vec::with_capacity(ids.len());
-        let mut page: Option<(usize, Vec<u8>)> = None;
-        // The pages, asked for at once.
-        let mut last = usize::MAX;
-        for &id in ids.iter().filter(|&&id| id < nbin) {
-            let p = id as usize * 32 / PAGE;
-            if p != last && ids.len() > 1 {
-                token_history::pread::will_need(
-                    &self.file,
-                    self.f.dict_off + (p * PAGE) as u64,
-                    PAGE as u64,
-                );
-                last = p;
-            }
+        let m = &self.meta;
+        let nbin = m.f.nbin;
+        let dict = nbin as usize * 32;
+        let mut want: Vec<usize> = ids
+            .iter()
+            .filter(|&&id| id < nbin)
+            .map(|&id| id as usize * 32 / PAGE)
+            .collect();
+        want.dedup();
+        let ranges: Vec<(u64, u64)> = want
+            .iter()
+            .map(|&p| {
+                let start = p * PAGE;
+                let end = (start + PAGE).min(dict);
+                (m.f.dict_off + start as u64, (end - start) as u64)
+            })
+            .collect();
+        let read = token_history::pread::read_slices(&self.file, &ranges, PAGE_GAP)?;
+        for (k, &p) in want.iter().enumerate() {
+            ensure!(
+                m.pages.get(p) == Some(&crc32fast::hash(read.get(k))),
+                "keys page {p} CRC"
+            );
         }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut k = 0usize;
         for &id in ids {
             if id >= nbin {
                 out.push(
-                    self.texts
+                    m.texts
                         .get((id - nbin) as usize)
                         .context("address id")?
                         .clone(),
@@ -1066,27 +1235,92 @@ impl Partial {
             }
             let at = id as usize * 32;
             let p = at / PAGE;
-            if page.as_ref().is_none_or(|(q, _)| *q != p) {
-                let start = p * PAGE;
-                let end = (start + PAGE).min(nbin as usize * 32);
-                let mut b = vec![0u8; end - start];
-                token_history::pread::read_exact_at(
-                    &self.file,
-                    &mut b,
-                    self.f.dict_off + start as u64,
-                )?;
-                ensure!(
-                    self.pages.get(p) == Some(&crc32fast::hash(&b)),
-                    "keys page {p} CRC"
-                );
-                page = Some((p, b));
+            while want[k] != p {
+                k += 1;
             }
-            let (q, b) = page.as_ref().unwrap();
-            let o = at - q * PAGE;
-            out.push(Key::Bin(b[o..o + 32].try_into().unwrap()));
+            let o = at - p * PAGE;
+            out.push(Key::Bin(read.get(k)[o..o + 32].try_into().unwrap()));
         }
         Ok(out)
     }
+}
+
+/// The hour's row and its blocks' layout (ids, rows, first rows; no
+/// offsets), read in one transaction.
+fn layout_rows(
+    db: &Connection,
+    hour: i64,
+) -> Result<(Option<token_history::thp2::HourRow>, Vec<BlockLoc>)> {
+    let own = db.is_autocommit();
+    if own {
+        db.execute_batch("BEGIN")?;
+    }
+    let read = (|| -> Result<_> {
+        let Some(row) = hour_row(db, hour)? else {
+            return Ok((None, Vec::new()));
+        };
+        let mut st =
+            db.prepare_cached("SELECT id,rows,row_start FROM blocks WHERE hour=?1 ORDER BY id")?;
+        let blocks = st
+            .query_map([hour], |r| {
+                Ok(BlockLoc {
+                    id: r.get(0)?,
+                    offset: 0,
+                    length: 0,
+                    rows: r.get(1)?,
+                    row_start: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((Some(row), blocks))
+    })();
+    if own {
+        let end = db.execute_batch(if read.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        if end.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        if read.is_ok() {
+            end?;
+        }
+    }
+    read
+}
+
+/// The chunk table and texts of a file whose footer is `f`.
+fn read_table(table_z: &[u8], texts_b: &[u8], f: &Footer) -> Result<(Vec<ChunkLoc>, Vec<Key>)> {
+    let t = zstd::bulk::decompress(table_z, (f.chunks as usize) * 48 + 64)?;
+    let mut c = Cur(&t);
+    let mut table = Vec::with_capacity(f.chunks as usize);
+    let mut offset = 0u64;
+    for _ in 0..f.chunks {
+        let block = u32::try_from(c.uint()?)?;
+        let length = u32::try_from(c.uint()?)?;
+        let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
+        let trades = u32::try_from(c.uint()?)?;
+        let runs = u32::try_from(c.uint()?)?;
+        let t_min = unzz(c.uint()?);
+        let t_max = unzz(c.uint()?);
+        table.push(ChunkLoc {
+            block,
+            offset,
+            length,
+            crc,
+            trades,
+            runs,
+            t_min,
+            t_max,
+        });
+        offset += length as u64;
+    }
+    ensure!(c.done() && offset == f.dict_off, "chunk table");
+    let mut c = Cur(texts_b);
+    let n = c.uint()?;
+    let mut texts = Vec::new();
+    for _ in 0..n {
+        texts.push(take_key(&mut c)?);
+    }
+    ensure!(c.done(), "texts");
+    Ok((table, texts))
 }
 
 /// The creations of a current file, from its tail only (footer, creates):

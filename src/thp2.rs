@@ -949,6 +949,19 @@ impl Store {
         })
     }
 
+    /// A store reused for a new request (a reader's pooled connection) as
+    /// [`Store::open`] leaves it: work counters at zero (requests bound
+    /// their work by them), no hour's files or block kept from before.
+    pub fn begin_request(&mut self) {
+        self.files = None;
+        self.cache = None;
+        self.blocks_read = 0;
+        self.wallet_frames_read = 0;
+        self.wallet_file_hours = 0;
+        self.compressed_read = 0;
+        self.block_preads = 0;
+    }
+
     pub fn id(&self, addr: &str) -> Result<Option<u32>> {
         Ok(self
             .db

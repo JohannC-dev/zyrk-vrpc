@@ -12,6 +12,7 @@ use history_columns::derived::{Builder, Built, Verified};
 use history_columns::{ColumnsReader, Live, ReadOptions};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use support::*;
 use token_history::serve::{
@@ -426,6 +427,140 @@ fn columns_reads_from_derived_files_equal_reads_from_blocks() -> Result<()> {
     Ok(())
 }
 
+/// Reads with pre-decoded columns and the on-chain order (`withOrder`), the
+/// transactions (`withTx`) or both come from the derived files, joined to
+/// `order.t2` and `tx.t2` by row: the same batches as from the blocks, in an
+/// hour with both files (`H0 + 1`, an order unlike the provider's) and in
+/// hours without; `market.flags` with the order are read from the blocks.
+#[test]
+fn order_and_tx_reads_from_derived_files_equal_reads_from_blocks() -> Result<()> {
+    let f = fixture()?;
+    token_history::tx::derive_hour(&f.dir, H0 + 1)?.expect("tx.t2 from the order file");
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+    }
+    let (with, without) = readers(&f)?;
+    let (mut n, mut known_order, mut known_tx) = (0, 0, 0);
+    for scope in every_mint().into_iter().map(Scope::Token) {
+        for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+            for (since, until) in windows() {
+                for mask in masks() {
+                    for (order, tx) in [(true, false), (false, true), (true, true)] {
+                        let mut r = request(&scope, side, since, until, true, false);
+                        r.columns = Some(mask);
+                        r.with_order = order;
+                        r.with_tx = tx;
+                        let a = exact(batches(&with, r.clone()));
+                        let b = exact(batches(&without, r.clone()));
+                        assert_eq!(a, b, "{r:?}");
+                        for bt in batches(&with, r.clone()).unwrap_or_default() {
+                            if let Some(o) = &bt.order {
+                                known_order +=
+                                    o.tx_index.iter().filter(|&&t| t != u32::MAX).count();
+                            }
+                            if let Some(t) = &bt.tx {
+                                known_tx += t.id.iter().filter(|&&t| t != u32::MAX).count();
+                            }
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(n > 1000, "{n}");
+    assert!(
+        known_order > 50 && known_tx > 50,
+        "{known_order} {known_tx}"
+    );
+    // Served from the files (a whole-window read of the busiest token).
+    let mut r = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r.columns = Some(column::FAST & !column::M_FLAGS);
+    r.with_order = true;
+    r.with_tx = true;
+    let before = with.derived_hours();
+    batches(&with, r.clone()).unwrap();
+    assert_eq!(with.derived_hours() - before, HOURS.count() as u64);
+    // `market.flags` with the order: from the blocks.
+    r.columns = Some(column::FAST);
+    let before = with.derived_hours();
+    batches(&with, r).unwrap();
+    assert_eq!(with.derived_hours(), before);
+    Ok(())
+}
+
+/// A reader keeps the tails of many derived files with few of them open
+/// (here one): a file closed since is opened again without reading its tail
+/// only when it is the same file; rebuilt or changed in place, it is read
+/// again (and a damaged one read from the blocks). Same batches throughout.
+#[test]
+fn derived_tails_kept_closed_are_reused_only_for_the_same_file() -> Result<()> {
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+    }
+    let (with, without) = readers(&f)?;
+    let with = with.with_derived_cache(1, 64 << 20);
+    let mut r = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r.columns = Some(column::FAST & !column::M_FLAGS);
+    let expect = exact(batches(&without, r.clone()));
+    let all = HOURS.count() as u64;
+    for _ in 0..3 {
+        let before = with.derived_hours();
+        assert_eq!(exact(batches(&with, r.clone())), expect);
+        assert_eq!(with.derived_hours() - before, all);
+    }
+    // Rebuilt (another file, same content): still read from it.
+    assert!(matches!(b.build(H0 + 2, true)?, Built::Written(_)));
+    let before = with.derived_hours();
+    assert_eq!(exact(batches(&with, r.clone())), expect);
+    assert_eq!(with.derived_hours() - before, all);
+    // Changed in place (same inode): its tail read again, the damage seen.
+    let file = f
+        .dir
+        .join("derived")
+        .join(token_history::thp2::hour_name((H0 + 1) * H))
+        .join("cols.t2");
+    let mut bytes = std::fs::read(&file)?;
+    let chunks_end =
+        history_columns::derived::sections(&f.dir, &token_history::thp2::hour_name((H0 + 1) * H))
+            .unwrap()[0]
+            .1;
+    for at in (3..chunks_end).step_by(97) {
+        bytes[at as usize] ^= 0x55;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)?
+        .write_all_at(&bytes, 0)?;
+    let before = with.derived_hours();
+    assert_eq!(exact(batches(&with, r.clone())), expect);
+    assert_eq!(with.derived_hours() - before, all - 1);
+    // Tails kept within their bound: none (each read again), same batches.
+    let tiny = readers(&f)?.0.with_derived_cache(1, 1);
+    for _ in 0..2 {
+        assert_eq!(exact(batches(&tiny, r.clone())), expect);
+    }
+    Ok(())
+}
+
 /// A read with `columns` holds those columns only, and its dictionary only
 /// the addresses they name; without `columns` nothing changes.
 #[test]
@@ -662,5 +797,68 @@ fn a_missing_summary_is_due_and_rebuilt_alone() -> Result<()> {
     assert_eq!(std::fs::metadata(&cols)?.modified()?, cols_before);
     assert!(matches!(b.status(H0)?, Some(Ok(()))));
     assert!(matches!(b.check_full(H0)?, Some(Ok(()))));
+    Ok(())
+}
+
+/// `tokenTotals` and `tokenInfo` through a reader (its pooled connections)
+/// answer as a store opened for the call: repeated (work counters start at
+/// zero each call), interleaved with reads, and after the index changed.
+#[test]
+fn totals_and_info_on_pooled_connections_equal_a_fresh_store() -> Result<()> {
+    use funrun_proto::columns::HistoryReader;
+    use token_history::serve::query;
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let fresh = |m: &str, quote: Option<&str>| -> Vec<String> {
+        let mut s = token_history::thp2::Store::open(&f.dir).unwrap();
+        let mut p = query::Params::new();
+        if let Some(q) = quote {
+            p.insert("quote".into(), q.into());
+        }
+        let t = query::token_totals_live(&mut s, f.open.as_ref(), m, &p);
+        let mut s = token_history::thp2::Store::open(&f.dir).unwrap();
+        let i = query::token_info_live(&mut s, f.open.as_ref(), m);
+        [t, i]
+            .into_iter()
+            .map(|v| match v {
+                Ok(v) => v.to_string(),
+                Err(e) => format!("error {e:#}"),
+            })
+            .collect()
+    };
+    let pooled = |m: &str, quote: Option<&str>| -> Vec<String> {
+        [reader.token_totals(m, quote), reader.token_info(m)]
+            .into_iter()
+            .map(|v| match v {
+                Ok(v) => v.to_string(),
+                Err(e) => format!("error {}", e.message),
+            })
+            .collect()
+    };
+    let check = || {
+        for m in every_mint().iter().chain([&address("mint", 99)]) {
+            for quote in [None, Some(SOL_MINT), Some(USDC_MINT)] {
+                assert_eq!(pooled(m, quote), fresh(m, quote), "{m} {quote:?}");
+            }
+        }
+    };
+    for _ in 0..3 {
+        check();
+        // A read in between, on the same connections.
+        let mut r = request(
+            &Scope::Token(mint(0)),
+            SideFilter::Any,
+            H0 * H,
+            OPEN * H,
+            true,
+            false,
+        );
+        r.columns = Some(column::FAST);
+        batches(&reader, r).unwrap();
+    }
+    // The index changes (a new `data_version` for the pooled connections).
+    let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
+    db.execute("DELETE FROM hours WHERE hour=?1", [H0 + 2])?;
+    check();
     Ok(())
 }

@@ -328,10 +328,12 @@ rien ne change.
   `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
   déjà décodées pour chaque heure scellée (`signalFlags`, joint à toute
   lecture, ne change rien à cette règle). Une lecture `tokenTrades` qui ne
-  demande **que** celles-là, sans option `with*`, est servie depuis elles :
-  mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
-  `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
-  les options `with*` se lisent comme sans `columns`. Le prix d'exécution
+  demande **que** celles-là, sans option `with*` (sauf `withOrder` et
+  `withTx`, joints aux colonnes rapides), est servie depuis elles : mêmes
+  valeurs, beaucoup moins de travail. Les autres colonnes (`price`, `pool`,
+  `receivedMs`, prix du fournisseur, autres colonnes de `market`), les
+  autres options `with*` et `withOrder` avec `market.flags` (ses bits de
+  chaîne suivent alors l'ordre réel) se lisent comme sans `columns`. Le prix d'exécution
   est `quoteAmount[i] / tokenAmount[i]` (exact depuis `quoteRaw` et
   `tokenRaw`) ; `price` est le prix donné par le fournisseur.
 - `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien

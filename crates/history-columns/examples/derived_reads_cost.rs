@@ -17,6 +17,16 @@
 //! hour by hour, as a `ctx.data.tokenTrades` loop does, on THREADS threads,
 //! with the columns of a backtest (`columns`; `columns-off`: the same without
 //! derived files) or every column (`full`).
+//! `columns-order` and `columns-tx`: `columns` with `withOrder` or `withTx`.
+//!
+//!   derived_reads_cost info DIR RUNS cold|warm MINT...
+//!     `tokenInfo` and `tokenTotals` through a reader, call by call.
+//!
+//! `MINTS=a,b,...` (`loop`, `diff`): these tokens instead of a search
+//! (`MINTS_OUT=FILE` writes the searched ones). `DERIVED_CACHE=OPEN,BYTES`
+//! (`loop`): the derived files a reader keeps (a long window emulated on a
+//! short store). `loop` and `info` also give the bytes read from the disk
+//! (`disk_read`) and the read calls (`syscr`) of the run (`/proc/self/io`).
 //! `cold` drops the page cache of the store (index, hours, derived files)
 //! before each run. One JSON line per run: wall and CPU time, the CPU
 //! pressure (`/proc/pressure/cpu` avg10) before and after, a digest of the
@@ -74,6 +84,18 @@ fn drop_cache(dir: &Path) {
             unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         }
     }
+}
+
+/// `(read_bytes, syscr)` of this process (`/proc/self/io`): bytes read from
+/// the disk, read syscalls.
+fn io() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let get = |k: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix(k)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (get("read_bytes:"), get("syscr:"))
 }
 
 fn digest(v: &str) -> String {
@@ -169,21 +191,38 @@ fn reads(
     use token_history::serve::query;
     // The tokens with the most SOL volume of the window (read before any
     // switch: the same list for both modes).
-    let s = token_history::thp2::Store::open(dir)?;
-    let mut p = query::Params::new();
-    p.insert("since".into(), (since / 1000).to_string());
-    p.insert("until".into(), (until / 1000).to_string());
-    p.insert("allowPartial".into(), "true".into());
-    p.insert("limit".into(), tokens.min(1000).to_string());
-    let v = query::volume_search(&s, &p)?;
-    let mints: Vec<String> = v["items"]
-        .as_array()
-        .context("items")?
-        .iter()
-        .filter_map(|i| i["mint"].as_str().map(String::from))
-        .take(tokens)
-        .collect();
-    drop(s);
+    // `MINTS=a,b,...`: these tokens, the ranking skipped.
+    let listed: Option<Vec<String>> = std::env::var("MINTS")
+        .ok()
+        .map(|v| v.split(',').take(tokens).map(String::from).collect());
+    let mints: Vec<String> = match listed {
+        Some(l) => l,
+        None => {
+            let s = token_history::thp2::Store::open(dir)?;
+            let mut p = query::Params::new();
+            // Ranked over the window's last day at most (the stored hours).
+            p.insert(
+                "since".into(),
+                (since.max(until - 86_400_000) / 1000).to_string(),
+            );
+            p.insert("until".into(), (until / 1000).to_string());
+            p.insert("allowPartial".into(), "true".into());
+            p.insert("limit".into(), tokens.min(1000).to_string());
+            let v = query::volume_search(&s, &p)?;
+            let mints: Vec<String> = v["items"]
+                .as_array()
+                .context("items")?
+                .iter()
+                .filter_map(|i| i["mint"].as_str().map(String::from))
+                .take(tokens)
+                .collect();
+            if let Ok(out) = std::env::var("MINTS_OUT") {
+                std::fs::write(out, mints.join(","))?;
+            }
+            mints
+        }
+    };
+
     set_mode(mode);
     let lite =
         column::TIME_MS | column::SIDE | column::TOKEN_RAW | column::QUOTE_RAW | column::QUOTE_MINT;
@@ -194,12 +233,20 @@ fn reads(
         _ => None,
     };
     let nohash = std::env::var("NOHASH").is_ok();
+    let (with_order, with_tx) = (mode.ends_with("-order"), mode.ends_with("-tx"));
     for run in 0..runs {
         if cold {
             drop_cache(dir);
         }
-        let reader = ColumnsReader::open(dir, Live::Off)?;
+        let mut reader = ColumnsReader::open(dir, Live::Off)?;
+        // `DERIVED_CACHE=open,bytes`: the derived files kept (a long window
+        // emulated on a short store).
+        if let Ok(v) = std::env::var("DERIVED_CACHE") {
+            let (o, b) = v.split_once(',').context("DERIVED_CACHE=open,bytes")?;
+            reader = reader.with_derived_cache(o.parse()?, b.parse()?);
+        }
         let p0 = psi();
+        let io0 = io();
         let (t, c) = (Instant::now(), process_cpu_ms());
         let next = std::sync::atomic::AtomicUsize::new(0);
         type Out = (u64, u64, Vec<(String, Vec<u8>)>);
@@ -223,8 +270,8 @@ fn reads(
                                 after_hour: None,
                                 with_market: false,
                                 with_events: false,
-                                with_order: false,
-                                with_tx: false,
+                                with_order,
+                                with_tx,
                                 columns,
                             };
                             while let Some(b) = reader.read_hour(&r).expect("read") {
@@ -239,6 +286,12 @@ fn reads(
                                         b.quote_raw.iter().fold(0u64, |a, x| a.wrapping_add(*x));
                                     h.update(v.to_le_bytes());
                                     continue;
+                                }
+                                if let Some(o) = &b.order {
+                                    h.update(format!("{:?}", o).as_bytes());
+                                }
+                                if let Some(x) = &b.tx {
+                                    h.update(format!("{:?}", x).as_bytes());
                                 }
                                 for k in 0..b.len {
                                     h.update(b.time_ms[k].to_le_bytes());
@@ -260,6 +313,7 @@ fn reads(
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let (ms, cpu) = (t.elapsed().as_secs_f64() * 1e3, process_cpu_ms() - c);
+        let io1 = io();
         let trades: u64 = outs.iter().map(|o| o.0).sum();
         let bytes: u64 = outs.iter().map(|o| o.1).sum();
         let mut all: Vec<&(String, Vec<u8>)> = outs.iter().flat_map(|o| &o.2).collect();
@@ -268,9 +322,43 @@ fn reads(
             "{}",
             json!({"what":"loop","mode":mode,"cold":cold,"run":run,"tokens":mints.len(),"threads":threads,
                 "wall_ms":ms,"cpu_ms":cpu,"psi_before":p0,"psi_after":psi(),"trades":trades,"batch_bytes":bytes,
+                "disk_read":io1.0-io0.0,"syscr":io1.1-io0.1,
                 "derived_hours":reader.derived_hours(),
                 "digest": digest(&format!("{all:?}"))})
         );
+    }
+    Ok(())
+}
+
+/// `tokenInfo` and `tokenTotals` through the reader, MINT by MINT (cold:
+/// the store's cache dropped before each call).
+fn info(dir: &Path, runs: usize, cold: bool, mints: &[String]) -> Result<()> {
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    for run in 0..runs {
+        for m in mints {
+            for what in ["info", "totals"] {
+                if cold {
+                    drop_cache(dir);
+                }
+                let io0 = io();
+                let t = Instant::now();
+                let v = match what {
+                    "info" => reader.token_info(m),
+                    _ => reader.token_totals(m, None),
+                }
+                .map_err(|e| anyhow::anyhow!(e.code))?;
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let io1 = io();
+                let mut steady = v.clone();
+                steady["coverage"] = Value::Null;
+                println!(
+                    "{}",
+                    json!({"what":what,"cold":cold,"run":run,"mint":m,"wall_ms":ms,
+                        "disk_read":io1.0-io0.0,"syscr":io1.1-io0.1,
+                        "digest":digest(&steady.to_string())})
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -284,23 +372,28 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
     p.insert("until".into(), (until / 1000).to_string());
     p.insert("allowPartial".into(), "true".into());
     p.insert("limit".into(), "1000".into());
-    let mut all: Vec<String> = Vec::new();
+    // `MINTS=a,b,...`: these tokens, ranked, instead of a search.
+    let mut all: Vec<String> = std::env::var("MINTS")
+        .map(|v| v.split(',').map(String::from).collect())
+        .unwrap_or_default();
     let mut cursor: Option<String> = None;
-    loop {
-        if let Some(c) = &cursor {
-            p.insert("cursor".into(), c.clone());
-        }
-        let v = query::volume_search(&s, &p)?;
-        all.extend(
-            v["items"]
-                .as_array()
-                .context("items")?
-                .iter()
-                .filter_map(|i| i["mint"].as_str().map(String::from)),
-        );
-        match v["nextCursor"].as_str() {
-            Some(c) => cursor = Some(c.into()),
-            None => break,
+    if all.is_empty() {
+        loop {
+            if let Some(c) = &cursor {
+                p.insert("cursor".into(), c.clone());
+            }
+            let v = query::volume_search(&s, &p)?;
+            all.extend(
+                v["items"]
+                    .as_array()
+                    .context("items")?
+                    .iter()
+                    .filter_map(|i| i["mint"].as_str().map(String::from)),
+            );
+            match v["nextCursor"].as_str() {
+                Some(c) => cursor = Some(c.into()),
+                None => break,
+            }
         }
     }
     let mut mints: Vec<String> = all.iter().take(tokens).cloned().collect();
@@ -347,7 +440,13 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
     for (k, m) in mints.iter().enumerate() {
         for (w, &(a, b)) in windows.iter().enumerate() {
             for (j, &mask) in masks.iter().enumerate() {
-                for side in [SideFilter::Any, SideFilter::Sell] {
+                for (side, order, tx) in [
+                    (SideFilter::Any, false, false),
+                    (SideFilter::Sell, false, false),
+                    (SideFilter::Any, true, false),
+                    (SideFilter::Buy, false, true),
+                    (SideFilter::Any, true, true),
+                ] {
                     if (k + w + j) % 2 == 1 && side == SideFilter::Sell {
                         continue;
                     }
@@ -361,8 +460,8 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
                         after_hour: None,
                         with_market: false,
                         with_events: false,
-                        with_order: false,
-                        with_tx: false,
+                        with_order: order,
+                        with_tx: tx,
                         columns: Some(mask),
                     };
                     let x = read(&with, r.clone());
@@ -391,7 +490,9 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
                     if x != y || x.as_ref().ok() != Some(&z) {
                         differ += 1;
                         if differ <= 3 {
-                            eprintln!("differs: {m} {a}..{b} mask {mask:#x} {side:?}");
+                            eprintln!(
+                                "differs: {m} {a}..{b} mask {mask:#x} {side:?} order {order} tx {tx}"
+                            );
                         }
                     }
                 }
@@ -432,6 +533,7 @@ fn main() -> Result<()> {
             num(8)? as usize,
             a[9] == "cold",
         ),
+        Some("info") => info(dir, num(3)? as usize, a[4] == "cold", &a[5..]),
         Some("diff") => diff(dir, num(3)?, num(4)?, num(5)? as usize),
         _ => anyhow::bail!("usage: see the file's header"),
     }
