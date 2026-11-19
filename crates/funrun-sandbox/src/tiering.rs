@@ -492,31 +492,34 @@ impl Entry {
     /// other execution as measured (Safe is learned faster: it costs less
     /// by itself).
     fn bill(&self, ticket: Ticket, s: &Sample) -> f64 {
-        if ticket.mode == TierMode::Normal && self.phase == Phase::Learning {
-            // Learning never costs more than before it: a Normal execution
-            // between probes at most what its size cost before probing.
-            let at_size = median(
-                self.baseline
-                    .iter()
-                    .filter(|b| b.same_size(s))
-                    .map(Sample::cost),
-            );
-            return match at_size {
-                Some(cost) => s
-                    .cpu_ms
-                    .min(cost * if s.read_bytes > 0 { s.mib() } else { 1.0 }),
-                None => s.cpu_ms,
-            };
-        }
-        if !ticket.is_probe() {
-            return s.cpu_ms;
-        }
-        match self.classes[s.class()].matching(s) {
-            Some(n) => s
-                .cpu_ms
-                .min(n.cost() * if s.read_bytes > 0 { s.mib() } else { 1.0 }),
-            None => s.cpu_ms,
-        }
+        let at_size = |cost: f64| cost * if s.read_bytes > 0 { s.mib() } else { 1.0 };
+        // While learning, never more than before it: what this size cost
+        // before probing began (Normal runs between probes and probes).
+        let before = (self.phase == Phase::Learning)
+            .then(|| {
+                median(
+                    self.baseline
+                        .iter()
+                        .filter(|b| b.same_size(s))
+                        .map(Sample::cost),
+                )
+            })
+            .flatten()
+            .map(at_size);
+        let today = match ticket.mode {
+            TierMode::Normal => before,
+            TierMode::Safe if ticket.is_probe() => {
+                let matched = self.classes[s.class()]
+                    .matching(s)
+                    .map(|n| at_size(n.cost()));
+                match (matched, before) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            TierMode::Safe => None,
+        };
+        today.map_or(s.cpu_ms, |t| s.cpu_ms.min(t))
     }
 
     /// Normal samples enough to probe: [`Tuning::samples`] in the deciding
