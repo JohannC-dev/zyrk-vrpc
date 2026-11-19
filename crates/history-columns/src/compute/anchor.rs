@@ -34,10 +34,12 @@
 //! again, and an anchor whose window ended before `hour - 1h` is settled.
 //! Without it, a token that stops trading kept its history to the end.
 use super::eval::{Acc, CPlan, Row, Val, acc_merge, acc_new, finish_acc, table_bytes, vec_bytes};
-use super::hour::{FxMap, FxSet, Keys, NONE, Seq};
+use super::hour::{FxMap, FxSet, Key, Keys, NONE, Seq};
 use crate::flat::decimal_f64;
 use funrun_proto::compute::{Agg, Field, GroupKey};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// One kept trade of a job, ids of the job's dictionary until merged.
 #[derive(Clone, Debug)]
@@ -261,8 +263,10 @@ impl Stream {
         self.held = self.held.saturating_sub(dropped);
     }
 
-    /// The items of one job (its dictionary `hk`), in job order; `hour`:
-    /// the job's hour file (`None`: a token read, every hour of one token).
+    /// The items of one job (its dictionary `hk`), in job order, as one
+    /// stream fed them before [`Shards`]: ids interned as the items meet
+    /// them.
+    #[cfg(test)]
     pub fn feed(
         &mut self,
         p: &CPlan,
@@ -272,23 +276,28 @@ impl Stream {
         hour: Option<i64>,
     ) {
         let mut remap = vec![NONE; hk.len()];
-        let mut map = |id: u32, keys: &mut Keys| -> u32 {
-            if id == NONE {
-                return NONE;
+        for it in &items {
+            for id in [it.mint, it.trader, it.quote] {
+                if id != NONE && remap[id as usize] == NONE {
+                    remap[id as usize] = keys.id(&hk.list[id as usize]);
+                }
             }
-            let r = &mut remap[id as usize];
-            if *r == NONE {
-                *r = keys.id(&hk.list[id as usize]);
-            }
-            *r
-        };
+        }
+        self.feed_ids(p, items, &remap, hour);
+    }
+
+    /// The items of one job in job order, `remap` from the job's dictionary
+    /// to the call's ([`intern`]); `hour`: the job's hour file (`None`: a
+    /// token read, every hour of one token).
+    pub fn feed_ids(&mut self, p: &CPlan, items: Vec<Item>, remap: &[u32], hour: Option<i64>) {
+        let map = |id: u32| -> u32 { if id == NONE { NONE } else { remap[id as usize] } };
         let (_, ahead) = reach(p);
         let mut prev_mint = NONE;
         let mut carry_in = i64::MIN;
         for mut it in items {
-            it.mint = map(it.mint, keys);
-            it.trader = map(it.trader, keys);
-            it.quote = map(it.quote, keys);
+            it.mint = map(it.mint);
+            it.trader = map(it.trader);
+            it.quote = map(it.quote);
             if it.mint != prev_mint {
                 prev_mint = it.mint;
                 carry_in = self.carry.get(&it.mint).copied().unwrap_or(i64::MIN);
@@ -370,6 +379,267 @@ impl Stream {
         }
         // Deterministic order before the plan's own (finish sorts).
         self.rows.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+}
+
+/// A job's items of one anchored plan, cut by token for [`Shards`] (on the
+/// job's worker).
+pub(crate) struct Split {
+    /// Ids of the job's dictionary the items name, in the order a single
+    /// stream meets them (so the call's dictionary gets the ids it got when
+    /// one thread fed every item).
+    pub used: Vec<u32>,
+    /// The items of each shard, in job order.
+    pub parts: Vec<Vec<Item>>,
+}
+
+impl Split {
+    pub fn bytes(&self) -> u64 {
+        vec_bytes(&self.used) + self.parts.iter().map(vec_bytes).sum::<u64>()
+    }
+}
+
+/// The shard of a token: the same in every job (a token's sequence goes to
+/// one stream).
+fn shard_of(k: &Key, n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let h = match k {
+        Key::Bin(b) => u64::from_le_bytes(b[..8].try_into().unwrap()),
+        Key::Text(t) => {
+            use std::hash::{BuildHasher, BuildHasherDefault};
+            BuildHasherDefault::<super::hour::Fx>::default().hash_one(t)
+        }
+    };
+    (h % n as u64) as usize
+}
+
+/// Cuts a job's sorted items (`finish_items`) into `n` shards by token.
+pub(crate) fn split(items: Vec<Item>, hk: &Keys, n: usize) -> Split {
+    let n = n.max(1);
+    let mut seen = vec![false; hk.len()];
+    let mut used = Vec::new();
+    let mut parts: Vec<Vec<Item>> = (0..n).map(|_| Vec::new()).collect();
+    let mut prev = (NONE, 0usize);
+    for it in items {
+        for id in [it.mint, it.trader, it.quote] {
+            if id != NONE && !seen[id as usize] {
+                seen[id as usize] = true;
+                used.push(id);
+            }
+        }
+        if it.mint != prev.0 {
+            prev = (it.mint, shard_of(&hk.list[it.mint as usize], n));
+        }
+        parts[prev.1].push(it);
+    }
+    Split { used, parts }
+}
+
+/// The call's ids of the job's dictionary ids `used`, interned in that
+/// order; other ids map to `NONE`.
+pub(crate) fn intern(used: &[u32], hk: &Keys, keys: &mut Keys) -> Vec<u32> {
+    let mut remap = vec![NONE; hk.len()];
+    for &id in used {
+        remap[id as usize] = keys.id(&hk.list[id as usize]);
+    }
+    remap
+}
+
+/// A plan's share of a batch: the call's ids of the job's dictionary, the
+/// shard's items.
+type Part = (Arc<Vec<u32>>, Vec<Item>);
+
+/// One job's items for one shard: per plan (anchored ones), the job's
+/// dictionary remapped to the call's, and the shard's items.
+struct Batch {
+    hour: Option<i64>,
+    parts: Vec<Option<Part>>,
+    bytes: u64,
+}
+
+/// One job's items of a plan for [`Shards::push`] (`None`: not anchored):
+/// the job's dictionary remapped ([`intern`]) and the items of each shard.
+pub(crate) type Fed = Option<(Vec<u32>, Vec<Vec<Item>>)>;
+
+/// A shard's rows per plan, once finished.
+type Finished = Vec<Option<Vec<Row>>>;
+
+/// The anchors of a call's plans cut by token: each token's sequence is fed
+/// to one shard's streams, in job order, and shards are fed on whichever
+/// thread of the pass is free. A shard holds what a single stream holds for
+/// its tokens (a token's carry, history, open anchors; anchor keys include
+/// the token), so the rows are those of a single stream.
+pub(crate) struct Shards {
+    /// Per shard, a stream per plan (`None`: not anchored).
+    state: Vec<Mutex<Vec<Option<Stream>>>>,
+    queue: Vec<Mutex<VecDeque<Batch>>>,
+    /// Batches queued or being fed.
+    inflight: AtomicUsize,
+    /// Bytes of each shard's streams.
+    held: Vec<AtomicU64>,
+    /// Bytes of the queued batches.
+    queued: AtomicU64,
+}
+
+impl Shards {
+    pub fn new(plans: &[CPlan], n: usize) -> Shards {
+        let n = n.max(1);
+        Shards {
+            state: (0..n)
+                .map(|_| {
+                    Mutex::new(
+                        plans
+                            .iter()
+                            .map(|p| p.anchored.then(|| Stream::new(p)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            queue: (0..n).map(|_| Mutex::new(VecDeque::new())).collect(),
+            inflight: AtomicUsize::new(0),
+            held: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            queued: AtomicU64::new(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.len()
+    }
+
+    /// Bytes held: streams and queued batches.
+    pub fn bytes(&self) -> u64 {
+        self.held
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .sum::<u64>()
+            + self.queued.load(Ordering::Relaxed)
+    }
+
+    /// Batches queued or being fed.
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    /// Queues one job's items, jobs in order (one caller: the merger): per
+    /// plan (anchored ones), the remapped dictionary and the items of each
+    /// shard. Every shard gets a batch (its hour drops what it no longer
+    /// needs).
+    pub fn push(&self, hour: Option<i64>, plans: Vec<Fed>) {
+        let n = self.len();
+        let mut per: Vec<Batch> = (0..n)
+            .map(|_| Batch {
+                hour,
+                parts: Vec::with_capacity(plans.len()),
+                bytes: 0,
+            })
+            .collect();
+        for plan in plans {
+            match plan {
+                Some((remap, parts)) => {
+                    let share = vec_bytes(&remap) / n as u64;
+                    let remap = Arc::new(remap);
+                    for (b, items) in per.iter_mut().zip(parts) {
+                        b.bytes += share + vec_bytes(&items);
+                        b.parts.push(Some((remap.clone(), items)));
+                    }
+                }
+                None => per.iter_mut().for_each(|b| b.parts.push(None)),
+            }
+        }
+        for (q, b) in self.queue.iter().zip(per) {
+            self.queued.fetch_add(b.bytes, Ordering::Relaxed);
+            self.inflight.fetch_add(1, Ordering::AcqRel);
+            q.lock().unwrap().push_back(b);
+        }
+    }
+
+    /// Feeds the next batch of a shard no other thread is feeding, looking
+    /// from shard `start` on; `work(n)`: trades the anchors read. Answers
+    /// whether it fed one.
+    pub fn help(&self, plans: &[CPlan], start: usize, work: &dyn Fn(u64)) -> bool {
+        let n = self.len();
+        for i in 0..n {
+            let s = (start + i) % n;
+            if self.queue[s].lock().unwrap().is_empty() {
+                continue;
+            }
+            let Ok(mut streams) = self.state[s].try_lock() else {
+                continue;
+            };
+            // Under the shard's lock: its batches are fed in queue order.
+            let Some(b) = self.queue[s].lock().unwrap().pop_front() else {
+                continue;
+            };
+            for ((p, st), part) in plans.iter().zip(streams.iter_mut()).zip(b.parts) {
+                if let (Some(st), Some((remap, items))) = (st, part) {
+                    let before = st.work;
+                    st.feed_ids(p, items, &remap, b.hour);
+                    work(st.work - before);
+                }
+            }
+            self.held[s].store(
+                streams.iter().flatten().map(Stream::mem).sum(),
+                Ordering::Relaxed,
+            );
+            drop(streams);
+            self.queued.fetch_sub(b.bytes, Ordering::Relaxed);
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Once every batch is fed: per plan (anchored ones), the rows of all
+    /// shards in the order of a single stream's [`Stream::finish`] (by key,
+    /// one row per key). Shards settle on up to `threads` threads.
+    pub fn finish(self, plans: &[CPlan], par: super::Par) -> Vec<Option<Vec<Row>>> {
+        let shards: Vec<Mutex<Option<Vec<Option<Stream>>>>> = self
+            .state
+            .into_iter()
+            .map(|m| Mutex::new(Some(m.into_inner().unwrap())))
+            .collect();
+        let done: Mutex<Vec<(usize, Finished)>> = Mutex::new(Vec::new());
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..par.threads.clamp(1, shards.len()) {
+                s.spawn(|| {
+                    par.charged(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(slot) = shards.get(i) else { break };
+                            let streams = slot.lock().unwrap().take().unwrap();
+                            let rows: Vec<Option<Vec<Row>>> = plans
+                                .iter()
+                                .zip(streams)
+                                .map(|(p, st)| {
+                                    st.map(|mut st| {
+                                        st.finish(p);
+                                        st.rows
+                                    })
+                                })
+                                .collect();
+                            done.lock().unwrap().push((i, rows));
+                        }
+                    })
+                });
+            }
+        });
+        let mut done = done.into_inner().unwrap();
+        done.sort_by_key(|d| d.0);
+        let mut out: Vec<Option<Vec<Row>>> = plans.iter().map(|_| None).collect();
+        for (_, shard) in done {
+            for (o, rows) in out.iter_mut().zip(shard) {
+                if let Some(rows) = rows {
+                    o.get_or_insert_with(Vec::new).extend(rows);
+                }
+            }
+        }
+        for rows in out.iter_mut().flatten() {
+            rows.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+        out
     }
 }
 
@@ -600,5 +870,130 @@ mod tests {
         s.feed(&p, Vec::new(), &Keys::default(), &mut keys, Some(h0 + 26));
         assert!(s.open.is_empty());
         assert_eq!(s.rows.len(), 1);
+    }
+
+    /// Rows as bits (NaN equals NaN).
+    fn row_bits(rows: &[Row]) -> Vec<(super::super::eval::GK, Vec<(u8, u128)>)> {
+        rows.iter()
+            .map(|r| {
+                let v = r
+                    .vals
+                    .iter()
+                    .map(|v| match *v {
+                        Val::Count(c) => (0, c as u128),
+                        Val::Int(None) => (1, 0),
+                        Val::Int(Some(x)) => (2, x),
+                        Val::F(f) => (3, f.to_bits() as u128),
+                    })
+                    .collect();
+                (r.key, v)
+            })
+            .collect()
+    }
+
+    /// Streams cut by token give, over many hours, the rows and the call's
+    /// dictionary (ids included) of the single stream that fed every trade.
+    #[test]
+    fn shards_give_the_rows_of_one_stream() {
+        let h0 = 500_000i64;
+        let v = serde_json::json!({
+            "range": {"since": h0 * HOUR_MS, "until": (h0 + 8) * HOUR_MS},
+            "quote": "any",
+            "anchors": {"by": ["trader", "token", "quoteMint"], "where": {"side": "buy"}},
+            "measures": {"t": {"anchor": "timeMs"},
+                "before": {"asOf": "execPrice", "offsetMs": -90_000},
+                "after": {"asOf": "execPrice", "offsetMs": [3_000, 600_000]},
+                "n": {"count": true, "window": [-5_000, 1_200_000]},
+                "v": {"sum": "quoteAmount", "window": [0, 10_000]},
+                "d": {"countDistinct": "trader", "window": [0, 3_600_000]}}
+        });
+        let plan = Arc::new(
+            funrun_proto::compute::parse(&v, (h0 + 30) * HOUR_MS)
+                .unwrap()
+                .remove(0),
+        );
+        let p = CPlan::new(&plan, None, Vec::new());
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let key = |tag: u8, i: u64| {
+            let mut b = [0u8; 32];
+            b[0] = tag;
+            b[1..9].copy_from_slice(&i.to_le_bytes());
+            // Spread over the shards (the first 8 bytes choose).
+            b[..8]
+                .iter_mut()
+                .for_each(|c| *c ^= (i as u8).wrapping_mul(37));
+            Key::Bin(b)
+        };
+        // Hours of trades, each with its own dictionary (in its own order).
+        let mut jobs = Vec::new();
+        for h in 0..8i64 {
+            let mut hk = Keys::default();
+            let mut items = Vec::new();
+            for _ in 0..3_000 {
+                let m = next(60);
+                let mint = hk.take(key(1, m));
+                let trader = if next(20) == 0 {
+                    NONE
+                } else {
+                    hk.take(key(2, next(200)))
+                };
+                let quote = hk.take(key(3, next(2)));
+                let t = (h0 + h) * HOUR_MS + next(HOUR_MS as u64) as i64 - 30_000;
+                let mut it = item(mint, t, next(3) == 0);
+                it.seq = (next(1 << 40) as u128, next(4));
+                it.trader = trader;
+                it.quote = quote;
+                it.side = (!it.candidate) as u8;
+                it.quote_raw = 1 + next(1_000_000_000);
+                it.token_raw = 1 + next(1_000_000_000_000);
+                it.mask = next(64) as u32 | 0b11;
+                items.push(it);
+            }
+            finish_items(&mut items);
+            jobs.push((h0 + h, hk, items));
+        }
+        let mut one = Stream::new(&p);
+        let mut want_keys = Keys::default();
+        for (h, hk, items) in &jobs {
+            one.feed(&p, items.clone(), hk, &mut want_keys, Some(*h));
+        }
+        one.finish(&p);
+        let plans = [p];
+        for n in [1, 2, 5] {
+            let shards = Shards::new(&plans, n);
+            let mut keys = Keys::default();
+            for (i, (h, hk, items)) in jobs.iter().enumerate() {
+                let s = split(items.clone(), hk, n);
+                let remap = intern(&s.used, hk, &mut keys);
+                shards.push(Some(*h), vec![Some((remap, s.parts))]);
+                // Fed now and then, behind the pushes.
+                if i % 3 == 2 {
+                    while shards.help(&plans, i, &|_| {}) {}
+                }
+            }
+            while shards.help(&plans, 0, &|_| {}) {}
+            assert_eq!(shards.inflight(), 0);
+            let cpu = AtomicU64::new(0);
+            let rows = shards
+                .finish(
+                    &plans,
+                    super::super::Par {
+                        threads: 3,
+                        cpu: &cpu,
+                    },
+                )
+                .remove(0)
+                .unwrap();
+            assert_eq!(keys.list, want_keys.list, "{n} shards: dictionary");
+            assert_eq!(rows.len(), one.rows.len(), "{n} shards: rows");
+            assert!(rows.len() > 1_000, "{}", rows.len());
+            assert_eq!(row_bits(&rows), row_bits(&one.rows), "{n} shards: rows");
+        }
     }
 }

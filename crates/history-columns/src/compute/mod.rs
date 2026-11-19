@@ -95,6 +95,25 @@ pub fn thread_cpu_ns() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
+/// Threads a call's finishing work may use, and where their CPU time is
+/// charged (the call's).
+#[derive(Clone, Copy)]
+pub(crate) struct Par<'a> {
+    pub threads: usize,
+    pub cpu: &'a AtomicU64,
+}
+
+impl Par<'_> {
+    /// Runs `f` (on a thread of its own), charging its CPU time.
+    pub fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
+        let c = thread_cpu_ns();
+        let r = f();
+        self.cpu
+            .fetch_add(thread_cpu_ns().saturating_sub(c), Ordering::Relaxed);
+        r
+    }
+}
+
 /// What a call reads: an hour of the store or of the live index, or one
 /// token (token reads).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +230,11 @@ fn loading_bytes(keys: &Keys, pieces: &[Piece], creates: usize) -> u64 {
     keys.bytes() + pieces.iter().map(Piece::bytes).sum::<u64>() + creates as u64 * CREATE_BYTES
 }
 
+/// Rows of a result below which its texts, order and columns are built on
+/// one thread (tests lower it: the result is the same either way).
+#[doc(hidden)]
+pub static PARALLEL_FINISH_MIN_ROWS: AtomicUsize = AtomicUsize::new(1 << 16);
+
 /// Largest estimate a call of this process reached (tests, benches).
 #[doc(hidden)]
 pub static PEAK_ESTIMATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -231,6 +255,9 @@ struct Run<'a> {
     merged: AtomicU64,
     /// Bytes of the jobs' outputs waiting to be merged.
     pending: AtomicU64,
+    /// Bytes of the anchored plans' streams and the batches queued for them
+    /// (`anchor::Shards`).
+    streams: AtomicU64,
     /// Bytes of each worker's job in progress (its input and groups).
     working: Vec<AtomicU64>,
 }
@@ -287,6 +314,7 @@ impl Run<'_> {
         self.kept.load(Ordering::Relaxed)
             + self.merged.load(Ordering::Relaxed)
             + self.pending.load(Ordering::Relaxed)
+            + self.streams.load(Ordering::Relaxed)
             + self
                 .working
                 .iter()
@@ -329,6 +357,41 @@ trait Work: Sync {
     /// The pass reads only creations.
     fn creations_only(&self) -> bool {
         false
+    }
+}
+
+/// What a pass's threads do besides their jobs and the merge: feeding the
+/// anchored plans' streams (`anchor::Shards`).
+trait Helper: Sync {
+    /// Does one piece of it on thread `who`; answers whether there was one.
+    fn help(&self, who: usize) -> Result<bool>;
+    /// Nothing left to do (once every output is merged).
+    fn idle(&self) -> bool;
+}
+
+/// [`Helper`] of the anchored plans of a pass.
+struct StreamHelp<'a> {
+    shards: &'a anchor::Shards,
+    plans: &'a [CPlan],
+    run: &'a Run<'a>,
+}
+
+impl Helper for StreamHelp<'_> {
+    fn help(&self, who: usize) -> Result<bool> {
+        let trades = |n: u64| {
+            self.run.control.trades.fetch_add(n, Ordering::Relaxed);
+        };
+        if !self.shards.help(self.plans, who, &trades) {
+            return Ok(false);
+        }
+        self.run
+            .streams
+            .store(self.shards.bytes(), Ordering::Relaxed);
+        self.run.memory(0)?;
+        Ok(true)
+    }
+    fn idle(&self) -> bool {
+        self.shards.inflight() == 0
     }
 }
 
@@ -431,6 +494,7 @@ impl ColumnsReader {
             kept: AtomicU64::new(0),
             merged: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            streams: AtomicU64::new(0),
             working: (0..64).map(|_| AtomicU64::new(0)).collect(),
         };
         let mut passes = 0u64;
@@ -438,15 +502,19 @@ impl ColumnsReader {
         let mut creations = Creations::default();
         if mains.iter().chain(&stages).any(|p| p.needs_creations) {
             let work = CreationsWork { window: hull };
-            self.run_pass(&jobs, hull, &work, &run, &mut |out: Vec<(
-                Key,
-                Creation,
-            )>| {
-                for (k, c) in out {
-                    creations.add(k, c);
-                }
-                Ok(())
-            })?;
+            self.run_pass(
+                &jobs,
+                hull,
+                &work,
+                &run,
+                &mut |out: Vec<(Key, Creation)>| {
+                    for (k, c) in out {
+                        creations.add(k, c);
+                    }
+                    Ok(())
+                },
+                None,
+            )?;
             creations.finish();
             passes += 1;
             run.kept.store(creations.bytes(), Ordering::Relaxed);
@@ -489,6 +557,10 @@ impl ColumnsReader {
         let (groups, mut keys) = self.run_plans(&jobs, hull, &mains, &shared, &run)?;
         passes += 1;
         let count = *run.count.lock().unwrap();
+        let par = Par {
+            threads: pass_threads(&run, &jobs),
+            cpu: control.cpu_ns,
+        };
         let mut out = Vec::with_capacity(plans.len());
         // Finishing: the groups of the plans not finished yet, the call's
         // keys and the results so far are held; each plan's rows and texts
@@ -511,7 +583,7 @@ impl ColumnsReader {
             run.merged
                 .store(left + keys.bytes() + results, Ordering::Relaxed);
             let (columns, length) =
-                eval::finish(p, g, &mut keys, control.budget.result_rows, &|extra| {
+                eval::finish(p, g, &mut keys, control.budget.result_rows, par, &|extra| {
                     run.memory(extra)
                 })?;
             results += columns
@@ -558,58 +630,87 @@ impl ColumnsReader {
         shared: &Shared,
         run: &Run,
     ) -> Result<(Vec<Groups>, Keys)> {
-        let work = PlansWork { plans, shared };
-        let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
-        let mut streams: Vec<Option<anchor::Stream>> = plans
+        let threads = pass_threads(run, jobs);
+        // Anchored plans: their streams cut by token, fed on the pass's
+        // threads (the merger only interns their keys, in job order).
+        let shards = plans
             .iter()
-            .map(|p| p.anchored.then(|| anchor::Stream::new(p)))
-            .collect();
+            .any(|p| p.anchored)
+            .then(|| anchor::Shards::new(plans, threads * 2));
+        let work = PlansWork {
+            plans,
+            shared,
+            shards: shards.as_ref().map_or(1, anchor::Shards::len),
+        };
+        let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
         let mut keys = Keys::default();
-        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk, hour): (
-            Vec<Groups>,
-            Keys,
-            Option<i64>,
-        )| {
-            for (((p, g), st), mut h) in plans
-                .iter()
-                .zip(groups.iter_mut())
-                .zip(streams.iter_mut())
-                .zip(hg)
-            {
-                match st {
-                    Some(st) => {
-                        let before = st.work;
-                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys, hour);
-                        run.control
-                            .trades
-                            .fetch_add(st.work - before, Ordering::Relaxed);
-                        g.skipped += h.skipped;
-                        g.trades += h.trades;
+        let helper = shards
+            .as_ref()
+            .map(|shards| StreamHelp { shards, plans, run });
+        self.run_pass(
+            jobs,
+            hull,
+            &work,
+            run,
+            &mut |(hg, hk, hour, mut splits): PlansOut| {
+                let mut fed = Vec::with_capacity(plans.len());
+                for (((p, g), h), split) in plans
+                    .iter()
+                    .zip(groups.iter_mut())
+                    .zip(hg)
+                    .zip(splits.iter_mut())
+                {
+                    match split.take() {
+                        Some(s) => {
+                            // The ids a single stream gave, in its order.
+                            fed.push(Some((anchor::intern(&s.used, &hk, &mut keys), s.parts)));
+                            g.skipped += h.skipped;
+                            g.trades += h.trades;
+                        }
+                        None => {
+                            fed.push(None);
+                            g.merge(p, h, &hk, &mut keys);
+                        }
                     }
-                    None => g.merge(p, h, &hk, &mut keys),
+                }
+                if let (Some(shards), Some(helper)) = (&shards, &helper) {
+                    // At most two jobs queued ahead of the streams (memory).
+                    while shards.inflight() >= 2 * shards.len() && !run.stopped() {
+                        if !helper.help(threads)? {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                    }
+                    shards.push(hour, fed);
+                    run.streams.store(shards.bytes(), Ordering::Relaxed);
+                }
+                let mem = groups.iter().map(Groups::mem).sum::<u64>() + keys.bytes();
+                run.merged.store(mem, Ordering::Relaxed);
+                run.memory(0)
+            },
+            helper.as_ref().map(|h| h as &dyn Helper),
+        )?;
+        if let Some(shards) = shards {
+            let rows = shards.finish(
+                plans,
+                Par {
+                    threads,
+                    cpu: run.control.cpu_ns,
+                },
+            );
+            for (g, rows) in groups.iter_mut().zip(rows) {
+                if rows.is_some() {
+                    g.anchor_rows = rows;
                 }
             }
-            let mem = groups.iter().map(Groups::mem).sum::<u64>()
-                + streams
-                    .iter()
-                    .flatten()
-                    .map(anchor::Stream::mem)
-                    .sum::<u64>()
-                + keys.bytes();
-            run.merged.store(mem, Ordering::Relaxed);
-            run.memory(0)
-        })?;
-        for ((p, g), st) in plans.iter().zip(groups.iter_mut()).zip(streams) {
-            if let Some(mut st) = st {
-                st.finish(p);
-                g.anchor_rows = Some(st.rows);
-            }
+            run.streams.store(0, Ordering::Relaxed);
         }
         Ok((groups, keys))
     }
 
     /// Runs `work` over `jobs` on the call's workers; `merge` takes the
-    /// outputs in job order, on a thread of its own.
+    /// outputs in job order, on a thread of its own. `helper`: more work
+    /// the workers and the merger do when they would wait (and before a
+    /// new job), until it is idle once every output is merged.
     fn run_pass<W: Work>(
         &self,
         jobs: &[Job],
@@ -617,13 +718,9 @@ impl ColumnsReader {
         work: &W,
         run: &Run,
         merge: &mut (dyn FnMut(W::Out) -> Result<()> + Send),
+        helper: Option<&dyn Helper>,
     ) -> Result<()> {
-        let threads = run
-            .control
-            .budget
-            .threads
-            .clamp(1, 64)
-            .min(jobs.len().max(1));
+        let threads = pass_threads(run, jobs);
         let next = AtomicUsize::new(0);
         // Outputs waiting for their turn (`None`: nothing to merge), and the
         // next job to merge.
@@ -632,11 +729,45 @@ impl ColumnsReader {
         let turn = Condvar::new();
         let ahead = threads * 2;
         let creations_only = work.creations_only();
+        // Every output merged (the merger only helps from then on).
+        let merged_all = AtomicBool::new(false);
+        // One piece of the helper's work on thread `who` (false: none, or
+        // the call failed).
+        let assist = |who: usize, cpu: &mut u64| -> bool {
+            let Some(h) = helper else { return false };
+            match h.help(who).and_then(|did| run.charge(cpu).map(|_| did)) {
+                Ok(did) => did,
+                Err(e) => {
+                    run.fail(e);
+                    turn.notify_all();
+                    false
+                }
+            }
+        };
+        // Helps until the helper is idle once every output is merged.
+        let drain = |who: usize, cpu: &mut u64| {
+            let Some(h) = helper else { return };
+            loop {
+                if run.stopped() || (merged_all.load(Ordering::Acquire) && h.idle()) {
+                    break;
+                }
+                if !assist(who, cpu) {
+                    let g = state.lock().unwrap();
+                    drop(turn.wait_timeout(g, Duration::from_millis(2)).unwrap());
+                }
+            }
+        };
+        let wait = if helper.is_some() {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(20)
+        };
         std::thread::scope(|s| {
             for w in 0..threads {
                 let next = &next;
                 let state = &state;
                 let turn = &turn;
+                let (assist, drain) = (&assist, &drain);
                 s.spawn(move || {
                     let slot = &run.working[w];
                     let mut cpu = thread_cpu_ns();
@@ -649,13 +780,24 @@ impl ColumnsReader {
                         }
                     };
                     while !run.stopped() {
+                        if assist(w, &mut cpu) {
+                            continue;
+                        }
                         let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(job) = jobs.get(k) else { break };
+                        let Some(job) = jobs.get(k) else {
+                            drain(w, &mut cpu);
+                            break;
+                        };
                         {
                             // Not too far ahead of the merge (memory).
                             let mut g = state.lock().unwrap();
                             while k >= g.1 + ahead && !run.stopped() {
-                                g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                                drop(g);
+                                let did = assist(w, &mut cpu);
+                                g = state.lock().unwrap();
+                                if !did && k >= g.1 + ahead {
+                                    g = turn.wait_timeout(g, wait).unwrap().0;
+                                }
                             }
                         }
                         // Until the job publishes what it holds: a sealed
@@ -707,7 +849,12 @@ impl ColumnsReader {
                                 turn.notify_all();
                                 break Some((o, bytes));
                             }
-                            g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                            drop(g);
+                            let did = assist(threads, &mut cpu);
+                            g = state.lock().unwrap();
+                            if !did && !g.0.contains_key(&g.1) {
+                                g = turn.wait_timeout(g, wait).unwrap().0;
+                            }
                         }
                     };
                     let Some((o, bytes)) = item else { break };
@@ -718,12 +865,17 @@ impl ColumnsReader {
                         turn.notify_all();
                         break;
                     }
+                    // Helpers waiting: the merge may have queued work.
+                    turn.notify_all();
                     if let Err(e) = run.charge(&mut cpu) {
                         run.fail(e);
                         turn.notify_all();
                         break;
                     }
                 }
+                merged_all.store(true, Ordering::Release);
+                turn.notify_all();
+                drain(threads, &mut cpu);
                 let _ = run.charge(&mut cpu);
             });
             let _ = merger.join();
@@ -1046,6 +1198,15 @@ impl ColumnsReader {
     }
 }
 
+/// Workers of a pass over `jobs`.
+fn pass_threads(run: &Run, jobs: &[Job]) -> usize {
+    run.control
+        .budget
+        .threads
+        .clamp(1, 64)
+        .min(jobs.len().max(1))
+}
+
 /// A token read's target for every trade of `key`.
 fn all_target(key: &str) -> Target<'_> {
     Target {
@@ -1103,12 +1264,25 @@ impl Work for CreationsWork {
 struct PlansWork<'a> {
     plans: &'a [CPlan],
     shared: &'a Shared<'a>,
+    /// Shards of the anchored plans' items (`anchor::Shards`).
+    shards: usize,
 }
 
+/// A job's groups per plan, its dictionary and hour file, and per anchored
+/// plan its items cut by shard.
+type PlansOut = (Vec<Groups>, Keys, Option<i64>, Vec<Option<anchor::Split>>);
+
 impl Work for PlansWork<'_> {
-    type Out = (Vec<Groups>, Keys, Option<i64>);
+    type Out = PlansOut;
     fn out_bytes(&self, out: &Self::Out) -> u64 {
-        out.0.iter().map(Groups::mem).sum::<u64>() + out.1.bytes()
+        out.0.iter().map(Groups::mem).sum::<u64>()
+            + out.1.bytes()
+            + out
+                .3
+                .iter()
+                .flatten()
+                .map(anchor::Split::bytes)
+                .sum::<u64>()
     }
     fn work(&self, mut input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out> {
         let mut groups: Vec<Groups> = self.plans.iter().map(Groups::new).collect();
@@ -1191,11 +1365,13 @@ impl Work for PlansWork<'_> {
                 }
             }
         }
+        let mut splits = Vec::with_capacity(self.plans.len());
         for (p, g) in self.plans.iter().zip(groups.iter_mut()) {
-            if p.anchored {
+            splits.push(p.anchored.then(|| {
                 anchor::finish_items(&mut g.items);
-            }
+                anchor::split(std::mem::take(&mut g.items), &input.keys, self.shards)
+            }));
         }
-        Ok((groups, input.keys, input.hour))
+        Ok((groups, input.keys, input.hour, splits))
     }
 }

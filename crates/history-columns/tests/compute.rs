@@ -1126,3 +1126,42 @@ fn a_token_read_counts_its_memory_as_it_reads() -> Result<()> {
     );
     Ok(())
 }
+
+/// The same results, bit for bit, on one thread and on several: anchored
+/// streams cut into more shards, the finishing (texts, order, columns) cut
+/// across threads (forced here on small results).
+#[test]
+fn one_thread_and_several_give_the_same_bits() -> Result<()> {
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    history_columns::compute::PARALLEL_FINISH_MIN_ROWS
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut g = Rng(0x05ee_d0f5_ca1e);
+    let mut calls: Vec<Value> = (0..60).map(|_| random_anchored(&mut g)).collect();
+    calls.extend((0..100).map(|_| random_plan(&mut g)));
+    // Anchored and grouped plans in one call (one dictionary).
+    calls.push(json!([
+        calls[0].clone(),
+        calls[61].clone(),
+        calls[1].clone()
+    ]));
+    let mut rows = 0;
+    for (i, v) in calls.iter().enumerate() {
+        let plans = pc::parse(v, OPEN * H + 50 * MIN).unwrap_or_else(|e| panic!("{e}: {v}"));
+        let one = run(&reader, &plans, 1).unwrap_or_else(|e| panic!("call {i}: {e:?}: {v}"));
+        for threads in [2, 3] {
+            let got = run(&reader, &plans, threads).unwrap();
+            for (a, b) in one.iter().zip(&got) {
+                assert_eq!(a.length, b.length, "call {i}, {threads} threads: {v}");
+                assert_eq!(a.skipped, b.skipped, "call {i}, {threads} threads: {v}");
+                assert!(
+                    bits(&a.columns, &b.columns),
+                    "call {i}, {threads} threads: {v}"
+                );
+            }
+        }
+        rows += one.iter().map(|r| r.length).sum::<usize>();
+    }
+    assert!(rows > 500, "{rows}");
+    Ok(())
+}

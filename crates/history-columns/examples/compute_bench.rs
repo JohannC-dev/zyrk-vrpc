@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! compute_bench check STORE SINCE UNTIL [--threads T] [--plans FILE]
-//! compute_bench run STORE PLAN.json [--threads T] [--cold] [--now MS] [--print N]
+//! compute_bench run STORE PLAN.json [--threads T] [--cold] [--now MS] [--print N] [--dump FILE]
 //! compute_bench reference STORE PLAN.json [--threads T] [--cold] [--now MS]
 //! ```
 //!
@@ -285,6 +285,15 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
                 return Ok(());
             }
         };
+        // `--dump FILE`: every row of every result, JSON lines (to compare
+        // two builds).
+        if let Some(f) = opt(a, "--dump") {
+            let mut all = Vec::new();
+            for x in &r {
+                x.jsonl(0, usize::MAX, &mut all);
+            }
+            std::fs::write(f, all)?;
+        }
         let shown: usize = opt(a, "--print").map_or(Ok(0), str::parse)?;
         let mut first = Vec::new();
         r[0].jsonl(0, usize::MAX, &mut first);
