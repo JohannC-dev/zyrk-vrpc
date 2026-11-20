@@ -8,7 +8,10 @@ defmodule GatewayWeb.Router do
 
   scope "/", GatewayWeb do
     get("/", DocsController, :index)
-    get("/llms.txt", DocsController, :index)
+    get("/llms.txt", DocsController, :llms)
+    get("/llms-full.txt", DocsController, :full)
+    get("/docs/search.json", DocsController, :search)
+    get("/docs/:page", DocsController, :page)
   end
 
   scope "/health", GatewayWeb do
