@@ -1474,6 +1474,16 @@ impl Store {
     }
 
     /// Adds to a workflow's usage.
+    /// Gives one attempt back to a job's workflow (its budget used stays):
+    /// an attempt that does not count (`crate::error::kinds::SAFE_MODE_LIMIT`).
+    pub fn uncount_attempt(&self, job: &Job) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workflows SET attempts=MAX(attempts-1,0) WHERE id=?",
+            params![job.workflow],
+        )?;
+        Ok(())
+    }
+
     pub fn charge_workflow(&self, job: &Job, charge: &Charge) -> Result<()> {
         self.conn.execute(
             "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs,read_ms) VALUES(?,?,?,?,?,?,?)

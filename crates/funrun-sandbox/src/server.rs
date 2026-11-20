@@ -16,6 +16,7 @@ use funrun_proto::limits::ExecLimits;
 use crate::codes;
 use crate::frame::{Outbox, read_frame};
 use crate::headroom::{Headroom, MemoryConfig, SandboxStats};
+use crate::tiering::AdaptiveSafe;
 use crate::watchdog::{StopReason, Watchdog};
 use crate::worker::{Bundle, Shared, WorkerEvent, WorkerMsg, worker_loop};
 
@@ -38,6 +39,9 @@ pub struct SandboxConfig {
     /// Counters of this sandbox (recycles, code cache), for tests and
     /// benches.
     pub stats: Arc<SandboxStats>,
+    /// Adaptive Safe mode (`crate::tiering`). Default: on unless
+    /// `FUNRUN_ADAPTIVE_SAFE=0`.
+    pub tiering: Arc<AdaptiveSafe>,
 }
 
 /// `FUNRUN_BATCH_READS`: `on`, `1` or `true` turns the batched reads on.
@@ -54,6 +58,7 @@ impl Default for SandboxConfig {
             memory: MemoryConfig::from_env(),
             code_cache: true,
             stats: Arc::default(),
+            tiering: Arc::default(),
         }
     }
 }
@@ -103,6 +108,7 @@ impl Workers {
             batch_reads: config.batch_reads,
             headroom,
             code_cache: config.code_cache,
+            tiering: config.tiering.clone(),
         });
         let mut handles = Vec::new();
         for (index, rx) in receivers.into_iter().enumerate() {

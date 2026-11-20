@@ -59,6 +59,8 @@ const DRAIN_STALE_ROUNDS: u64 = 2;
 /// - `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`;
 /// - `HISTORY_COLUMNS_DECODER` (the sealed-frame decoder, docs/DEPLOY.md);
 /// - `FUNRUN_BATCH_READS` (batched history reads, docs/READ_PATH.md section 5);
+/// - `FUNRUN_ADAPTIVE_SAFE` (`0` turns off V8's efficiency mode chosen per
+///   function, `funrun_sandbox::tiering`);
 /// - `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`,
 ///   `FUNRUN_SANDBOX_RECYCLE_PERCENT` (memory headroom of a sandbox,
 ///   `funrun_sandbox::headroom`, docs/DEPLOY.md);
@@ -70,6 +72,7 @@ pub const FORWARDED_ENV: &[&str] = &[
     "FUNRUN_SANDBOX_LOG",
     history_columns::DECODER_ENV,
     "FUNRUN_BATCH_READS",
+    "FUNRUN_ADAPTIVE_SAFE",
     "FUNRUN_SANDBOX_TRIM_PERCENT",
     "FUNRUN_SANDBOX_SHED_PERCENT",
     "FUNRUN_SANDBOX_RECYCLE_PERCENT",

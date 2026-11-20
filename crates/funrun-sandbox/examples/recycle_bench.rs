@@ -16,7 +16,10 @@
 //!   the threshold, so isolates are recycled as often as the guards allow
 //!   (the CPU of the execution right after a recycle);
 //! - `+nocache` after a mode: new isolates compile bundles without a code
-//!   cache.
+//!   cache;
+//! - `+off`, `+on`, `+safe` at the end: adaptive Safe mode
+//!   (`src/tiering.rs`) off (today), on (learned), or every execution Safe;
+//!   without one, `FUNRUN_ADAPTIVE_SAFE` decides (on by default).
 //!
 //! Each (mode, workload) runs in its own child process, modes alternated
 //! within each round, order rotated between rounds. The sandbox runs
@@ -38,6 +41,7 @@ use funrun_proto::limits::ExecLimits;
 use funrun_sandbox::frame::{read_frame, write_frame};
 use funrun_sandbox::headroom::{MemoryConfig, SandboxStats};
 use funrun_sandbox::memory::sample_batch;
+use funrun_sandbox::tiering::{AdaptiveSafe, TierMode, TieringStats};
 use funrun_sandbox::{MemoryHistory, SandboxConfig};
 use serde_json::{Value, json};
 
@@ -54,6 +58,15 @@ const WORKLOADS: &str = "start:fresh.js,start:fresh-effect-small.js,tiny,medium,
 const GIB: u64 = 1 << 30;
 
 fn config(mode: &str) -> SandboxConfig {
+    let (mode, tiering) = if let Some(m) = mode.strip_suffix("+off") {
+        (m, AdaptiveSafe::new(false, Default::default()))
+    } else if let Some(m) = mode.strip_suffix("+on") {
+        (m, AdaptiveSafe::new(true, Default::default()))
+    } else if let Some(m) = mode.strip_suffix("+safe") {
+        (m, AdaptiveSafe::forced(TierMode::Safe))
+    } else {
+        (mode, AdaptiveSafe::default())
+    };
     let (base, nocache) = match mode.strip_suffix("+nocache") {
         Some(base) => (base, true),
         None => (mode, false),
@@ -76,6 +89,7 @@ fn config(mode: &str) -> SandboxConfig {
         memory,
         code_cache: !nocache,
         stats: Arc::default(),
+        tiering: Arc::new(tiering),
         ..SandboxConfig::default()
     }
 }
@@ -460,6 +474,7 @@ fn child(workload: &str, dir: &std::path::Path, mode: &str) -> Value {
     let rss_history = rss_bytes();
     let config = config(mode);
     let stats = config.stats.clone();
+    let tiering = config.tiering.clone();
     std::thread::spawn(move || funrun_sandbox::serve(theirs, history, config));
     let mut o = Orchestrator {
         stream: ours,
@@ -648,6 +663,8 @@ fn child(workload: &str, dir: &std::path::Path, mode: &str) -> Value {
         "rss_peak_mib": ((peak.load(Ordering::Relaxed).saturating_sub(rss_history)) >> 20) as f64,
         "load_ms": load_ms,
         "execs_per_s": executions as f64 / elapsed,
+        "probes": TieringStats::get(&tiering.stats.probes) as f64,
+        "runs_safe": TieringStats::get(&tiering.stats.runs_safe) as f64,
     });
     let mut value = json!({
         "workload": workload,
@@ -664,6 +681,7 @@ fn child(workload: &str, dir: &std::path::Path, mode: &str) -> Value {
         "code_cache_misses": SandboxStats::get(&stats.cache_misses),
         "code_cache_refreshed": SandboxStats::get(&stats.cache_refreshed),
         "code_cache_bytes": funrun_sandbox::worker::code_cache_bytes(),
+        "tiering": format!("{:?}", tiering.snapshot()),
         "rss_samples_mib": samples.iter().step_by(10).map(|s| s.1).collect::<Vec<_>>(),
     });
     if let (Some(v), Some(e)) = (value.as_object_mut(), extra.as_object()) {

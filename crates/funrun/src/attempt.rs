@@ -459,8 +459,28 @@ fn fail_running(
     }
     let mut failed = job.clone();
     failed.usage = usage;
+    if uncounted_retry(&failure, job) {
+        // Billed and measured above; run again at once, its workflow
+        // attempt given back, once per job.
+        s.uncount_attempt(job)?;
+        let mut retry = failed;
+        retry.status = JobStatus::Queued;
+        retry.attempt = retry.attempt.saturating_sub(1);
+        retry.safe_retried = true;
+        retry.available_at = Some(now);
+        s.put_job(&retry)?;
+        return Ok(outcome);
+    }
     policy::fail_job(s, &engine.options, &failed, failure, now)?;
     Ok(outcome)
+}
+
+/// `safe_mode_limit` (`crate::error::kinds::SAFE_MODE_LIMIT`) for the first
+/// time on this job: retried at once without counting as an attempt.
+fn uncounted_retry(failure: &Failure, job: &Job) -> bool {
+    failure.kind == Kind::Infrastructure
+        && failure.code == kinds::SAFE_MODE_LIMIT
+        && !job.safe_retried
 }
 
 /// Program, limit and infrastructure faults are answered to guest code with
@@ -1815,6 +1835,20 @@ impl Attempt {
             Ending::of(&failure)
         };
         m.usages.push((self.usage.clone(), output, outcome));
+        if uncounted_retry(&failure, job) {
+            // As `fail_running`: measured, then run again at once, its
+            // workflow attempt given back, once per job.
+            if let Some(w) = m.workflows.get_mut(&job.workflow) {
+                w.attempts = w.attempts.saturating_sub(1);
+            }
+            drop(m);
+            observe_failure(&self.engine, job, &self.usage, &reason, Ok(outcome));
+            let mut job = self.job;
+            job.usage = self.usage.clone();
+            job.attempt = job.attempt.saturating_sub(1);
+            job.safe_retried = true;
+            return InlineEnd::Retry(0, Box::new(job));
+        }
         drop(m);
         observe_failure(&self.engine, job, &self.usage, &reason, Ok(outcome));
         if crate::error::kinds::retried_failure(
