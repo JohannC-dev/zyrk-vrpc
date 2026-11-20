@@ -83,6 +83,16 @@ least a quarter of its own limits while some is left).
 `infrastructure`) is run again with backoff, up to 3 attempts in all. Other
 failures are final.
 
+**`safe_mode_limit`.** The service runs some functions in a more economical
+mode of the JavaScript engine when it has measured them faster that way. If
+an execution runs out of CPU time, time or stack in that mode, the function
+goes back to the normal mode for good and the execution is run again at
+once, once per execution, without counting as an attempt (a second time
+follows the usual rule). The failed attempt's CPU and reads are billed as
+always: billing is always the CPU used, and finding the faster mode can cost
+a little more once per function. Like any retry, it may redo side effects
+(webhooks, storage writes).
+
 **Sharing between accounts.** When every place of the service is taken and
 another account waits, an account that has kept its place busy for 2
 minutes without a break starts no new execution; the ones running finish
