@@ -361,6 +361,11 @@ pub struct ReadOptions {
     /// derived file only the chunks of the blocks their postings name.
     /// `TOKEN_HISTORY_COMPUTE_BLOCKS=off`.
     pub compute_blocks: bool,
+    /// After a token's hour read from its derived file, a readahead hint of
+    /// the token's chunks of its next planned hour when that hour's file
+    /// was opened lately (nothing read to plan it): read while the caller
+    /// handles this hour. `TOKEN_HISTORY_DERIVED_AHEAD=off`.
+    pub derived_ahead: bool,
 }
 
 impl Default for ReadOptions {
@@ -372,6 +377,7 @@ impl Default for ReadOptions {
             wallet_days: true,
             derived_reads: true,
             compute_blocks: true,
+            derived_ahead: true,
         }
     }
 }
@@ -404,6 +410,7 @@ impl ReadOptions {
             wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
             derived_reads: !off("TOKEN_HISTORY_DERIVED_READS"),
             compute_blocks: !off("TOKEN_HISTORY_COMPUTE_BLOCKS"),
+            derived_ahead: !off("TOKEN_HISTORY_DERIVED_AHEAD"),
         }
     }
 }
@@ -428,7 +435,7 @@ pub struct ColumnsReader {
     /// Window plans made so far (tests, measurements).
     window_plans: std::sync::atomic::AtomicU64,
     /// Derived files opened for reads of a few chunks, by hour.
-    derived: Mutex<HashMap<i64, Arc<derived::Partial>>>,
+    derived: Mutex<DerivedCache>,
     /// Hours read from derived files so far (tests, measurements).
     derived_hours: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
@@ -438,6 +445,78 @@ const POOL: usize = 16;
 /// Derived files a reader keeps open for reads of a few chunks: well under
 /// a sandbox's open-file limit (256), whatever the window read.
 const DERIVED_OPEN: usize = 32;
+/// Bytes of derived files' tails ([`derived::Meta`]: about 60 KB per real
+/// hour) a reader keeps, files closed: a 30-day window (720 hours) read
+/// token after token opens each file once, then reopens it (no read).
+const DERIVED_META_BYTES: usize = 64 << 20;
+
+/// The derived files of the hours read lately: their tails checked and
+/// decoded (many hours, no file held), a few of them open.
+#[derive(Default)]
+struct DerivedCache {
+    meta: HashMap<i64, Arc<derived::Meta>>,
+    meta_bytes: usize,
+    open: HashMap<i64, Arc<derived::Partial>>,
+    /// Bounds (0: the defaults; changed by tests and measurements).
+    max_open: usize,
+    max_meta_bytes: usize,
+}
+
+impl DerivedCache {
+    fn get(
+        &self,
+        hour: i64,
+        row: &token_history::thp2::HourRow,
+        seal: derived::Content,
+    ) -> Option<Arc<derived::Meta>> {
+        self.meta
+            .get(&hour)
+            .filter(|m| m.row == *row && m.seal == seal)
+            .cloned()
+    }
+
+    fn put(&mut self, hour: i64, p: &Arc<derived::Partial>) {
+        let max_open = if self.max_open == 0 {
+            DERIVED_OPEN
+        } else {
+            self.max_open
+        };
+        let max_bytes = if self.max_meta_bytes == 0 {
+            DERIVED_META_BYTES
+        } else {
+            self.max_meta_bytes
+        };
+        // Each holds a file open: the oldest hour goes first (a window read
+        // token after token goes on reading the later ones).
+        self.open.remove(&hour);
+        while self.open.len() >= max_open {
+            let Some(&oldest) = self.open.keys().min() else {
+                break;
+            };
+            self.open.remove(&oldest);
+        }
+        self.open.insert(hour, p.clone());
+        if !self
+            .meta
+            .get(&hour)
+            .is_some_and(|m| Arc::ptr_eq(m, &p.meta))
+        {
+            if let Some(old) = self.meta.remove(&hour) {
+                self.meta_bytes -= old.bytes();
+            }
+            let bytes = p.meta.bytes();
+            while self.meta_bytes + bytes > max_bytes {
+                let Some(&oldest) = self.meta.keys().min() else {
+                    break;
+                };
+                let old = self.meta.remove(&oldest).unwrap();
+                self.meta_bytes -= old.bytes();
+            }
+            self.meta_bytes += bytes;
+            self.meta.insert(hour, p.meta.clone());
+        }
+    }
+}
 
 impl ColumnsReader {
     pub fn open(dir: &Path, live: Live) -> Result<Self> {
@@ -480,7 +559,7 @@ impl ColumnsReader {
             planned_blocks: sealed::PLANNED_BLOCKS,
             hint_budget_ns: hint::CPU_BUDGET_NS,
             window_plans: Default::default(),
-            derived: Mutex::new(HashMap::new()),
+            derived: Mutex::new(DerivedCache::default()),
             derived_hours: Default::default(),
             _ticker: ticker,
         };
@@ -600,6 +679,38 @@ impl ColumnsReader {
             days: days::Days::default(),
         })
     }
+    /// `f` on a pooled connection's store, as [`Store::open`] would give it
+    /// (hours current, counters at zero), with statement-level reads (no
+    /// snapshot transaction held for the request): no new connection, index
+    /// schema and hour list read per request.
+    fn with_store(&self, f: impl FnOnce(&mut Store) -> Result<Value>) -> Result<Value, ReadError> {
+        let mut c = self.conn(None).map_err(read_error)?;
+        let out = (|| {
+            let version: i64 = c
+                .store
+                .db
+                .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if c.version != Some(version) {
+                reload_hours(&mut c.store)?;
+                c.version = Some(version);
+            }
+            c.store.begin_request();
+            f(&mut c.store)
+        })()
+        .map_err(read_error);
+        // As after a read: a storage failure drops the connection; one left
+        // inside a transaction is never reused.
+        if c.store.db.is_autocommit()
+            && out
+                .as_ref()
+                .err()
+                .is_none_or(|e| !STORAGE.contains(&e.code.as_str()))
+        {
+            self.give(c);
+        }
+        out
+    }
+
     fn give(&self, c: Conn) {
         let mut pool = self.pool.lock().unwrap();
         if pool.len() < POOL {
@@ -636,30 +747,82 @@ impl ColumnsReader {
     ) -> Result<Arc<derived::Partial>, derived::Unusable> {
         let corrupt = |e: anyhow::Error| derived::Unusable::Corrupt(format!("{e:#}"));
         let seal = derived::content_hash(db, hour).map_err(corrupt)?;
-        let revision = row.revision();
-        if let Some(p) = self.derived.lock().unwrap().get(&hour)
-            && p.revision == revision
-            && p.seal == seal
-        {
-            return Ok(p.clone());
-        }
-        // The footer first: a missing or stale file costs no hour plan.
-        derived::Partial::probe(&self.derived_dir, row, hour, seal)?;
-        let files = token_history::thp2::hour_files(db, &self.dir, hour)
-            .map_err(corrupt)?
-            .filter(|f| f.revision == revision)
-            .ok_or(derived::Unusable::Stale("revision"))?;
-        let p = Arc::new(derived::Partial::open(&self.derived_dir, &files, seal)?);
-        let mut cache = self.derived.lock().unwrap();
-        // Bounded (each holds a file open): the oldest hour goes first.
-        while cache.len() >= DERIVED_OPEN {
-            let Some(&oldest) = cache.keys().min() else {
-                break;
-            };
-            cache.remove(&oldest);
-        }
-        cache.insert(hour, p.clone());
+        let known = {
+            let cache = self.derived.lock().unwrap();
+            if let Some(p) = cache.open.get(&hour)
+                && p.meta.row == *row
+                && p.meta.seal == seal
+            {
+                return Ok(p.clone());
+            }
+            cache.get(hour, row, seal)
+        };
+        // Known, closed since: opened again, nothing read when it is still
+        // the same file.
+        let p = match known.and_then(|m| derived::Partial::reopen(&self.derived_dir, &m)) {
+            Some(p) => Arc::new(p),
+            None => Arc::new(derived::Partial::open_planned(
+                &self.derived_dir,
+                db,
+                row,
+                hour,
+                seal,
+            )?),
+        };
+        self.derived.lock().unwrap().put(hour, &p);
         Ok(p)
+    }
+
+    /// Asks the kernel for the chunks of the token's next planned hour
+    /// after `hour` (up to `last`) in its derived file, when that file was
+    /// opened lately (its tail known: no read here): the next read finds
+    /// them cached, read while the caller handles this hour.
+    fn derived_ahead(&self, c: &Conn, id: Option<u32>, hour: i64, last: i64) {
+        let (Some(id), Some(w)) = (id, c.window.as_ref()) else {
+            return;
+        };
+        let Some((next, row, blocks, _)) = w.token_hours_after(c.version, id, hour, last).next()
+        else {
+            return;
+        };
+        let Ok(seal) = derived::content_hash(&c.store.db, next) else {
+            return;
+        };
+        let (open, known) = {
+            let cache = self.derived.lock().unwrap();
+            let open = cache
+                .open
+                .get(&next)
+                .filter(|p| p.meta.row == *row && p.meta.seal == seal)
+                .cloned();
+            (open, cache.get(next, row, seal))
+        };
+        let p = match open {
+            Some(p) => p,
+            None => {
+                let Some(p) = known.and_then(|m| derived::Partial::reopen(&self.derived_dir, &m))
+                else {
+                    return;
+                };
+                let p = Arc::new(p);
+                self.derived.lock().unwrap().put(next, &p);
+                p
+            }
+        };
+        let ids: Vec<u32> = blocks.iter().map(|b| b.id).collect();
+        p.will_need_blocks(&self.derived_dir, &ids, next);
+    }
+
+    /// Bounds of the derived files kept: open, and bytes of tails kept
+    /// closed (tests, measurements).
+    #[doc(hidden)]
+    pub fn with_derived_cache(self, open: usize, meta_bytes: usize) -> Self {
+        {
+            let mut c = self.derived.lock().unwrap();
+            c.max_open = open.max(1);
+            c.max_meta_bytes = meta_bytes.max(1);
+        }
+        self
     }
 
     fn read_unhinted(&self, r: &ReadRequest) -> ReadResult {
@@ -800,7 +963,7 @@ impl ColumnsReader {
             let source = sources.get(&hour).copied();
             let from_derived = |db: &rusqlite::Connection,
                                 row: &token_history::thp2::HourRow,
-                                ids: &[(u32, u32)]|
+                                blocks: &[(u32, u32)]|
              -> Option<slim::Slim> {
                 let mut mask = r.batch_columns().unwrap_or(0);
                 {
@@ -812,7 +975,7 @@ impl ColumnsReader {
                     }
                 }
                 let read = self.derived_hour(db, hour, row).and_then(|p| {
-                    slim::token_hour(&p, &self.dir, row, t, mask, ids)
+                    slim::token_hour(&p, &self.dir, row, t, mask, blocks)
                         .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
                 });
                 match read {
@@ -860,6 +1023,9 @@ impl ColumnsReader {
                 continue;
             };
             let source = source.unwrap_or_default();
+            if matches!(scan, slim::HourScan::Derived(_)) && self.options.derived_ahead {
+                self.derived_ahead(c, plan.id, hour, last);
+            }
             let skipped = scan.skipped();
             if skipped > 0 && !r.allow_partial {
                 return Err(error(
@@ -1282,26 +1448,21 @@ impl HistoryReader for ColumnsReader {
     }
 
     fn token_totals(&self, mint: &str, quote: Option<&str>) -> Result<Value, ReadError> {
-        // Statement-level reads (no snapshot transaction held for the request).
-        let mut s = Store::open(&self.dir).map_err(read_error)?;
         let mut p = query::Params::new();
         if let Some(q) = quote {
             p.insert("quote".into(), q.into());
         }
-        match &self.open {
-            Some(o) => query::token_totals_live(&mut s, o.curves(), mint, &p),
-            None => query::token_totals(&mut s, mint, &p),
-        }
-        .map_err(read_error)
+        self.with_store(|s| match &self.open {
+            Some(o) => query::token_totals_live(s, o.curves(), mint, &p),
+            None => query::token_totals(s, mint, &p),
+        })
     }
 
     fn token_info(&self, mint: &str) -> Result<Value, ReadError> {
-        let mut s = Store::open(&self.dir).map_err(read_error)?;
-        match &self.open {
-            Some(o) => query::token_info_live(&mut s, o.curves(), mint),
-            None => query::token_info(&mut s, mint),
-        }
-        .map_err(read_error)
+        self.with_store(|s| match &self.open {
+            Some(o) => query::token_info_live(s, o.curves(), mint),
+            None => query::token_info(s, mint),
+        })
     }
 
     fn compute(

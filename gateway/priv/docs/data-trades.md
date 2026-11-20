@@ -88,6 +88,10 @@ changes.
   `market.virtualQuoteReserve`, `market.virtualTokenReserveSigned`,
   `market.virtualQuoteReserveSigned`, `market.poolFeeBps`,
   `market.routeFeeBps` (and `signalFlags`, joined afterwards).
+  - `withOrder` and `withTx` (joined trade by trade) are served fast without
+    `withMarket` or `withEvents`; `withTx` only with the first list of fast
+    columns (not `pool` or the other columns added since), `withOrder` with
+    `market.flags` only on hours prepared since those columns were added.
   - Without `marketColumns: "listed"`, `withMarket` and `withEvents` add
     every `market.*` column (including `market.signer`, `market.priorityFeeRaw`,
     etc.), which reads from blocks (existing behavior unchanged).
@@ -98,12 +102,14 @@ changes.
     including exact `market.flags` chain bits on cut hours and under
     `withOrder`). Other columns (`price`, `receivedMs`, provider prices,
     `market.holderRewardsBps`, `market.creatorFeeRecipient`, `market.signer`,
-    `market.priorityFeeRaw`), `withSignatures`, and `withTx` read from blocks.
+    `market.priorityFeeRaw`), `withSignatures`, and `withTx` with
+    `withMarket`, `withEvents` or a column added since read from blocks.
     Execution price = `quoteRaw / tokenRaw` (`price` is the provider's).
 - `market.flags` alone gives `batch.market.flags` only. On hours prepared
   since the pool and market columns were added, even cut hours and
   `withOrder` are served fast; older hours read cut-hour chain bits, those
-  columns, `withEvents` and `withOrder` from blocks (same result).
+  columns, `withEvents` and `withOrder` with `market.flags` from blocks
+  (same result).
 - `walletTrades` accepts `columns` (smaller batch) but is not served fast.
 - **Read limit**: a batch counts the bytes of its columns only
   (`readBytes`), so the same limit reads about 4x more trades with 4

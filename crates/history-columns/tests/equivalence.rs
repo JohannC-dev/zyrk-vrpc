@@ -264,6 +264,7 @@ fn per_hour() -> ReadOptions {
         read_ahead: None,
         derived_reads: true,
         compute_blocks: true,
+        derived_ahead: false,
     }
 }
 

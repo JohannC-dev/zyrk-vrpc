@@ -55,9 +55,9 @@ pub struct ReadRequest {
     /// Only these columns ([`column`] bits); `None`: every column. The
     /// groups the `with_*` flags ask for come whole unless
     /// [`Self::market_columns_listed`] is set. With only [`column::FAST`]
-    /// (and, on v4 derived files, [`column::FAST_V4`]) columns and neither
-    /// `with_signatures` nor `with_tx`, a reader may serve the read from
-    /// pre-decoded columns: same values (see [`HourBatch::select`]).
+    /// (and, on v4 derived files, [`column::FAST_V4`]) columns, a reader may
+    /// serve the read from pre-decoded columns ([`Self::fast`] says which
+    /// `with_*` flags allow it): same values (see [`HourBatch::select`]).
     #[serde(default)]
     pub columns: Option<u64>,
     /// Opt-in (`marketColumns: "listed"` in the SDK): when set alongside
@@ -91,26 +91,29 @@ impl ReadRequest {
             }
         })
     }
-    /// Served from pre-decoded columns (`cols.t2`, v4 or v3): every column in
-    /// [`Self::batch_columns`] is held by `cols.t2` (plus `signalFlags`,
-    /// joined afterwards) and neither `with_signatures` nor `with_tx` is set.
-    /// Old v3 files serve only [`Self::fast_v3`] reads; v4 files also serve
-    /// [`column::FAST_V4`], `with_events` and `with_order`.
+    /// Served from pre-decoded columns (`cols.t2`), when either rule holds:
+    /// [`Self::fast_v3`] (v3 and v4 files), or every column of
+    /// [`Self::batch_columns`] held by v4 files ([`column::FAST`],
+    /// [`column::FAST_V4`], plus `signalFlags`, joined afterwards) with
+    /// neither `with_signatures` nor `with_tx` (v4 files only: `with_market`
+    /// and `with_events` with listed market columns, `with_order` with
+    /// `market.flags`, whose chain bits a v4 file recomputes in that order).
     pub fn fast(&self) -> bool {
-        self.batch_columns()
-            .is_some_and(|m| m & !(column::FAST | column::FAST_V4 | column::SIGNAL_FLAGS) == 0)
-            && !(self.with_signatures || self.with_tx)
+        self.fast_v3()
+            || (self
+                .batch_columns()
+                .is_some_and(|m| m & !(column::FAST | column::FAST_V4 | column::SIGNAL_FLAGS) == 0)
+                && !(self.with_signatures || self.with_tx))
     }
     /// Served from v3 pre-decoded columns too: only [`column::FAST`] (plus
-    /// `signalFlags`) and no `with_*` group.
+    /// `signalFlags`: joined to any batch once read) and no `with_*` group
+    /// but the order and transaction ones (joined by row), except the order
+    /// with `market.flags` (chained in the on-chain order).
     pub fn fast_v3(&self) -> bool {
-        self.columns
-            .is_some_and(|m| m & !(column::FAST | column::SIGNAL_FLAGS) == 0)
-            && !(self.with_signatures
-                || self.with_market
-                || self.with_events
-                || self.with_order
-                || self.with_tx)
+        self.columns.is_some_and(|m| {
+            m & !(column::FAST | column::SIGNAL_FLAGS) == 0
+                && !(self.with_order && m & column::M_FLAGS != 0)
+        }) && !(self.with_signatures || self.with_market || self.with_events)
     }
 }
 
@@ -1159,6 +1162,9 @@ mod tests {
         assert!(!r.fast());
         r.columns = Some(column::LINE);
         r.with_order = true;
+        assert!(r.fast() && r.fast_v3());
+        r.columns = Some(column::FAST);
+        // The order with `market.flags`: v4 files only.
         assert!(r.fast() && !r.fast_v3());
         r.with_tx = true;
         assert!(!r.fast());
@@ -1167,6 +1173,13 @@ mod tests {
         assert!(!r.fast());
         r.with_signatures = false;
         r.with_order = false;
+        r.with_tx = true;
+        assert!(r.fast());
+        r.with_tx = false;
+        r.columns = Some(column::LINE);
+        r.with_events = true;
+        assert!(!r.fast());
+        r.with_events = false;
         r.with_market = true;
         assert_eq!(r.batch_columns(), Some(column::LINE | column::MARKET));
         assert!(!r.fast());

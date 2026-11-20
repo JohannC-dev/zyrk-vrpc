@@ -1,23 +1,27 @@
 //! Token reads with `columns` (`ReadRequest::columns`) served from the
 //! pre-decoded files (`crate::derived`): when every column asked for is one
-//! they hold ([`column::FAST`] on v3, plus [`column::FAST_V4`], `withEvents`
-//! and `withOrder` on v4) and neither `withSignatures` nor `withTx` is set, a
-//! token's sealed hour is read from the chunks of its blocks (the ones its
-//! postings name, as a read from blocks decodes them) instead of decompressing
-//! and decoding the blocks. Any hour whose file is missing, stale or corrupt,
-//! or that an old v3 file cannot answer (v4 columns, `withEvents`, `withOrder`,
-//! or `market.flags` on a cut hour), is read from its blocks.
+//! they hold and the read's `with*` flags allow it (`ReadRequest::fast`:
+//! [`column::FAST`] with `withOrder` / `withTx` joined by row on v3 and v4,
+//! plus [`column::FAST_V4`], `withEvents`, listed `withMarket` and `withOrder`
+//! with `market.flags` on v4), a token's sealed hour is read from the chunks
+//! of its blocks (the ones its postings name, as a read from blocks decodes
+//! them, read together) instead of decompressing and decoding the blocks.
+//! Any hour whose file is missing, stale or corrupt, or that a file cannot
+//! answer exactly (on v3: v4 columns, `withEvents`, `withOrder` with
+//! `market.flags`, `market.flags` on a cut hour; a row not joinable to
+//! `order.t2` / `tx.t2`, or those files unreadable), is read from its blocks.
 //!
 //! Same values either way: v4 files carry every input needed to recompute
 //! `market.flags` chain bits (for cut windows, `withEvents`, and `withOrder`)
-//! via [`crate::batch::compute_chain`], `order.t2` is joined by `(row_start +
-//! pos)` exactly as `Scan::row_order` does, and the batch then goes through
+//! via [`crate::batch::compute_chain`], `order.t2` and `tx.t2` are joined by
+//! `(row_start + pos)` exactly as `Scan::row_order` / `Scan::row` do, and the
+//! batch then goes through
 //! [`HourBatch::select`], which rebuilds the address dictionary from the
 //! columns kept (the batch does not depend on where it was read from).
 use crate::{
     Target,
     batch::{ChainEntry, Scan, compute_chain},
-    compute::hour::{Key, NONE},
+    compute::hour::{Key, NONE, Piece},
     derived::{self, Partial},
 };
 use anyhow::{Context, Result};
@@ -31,6 +35,9 @@ use token_history::{
     order::{self as chain, OrderFile, OrderReader},
     thp2::HourRow,
 };
+
+/// Compressed bytes of chunks read together at most.
+const GROUP_BYTES: u64 = 8 << 20;
 
 /// One trade or pool event of a token's hour, as the file holds it.
 struct Trade {
@@ -59,8 +66,21 @@ struct Trade {
     /// Block's first row and this row's position within the block (`NONE` if unknown).
     row_start: u32,
     pos: u32,
-    /// Filled when `with_order` is set: `(tx_index, event_index, block_time_ms, flags)`.
+    /// With `Target::order` or `Target::tx`, what `Scan` joins to it:
+    /// `(tx_index, event_index, block_time_ms, flags)`.
     order: (u32, u16, f64, u8),
+    /// With `Target::tx`: `(id, index, flags)`.
+    tx: (u32, u16, u8),
+}
+
+impl Trade {
+    /// The row in the hour (block start + `pos`; [`NONE`]: unknown).
+    fn row(&self) -> u32 {
+        match self.pos {
+            NONE => NONE,
+            pos => self.row_start.checked_add(pos).unwrap_or(NONE),
+        }
+    }
 }
 
 impl ChainEntry for Trade {
@@ -121,8 +141,132 @@ pub(crate) struct Slim {
     /// Times of the rejected operations counted (`None`: unknown).
     skipped_times: Vec<Option<i64>>,
     with_order: bool,
+    with_tx: bool,
     /// The columns asked for: the others are left empty.
     mask: u64,
+}
+
+/// What a trade without order or transaction gets (`Scan::push`).
+const NO_ORDER: (u32, u16, f64, u8) = (
+    chain::NO_TX,
+    chain::NO_EVENT,
+    f64::NAN,
+    chain::flags::UNKNOWN_NOT_COVERED,
+);
+const NO_TX: (u32, u16, u8) = (
+    token_history::tx::NO_TX_ID,
+    u16::MAX,
+    funrun_proto::columns::tx_flags::UNKNOWN,
+);
+
+/// The order and transaction of each trade, from the hour's `order.t2` and
+/// `tx.t2` when current, as `Scan` joins them (`Scan::attach_order`,
+/// `Scan::row`). `false` (read the blocks) when a file cannot be read: the
+/// blocks read says why. `other_rows`: rows of the token's trades of the
+/// other side, whose order the blocks read too.
+fn join(
+    dir: &Path,
+    row: &HourRow,
+    t: &Target,
+    trades: &mut [Trade],
+    other_rows: &[u32],
+) -> Result<bool> {
+    use token_history::order::RowOrder;
+    use token_history::tx::{self as txs, RowTx, TxFile, TxReader};
+    let opened = (|| -> Result<_> {
+        let tx = if t.tx {
+            TxFile::current(dir, row)?.map(TxReader::new)
+        } else {
+            None
+        };
+        let rev = chain::order_revision(&row.name, row.rows, &row.receipt);
+        let order = OrderFile::open_hour(dir, &row.name)?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+            .map(OrderReader::new);
+        Ok((order, tx))
+    })();
+    let Ok((mut order, mut tx)) = opened else {
+        return Ok(false);
+    };
+    let joined = (|| -> Result<()> {
+        if let Some(r) = order.as_mut() {
+            for &x in other_rows {
+                r.get(x)?;
+            }
+        }
+        for x in trades.iter_mut() {
+            let (o, time) = match order.as_mut() {
+                Some(r) => {
+                    let o = r.get(x.row())?;
+                    let time = r
+                        .file
+                        .block_time(x.slot)
+                        .map_or(f64::NAN, |t| t as f64 * 1000.0);
+                    (o, time)
+                }
+                None => (
+                    RowOrder::unknown(chain::flags::UNKNOWN_NOT_COVERED),
+                    f64::NAN,
+                ),
+            };
+            let ev = if x.side == SIDE_EVENT {
+                o.event_of(usize::MAX)
+            } else {
+                o.event_of(x.op as usize)
+            };
+            x.order = (o.tx, ev, time, o.flags);
+            if t.tx {
+                let rtx = match tx.as_mut() {
+                    Some(r) => r.get(x.row())?,
+                    None => RowTx::UNKNOWN,
+                };
+                x.tx = txs::op_tx(&rtx, x.line as u64, Some(x.op as usize), Some(&o));
+            }
+        }
+        Ok(())
+    })();
+    Ok(joined.is_ok())
+}
+
+/// Chunks `chunks` of `p` decoded in order (with `extended`, the v4
+/// columns too), read together [`GROUP_BYTES`] at a time (memory bounded
+/// by a group).
+fn pieces<'a>(
+    p: &'a Partial,
+    chunks: &'a [usize],
+    extended: bool,
+) -> impl Iterator<Item = Result<Piece>> + 'a {
+    let mut from = 0usize;
+    let mut group: std::vec::IntoIter<(Vec<u8>, usize)> = Vec::new().into_iter();
+    std::iter::from_fn(move || {
+        if let Some((z, i)) = group.next() {
+            return Some(p.decode(i, &z, extended));
+        }
+        if from == chunks.len() {
+            return None;
+        }
+        let (mut to, mut bytes) = (from, 0u64);
+        while to < chunks.len() && (to == from || bytes + p.chunk_len(chunks[to]) <= GROUP_BYTES) {
+            bytes += p.chunk_len(chunks[to]);
+            to += 1;
+        }
+        let g = &chunks[from..to];
+        from = to;
+        match p.raw_chunks(g) {
+            Ok(v) => {
+                group = v
+                    .into_iter()
+                    .zip(g.iter().copied())
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                group.next().map(|(z, i)| p.decode(i, &z, extended))
+            }
+            Err(e) => {
+                from = chunks.len();
+                Some(Err(e))
+            }
+        }
+    })
 }
 
 /// What one hour of a read gives, from its blocks or its derived file.
@@ -171,10 +315,22 @@ pub(crate) fn token_hour(
     blocks: &[(u32, u32)],
 ) -> Result<Option<Slim>> {
     debug_assert!(!t.wallet && mask & !(column::FAST | column::FAST_V4) == 0);
-    let need_v4 = t.events || t.order || (mask & column::FAST_V4 != 0);
+    // v4 only: its columns and events, and `market.flags` with the
+    // on-chain order (chained in that order, `Scan::finish`: a v4 file
+    // recomputes the chain bits, a v3 file holds them in provider order).
+    let need_v4 =
+        t.events || (t.order && mask & column::M_FLAGS != 0) || (mask & column::FAST_V4 != 0);
     if p.version() < derived::VERSION && need_v4 {
         return Ok(None);
     }
+    // Transactions are joined to trades only (`ReadRequest::fast`: no
+    // events, no v4 columns, no chain recomputed with them).
+    if t.tx && need_v4 {
+        return Ok(None);
+    }
+    let joins = t.order || t.tx;
+    // Rows of trades of other sides: the blocks read their order too.
+    let mut other_rows: Vec<u32> = Vec::new();
     let extended = p.version() >= derived::VERSION && (need_v4 || mask & column::M_FLAGS != 0);
     let include_events = t.events && t.accepts(SIDE_EVENT);
 
@@ -188,26 +344,13 @@ pub(crate) fn token_hour(
     // Every trade of the token in the hour is in the window (used by v3 fallback).
     let mut whole = true;
 
-    let chunks: Vec<(usize, u32)> = blocks
+    let chunk_ids: Vec<usize> = blocks
         .iter()
-        .map(|&(b, row_start)| Ok((p.chunk_of(b).context("block without chunk")?, row_start)))
+        .map(|&(b, _)| p.chunk_of(b).context("block without chunk"))
         .collect::<Result<_>>()?;
-    let chunk_ids: Vec<usize> = chunks.iter().map(|&(i, _)| i).collect();
-    p.will_need(&chunk_ids);
 
-    let default_order = (
-        chain::NO_TX,
-        chain::NO_EVENT,
-        f64::NAN,
-        chain::flags::UNKNOWN_NOT_COVERED,
-    );
-
-    for &(i, row_start) in &chunks {
-        let piece = if extended {
-            p.piece_full(i)?
-        } else {
-            p.piece(i)?
-        };
+    for (piece, &(_, row_start)) in pieces(p, &chunk_ids, extended).zip(blocks) {
+        let piece = piece?;
         if mine.is_none() {
             let mut ids: Vec<u32> = piece
                 .runs
@@ -253,7 +396,18 @@ pub(crate) fn token_hour(
                     continue;
                 }
                 let side = piece.side[j];
+                let at_row = match piece.pos[j] {
+                    NONE => NONE,
+                    pos => row_start.checked_add(pos).unwrap_or(NONE),
+                };
+                if joins && at_row == NONE {
+                    // Not joinable to the hour's rows: read the blocks.
+                    return Ok(None);
+                }
                 if !t.accepts(side) {
+                    if joins {
+                        other_rows.push(at_row);
+                    }
                     continue;
                 }
                 trades.push(Trade {
@@ -288,7 +442,8 @@ pub(crate) fn token_hour(
                     },
                     row_start,
                     pos: piece.pos[j],
-                    order: default_order,
+                    order: NO_ORDER,
+                    tx: NO_TX,
                 });
             }
         }
@@ -324,7 +479,8 @@ pub(crate) fn token_hour(
                     route_fee: e.route_fee_bits,
                     row_start,
                     pos: e.pos,
-                    order: default_order,
+                    order: NO_ORDER,
+                    tx: NO_TX,
                 });
             }
         }
@@ -350,29 +506,17 @@ pub(crate) fn token_hour(
         kept.push(x);
     }
 
-    if t.order {
-        let rev = chain::order_revision(&row.name, row.rows, &row.receipt);
-        let mut reader = OrderFile::open_hour(dir, &row.name)?
-            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
-            .map(OrderReader::new);
-        if let Some(r) = reader.as_mut() {
-            for x in &mut kept {
-                if x.pos == NONE {
-                    continue;
-                }
-                let o = r.get(x.row_start + x.pos)?;
-                let ev = if x.side == SIDE_EVENT {
-                    o.event_of(usize::MAX)
-                } else {
-                    o.event_of(x.op as usize)
-                };
-                let time = r
-                    .file
-                    .block_time(x.slot)
-                    .map_or(f64::NAN, |s| s as f64 * 1000.0);
-                x.order = (o.tx, ev, time, o.flags);
-            }
+    if joins {
+        // Not joinable to the hour's rows (an event's row unknown): read the
+        // blocks.
+        if kept.iter().any(|x| x.row() == NONE) {
+            return Ok(None);
         }
+        if !join(dir, row, t, &mut kept, &other_rows)? {
+            return Ok(None);
+        }
+    }
+    if t.order {
         // On-chain order; unknown transactions last within their slot, then provider order.
         kept.sort_by_key(|x| (x.slot, x.order.0, x.order.1, x.line, x.op));
     }
@@ -433,6 +577,7 @@ pub(crate) fn token_hour(
         names,
         skipped_times,
         with_order: t.order,
+        with_tx: t.tx,
         mask,
     }))
 }
@@ -555,6 +700,13 @@ impl Slim {
                 event_index: t.iter().map(|x| x.order.1).collect(),
                 block_time_ms: t.iter().map(|x| x.order.2).collect(),
                 flags: t.iter().map(|x| x.order.3).collect(),
+            });
+        }
+        if self.with_tx {
+            b.tx = Some(funrun_proto::columns::TxColumns {
+                id: t.iter().map(|x| x.tx.0).collect(),
+                index: t.iter().map(|x| x.tx.1).collect(),
+                flags: t.iter().map(|x| x.tx.2).collect(),
             });
         }
         b.addresses = addresses;

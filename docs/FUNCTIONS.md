@@ -334,7 +334,13 @@ rien ne change.
   `market.routeFeeBps` sont gardées déjà décodées pour chaque heure scellée
   (`signalFlags`, joint à toute lecture, ne change rien à cette règle).
   Une lecture `tokenTrades` qui ne demande **que** celles-là est servie
-  depuis elles : mêmes valeurs, beaucoup moins de travail.
+  depuis elles : mêmes valeurs, beaucoup moins de travail. Les options
+  `with*` permises :
+  - `withOrder` et `withTx` (joints aux colonnes rapides, trade par trade),
+    sans `withMarket` ni `withEvents`. `withTx` n'est servi ainsi qu'avec les
+    colonnes rapides de la première liste (pas `pool` ni les autres colonnes
+    v4) ; `withOrder` avec `market.flags` ne l'est que par un fichier v4
+    (les bits de chaîne suivent alors l'ordre réel et sont recalculés).
   - Sans `marketColumns: "listed"`, `withMarket` et `withEvents` ajoutent
     toutes les colonnes `market.*` (y compris `market.signer`,
     `market.priorityFeeRaw`, etc.), ce qui relit les blocs complets (comportement
@@ -345,12 +351,14 @@ rien ne change.
     `withOrder: true` (joint via `order.t2`) dont `columns` ne cite que les
     colonnes rapides ci-dessus est servie depuis les fichiers pré-décodés
     (y compris sur des fenêtres qui coupent une heure : les bits de chaîne de
-    `market.flags` sont recalculés exactement). Les autres colonnes (`price`,
-    `receivedMs`, prix du fournisseur, `market.holderRewardsBps`,
-    `market.creatorFeeRecipient`, `market.signer`, `market.priorityFeeRaw`),
-    `withSignatures` et `withTx` se lisent depuis les blocs. Le prix
-    d'exécution est `quoteAmount[i] / tokenAmount[i]` (exact depuis
-    `quoteRaw` et `tokenRaw`) ; `price` est le prix donné par le fournisseur.
+    `market.flags` sont recalculés exactement).
+
+  Les autres colonnes (`price`, `receivedMs`, prix du fournisseur,
+  `market.holderRewardsBps`, `market.creatorFeeRecipient`, `market.signer`,
+  `market.priorityFeeRaw`), `withSignatures`, et `withTx` avec `withMarket`,
+  `withEvents` ou une colonne v4 se lisent depuis les blocs. Le prix
+  d'exécution est `quoteAmount[i] / tokenAmount[i]` (exact depuis
+  `quoteRaw` et `tokenRaw`) ; `price` est le prix donné par le fournisseur.
 - `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien
   d'autre de `market`. Sur un ancien fichier pré-décodé v3 en attente de
   reconstruction, une fenêtre qui coupe les trades d'un token dans une heure
