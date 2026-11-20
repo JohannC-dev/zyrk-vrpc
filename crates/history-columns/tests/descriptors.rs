@@ -105,6 +105,7 @@ fn many_scopes_read_cold_in_turn_under_a_low_open_file_limit() -> Result<()> {
         read_ahead: None,
         wallet_days: false,
         derived_reads: true,
+        compute_blocks: true,
     });
     let window = |m: &str| {
         request(

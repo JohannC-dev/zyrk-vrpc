@@ -47,6 +47,51 @@ fn pressure() -> Value {
     json!(avg10)
 }
 
+/// `read_bytes` and `rchar` of `/proc/self/io`: bytes this process made the
+/// disk read (page cache misses), and bytes it asked for.
+fn proc_io() -> (u64, u64) {
+    let t = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let get = |k: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (get("read_bytes:"), get("rchar:"))
+}
+
+/// SHA-256 of everything a call returns but its timings: each result's
+/// rows (JSON lines), length, skipped, completeness, coverage and counts.
+fn digest(r: &[pc::ComputeResult]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for x in r {
+        let mut rows = Vec::new();
+        x.jsonl(0, usize::MAX, &mut rows);
+        h.update(&rows);
+        let s = &x.stats;
+        h.update(
+            json!([
+                x.length,
+                x.skipped,
+                x.complete,
+                x.coverage,
+                x.keys,
+                x.measures,
+                s.hours,
+                s.derived_hours,
+                s.sealed_hours,
+                s.open_hours,
+                s.passes,
+                s.trades,
+                s.groups
+            ])
+            .to_string(),
+        );
+    }
+    format!("{:x}", h.finalize())
+}
+
 fn process_cpu_ms() -> f64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: plain call into a local.
@@ -264,6 +309,7 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
         drop_cache(dir)?;
     }
     let before = pressure();
+    let io0 = proc_io();
     let (p0, t0) = (process_cpu_ms(), Instant::now());
     let reader = ColumnsReader::open(dir, Live::Off)?;
     let out = if reference_way {
@@ -303,11 +349,12 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
         json!({"way": "compute", "rows": r.iter().map(|r| r.length).collect::<Vec<_>>(), "stats": r[0].stats,
-            "call_cpu_s": cpu as f64 / 1e9, "first_rows": first})
+            "call_cpu_s": cpu as f64 / 1e9, "first_rows": first, "digest": digest(&r)})
     };
     println!(
         "{}",
         json!({"result": out, "process_cpu_s": (process_cpu_ms() - p0) / 1e3, "wall_s": t0.elapsed().as_secs_f64(),
+            "disk_read_bytes": proc_io().0 - io0.0, "read_call_bytes": proc_io().1 - io0.1,
             "threads": threads, "cpu_pressure_avg10_before": before, "cpu_pressure_avg10_after": pressure(),
             "peak_estimate_mib": history_columns::compute::PEAK_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
             "max_rss_mib": max_rss_mib()})

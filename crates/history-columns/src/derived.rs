@@ -1090,11 +1090,33 @@ fn footer(b: &[u8]) -> Result<Footer> {
     })
 }
 
-/// A derived file read whole (one hour: about 10 MB on a real hour).
+/// [`DerivedHour::open_blocks`] reads a file whole when the chunks wanted
+/// are more than this many tenths of the chunks' bytes.
+const WHOLE_TENTHS: u64 = 7;
+
+/// Hours [`DerivedHour::open_blocks`] opened since the process started.
+pub static OPENED_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A derived file read whole (one hour: about 10 MB on a real hour), or
+/// only the parts a call needs ([`DerivedHour::open_blocks`]).
 pub struct DerivedHour {
+    /// The file's bytes from offset `base` on.
     data: Vec<u8>,
+    base: u64,
     f: Footer,
     table: Vec<ChunkLoc>,
+    /// Opened for some blocks only: what was read of the chunks and keys.
+    part: Option<Part>,
+}
+
+/// What [`DerivedHour::open_blocks`] read besides the file's tail.
+struct Part {
+    /// Each chunk compressed (its CRC checked), when read.
+    chunks: Vec<Option<Vec<u8>>>,
+    /// Each page of keys ([`PAGE`] bytes), when read.
+    pages: Vec<Option<Vec<u8>>>,
+    /// The keys stored as text.
+    texts: Vec<Key>,
 }
 
 fn read_all(file: &File) -> std::io::Result<Vec<u8>> {
@@ -1102,6 +1124,119 @@ fn read_all(file: &File) -> std::io::Result<Vec<u8>> {
     let mut data = vec![0u8; len as usize];
     token_history::pread::read_exact_at(file, &mut data, 0)?;
     Ok(data)
+}
+
+/// Turns the kernel's readahead off for `file`: its readers read exactly
+/// the ranges they need (and announce them, `will_need`), so a cold read of
+/// a few chunks or pages reads nothing around them.
+fn no_readahead(file: &File) {
+    // SAFETY: valid descriptor; advice only.
+    unsafe {
+        libc::posix_fadvise(
+            std::os::unix::io::AsRawFd::as_raw_fd(file),
+            0,
+            0,
+            libc::POSIX_FADV_RANDOM,
+        )
+    };
+}
+
+/// An `anyhow` error of reading a file, as what it says of the file.
+fn unusable(e: anyhow::Error) -> Unusable {
+    match e.downcast::<Unusable>() {
+        Ok(u) => u,
+        Err(e) => Unusable::Corrupt(format!("{e:#}")),
+    }
+}
+
+/// The chunk table (zstd), offsets from the file's start.
+fn parse_table(z: &[u8], f: &Footer) -> Result<Vec<ChunkLoc>> {
+    let t = zstd::bulk::decompress(z, (f.chunks as usize) * 48 + 64)?;
+    let mut c = Cur(&t);
+    let mut chunks = Vec::with_capacity(f.chunks as usize);
+    let mut offset = 0u64;
+    for _ in 0..f.chunks {
+        let block = u32::try_from(c.uint()?)?;
+        let length = u32::try_from(c.uint()?)?;
+        let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
+        let trades = u32::try_from(c.uint()?)?;
+        let runs = u32::try_from(c.uint()?)?;
+        let t_min = unzz(c.uint()?);
+        let t_max = unzz(c.uint()?);
+        chunks.push(ChunkLoc {
+            block,
+            offset,
+            length,
+            crc,
+            trades,
+            runs,
+            t_min,
+            t_max,
+        });
+        offset += length as u64;
+    }
+    ensure!(c.done() && offset == f.dict_off, "chunk table");
+    Ok(chunks)
+}
+
+/// The key ids a decompressed chunk names: its mints, quotes and, with
+/// `traders`, traders (as [`decode_piece`] reads them).
+fn chunk_ids(raw: &[u8], traders: bool, out: &mut Vec<u32>) -> Result<()> {
+    let mut cur = Cur(raw);
+    let nruns = cur.uint()? as usize;
+    ensure!(nruns <= raw.len(), "runs");
+    for _ in 0..nruns {
+        out.push(u32::try_from(cur.uint()?)?);
+        cur.uint()?;
+        let ns = cur.uint()? as usize;
+        ensure!(ns <= raw.len(), "rejected count");
+        for _ in 0..ns {
+            cur.uint()?;
+        }
+    }
+    let mut s: Vec<Cur> = (0..STREAMS).map(|_| cur.stream()).collect::<Result<_>>()?;
+    while !s[2].done() {
+        out.push(u32::try_from(s[2].uint()?)?);
+    }
+    if traders {
+        while !s[9].done() {
+            let v = s[9].uint()?;
+            if v > 0 {
+                out.push(u32::try_from(v - 1)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads `ranges` (offset, length) of `file`: announced first when there
+/// are several (a cold read waits on the disk once for all), then read.
+fn read_ranges(file: &File, ranges: &[(u64, u64)]) -> std::io::Result<Vec<Vec<u8>>> {
+    if ranges.len() > 1 {
+        for &(off, n) in ranges {
+            token_history::pread::will_need(file, off, n);
+        }
+    }
+    ranges
+        .iter()
+        .map(|&(off, n)| {
+            let mut b = vec![0u8; n as usize];
+            token_history::pread::read_exact_at(file, &mut b, off)?;
+            Ok(b)
+        })
+        .collect()
+}
+
+/// Runs of consecutive indexes of sorted, unique `ids`.
+fn runs_of(ids: impl IntoIterator<Item = usize>) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for i in ids {
+        match runs.last_mut() {
+            Some(r) if r.end == i => r.end = i + 1,
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs
 }
 
 impl DerivedHour {
@@ -1114,9 +1249,149 @@ impl DerivedHour {
             Err(e) => return Err(Unusable::Unreadable(e.to_string())),
         };
         let data = read_all(&file).map_err(|e| Unusable::Corrupt(e.to_string()))?;
-        Self::parse(data).map_err(|e| match e.downcast::<Unusable>() {
-            Ok(u) => u,
-            Err(e) => Unusable::Corrupt(format!("{e:#}")),
+        Self::parse(data).map_err(unusable)
+    }
+
+    /// [`DerivedHour::open`] for a call whose plans can count only trades
+    /// of blocks `blocks` (and read traders only with `traders`): reads the
+    /// chunks of those blocks ([`DerivedHour::has`]) and the pages of keys
+    /// they name, not the rest. What it reads is checked as a partial read
+    /// checks it ([`Partial`]: the table, the texts, each chunk and page
+    /// read against its CRC, the creates against theirs) before any of it
+    /// is used; the keys not read are left unknown ([`Keys::index_known`]),
+    /// none of them is an id a chunk read names.
+    pub fn open_blocks(
+        dir: &Path,
+        name: &str,
+        blocks: &std::collections::BTreeSet<u32>,
+        traders: bool,
+    ) -> Result<DerivedHour, Unusable> {
+        let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+        let io = |e: std::io::Error| Unusable::Corrupt(e.to_string());
+        let (file, len, f) = tail(dir, name)?;
+        no_readahead(&file);
+        let end = len - FOOTER as u64;
+        let keys_end = f
+            .dict_off
+            .checked_add(f.nbin as u64 * 32)
+            .ok_or_else(|| Unusable::Corrupt("keys".into()))?;
+        let nc = checks_len(f.nbin);
+        let ((tx, tl), (ta, tal), (ca, cl)) = (f.texts, f.table, f.creates);
+        if keys_end + nc != tx
+            || tx + tl as u64 != ta
+            || ta + tal as u64 != ca
+            || ca + cl as u64 != end
+        {
+            return Err(Unusable::Corrupt("sections".into()));
+        }
+        // Checks, texts, table, creates and footer: one read.
+        let mut data = vec![0u8; (len - keys_end) as usize];
+        token_history::pread::read_exact_at(&file, &mut data, keys_end).map_err(io)?;
+        let sect = |off: u64, n: u32| {
+            &data[(off - keys_end) as usize..(off - keys_end) as usize + n as usize]
+        };
+        let checks = &data[..nc as usize];
+        let u32_at = |i: usize| u32::from_le_bytes(checks[i * 4..i * 4 + 4].try_into().unwrap());
+        if crc32fast::hash(sect(ta, tal)) != u32_at(0) {
+            return Err(Unusable::Corrupt("table CRC".into()));
+        }
+        if crc32fast::hash(sect(tx, tl)) != u32_at(1) {
+            return Err(Unusable::Corrupt("texts CRC".into()));
+        }
+        if crc32fast::hash(sect(ca, cl)) != f.creates_crc {
+            return Err(Unusable::Corrupt("creates CRC".into()));
+        }
+        let table = parse_table(sect(ta, tal), &f).map_err(corrupt)?;
+        let texts = (|| -> Result<Vec<Key>> {
+            let mut c = Cur(sect(tx, tl));
+            let n = c.uint()?;
+            let mut texts = Vec::new();
+            for _ in 0..n {
+                texts.push(take_key(&mut c)?);
+            }
+            ensure!(c.done(), "texts");
+            Ok(texts)
+        })()
+        .map_err(corrupt)?;
+        // The chunks of the blocks, then the keys they name.
+        let wanted = runs_of(
+            table
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| blocks.contains(&c.block))
+                .map(|(i, _)| i),
+        );
+        let spans: Vec<(u64, u64)> = wanted
+            .iter()
+            .map(|r| {
+                let (a, b) = (&table[r.start], &table[r.end - 1]);
+                (a.offset, b.offset + b.length as u64 - a.offset)
+            })
+            .collect();
+        // Most of the chunks wanted: read whole (the keys too, most pages
+        // then named), as `open` does.
+        if spans.iter().map(|s| s.1).sum::<u64>() * 10 > f.dict_off * WHOLE_TENTHS {
+            return Self::open(dir, name);
+        }
+        let read = read_ranges(&file, &spans).map_err(io)?;
+        let mut chunks: Vec<Option<Vec<u8>>> = vec![None; table.len()];
+        let mut ids = Vec::new();
+        for (r, (b, &(off, _))) in wanted.iter().zip(read.iter().zip(&spans)) {
+            for i in r.clone() {
+                let c = &table[i];
+                let at = (c.offset - off) as usize;
+                let z = &b[at..at + c.length as usize];
+                if crc32fast::hash(z) != c.crc {
+                    return Err(Unusable::Corrupt(format!("chunk {i} CRC")));
+                }
+                let raw = zstd::bulk::decompress(z, MAX_CHUNK).map_err(|e| corrupt(e.into()))?;
+                chunk_ids(&raw, traders, &mut ids).map_err(corrupt)?;
+                // Held compressed (as a whole read holds its file): the
+                // memory of an hour stays under its file's size.
+                chunks[i] = Some(z.to_vec());
+            }
+        }
+        let nbin = f.nbin as usize;
+        let npages = (nbin * 32).div_ceil(PAGE);
+        let mut want_pages: Vec<usize> = ids
+            .iter()
+            .filter(|&&id| (id as usize) < nbin)
+            .map(|&id| id as usize * 32 / PAGE)
+            .collect();
+        want_pages.sort_unstable();
+        want_pages.dedup();
+        let page_runs = runs_of(want_pages);
+        let spans: Vec<(u64, u64)> = page_runs
+            .iter()
+            .map(|r| {
+                let a = r.start * PAGE;
+                let b = (r.end * PAGE).min(nbin * 32);
+                (f.dict_off + a as u64, (b - a) as u64)
+            })
+            .collect();
+        let read = read_ranges(&file, &spans).map_err(io)?;
+        let mut pages: Vec<Option<Vec<u8>>> = vec![None; npages];
+        for (r, b) in page_runs.iter().zip(read) {
+            for p in r.clone() {
+                let at = (p - r.start) * PAGE;
+                let page = &b[at..(at + PAGE).min(b.len())];
+                if crc32fast::hash(page) != u32_at(2 + p) {
+                    return Err(Unusable::Corrupt(format!("keys page {p} CRC")));
+                }
+                pages[p] = Some(page.to_vec());
+            }
+        }
+        OPENED_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(DerivedHour {
+            data,
+            base: keys_end,
+            f,
+            table,
+            part: Some(Part {
+                chunks,
+                pages,
+                texts,
+            }),
         })
     }
 
@@ -1163,31 +1438,7 @@ impl DerivedHour {
         h.update(&data[dict.start..creates.end]);
         h.update(&fb[..FOOTER - 4]);
         ensure!(h.finalize().to_le_bytes() == fb[FOOTER - 4..], "footer CRC");
-        let t = zstd::bulk::decompress(&data[table], (f.chunks as usize) * 48 + 64)?;
-        let mut c = Cur(&t);
-        let mut chunks = Vec::with_capacity(f.chunks as usize);
-        let mut offset = 0u64;
-        for _ in 0..f.chunks {
-            let block = u32::try_from(c.uint()?)?;
-            let length = u32::try_from(c.uint()?)?;
-            let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
-            let trades = u32::try_from(c.uint()?)?;
-            let runs = u32::try_from(c.uint()?)?;
-            let t_min = unzz(c.uint()?);
-            let t_max = unzz(c.uint()?);
-            chunks.push(ChunkLoc {
-                block,
-                offset,
-                length,
-                crc,
-                trades,
-                runs,
-                t_min,
-                t_max,
-            });
-            offset += length as u64;
-        }
-        ensure!(c.done() && offset == f.dict_off, "chunk table");
+        let chunks = parse_table(&data[table], &f)?;
         // Every chunk checked now: a corrupt one makes the hour fall back
         // before any of its trades is counted.
         for (i, c) in chunks.iter().enumerate() {
@@ -1196,8 +1447,10 @@ impl DerivedHour {
         }
         Ok(DerivedHour {
             data,
+            base: 0,
             f,
             table: chunks,
+            part: None,
         })
     }
 
@@ -1222,20 +1475,62 @@ impl DerivedHour {
     pub fn chunks(&self) -> usize {
         self.table.len()
     }
+    /// Bytes held: the file, or what was read of it.
     pub fn bytes(&self) -> usize {
         self.data.len()
+            + self.part.as_ref().map_or(0, |p| {
+                p.chunks
+                    .iter()
+                    .chain(&p.pages)
+                    .flatten()
+                    .map(Vec::len)
+                    .sum()
+            })
+    }
+    /// Whether chunk `i` was read (every chunk of a file read whole).
+    pub fn has(&self, i: usize) -> bool {
+        self.part
+            .as_ref()
+            .is_none_or(|p| p.chunks.get(i).is_some_and(Option::is_some))
+    }
+    /// The bytes of the file at `off..off + len` (read).
+    fn at(&self, off: u64, len: u64) -> &[u8] {
+        &self.data[(off - self.base) as usize..(off + len - self.base) as usize]
     }
 
-    /// The hour's addresses, ids as the chunks store them.
+    /// The hour's addresses, ids as the chunks store them. Opened for some
+    /// blocks: the keys of the pages not read are unknown (an id holds a
+    /// placeholder that [`Keys::get`] never answers).
     pub(crate) fn keys(&self) -> Result<Keys> {
         let mut keys = Keys::default();
-        let d = &self.data
-            [self.f.dict_off as usize..(self.f.dict_off + self.f.nbin as u64 * 32) as usize];
+        if let Some(part) = &self.part {
+            let nbin = self.f.nbin as usize;
+            let mut known = Vec::with_capacity(nbin + part.texts.len());
+            for id in 0..nbin {
+                let (p, o) = (id * 32 / PAGE, id * 32 % PAGE);
+                match &part.pages[p] {
+                    Some(b) => {
+                        keys.push_unique(Key::Bin(b[o..o + 32].try_into().unwrap()));
+                        known.push(true);
+                    }
+                    None => {
+                        keys.push_unique(Key::Text(Box::default()));
+                        known.push(false);
+                    }
+                }
+            }
+            for k in &part.texts {
+                keys.push_unique(k.clone());
+                known.push(true);
+            }
+            keys.index_known(&known);
+            return Ok(keys);
+        }
+        let d = self.at(self.f.dict_off, self.f.nbin as u64 * 32);
         for k in d.chunks_exact(32) {
             keys.push_unique(Key::Bin(k.try_into().unwrap()));
         }
-        let t =
-            &self.data[self.f.texts.0 as usize..(self.f.texts.0 + self.f.texts.1 as u64) as usize];
+        let t = self.at(self.f.texts.0, self.f.texts.1 as u64);
         let mut c = Cur(t);
         let n = c.uint()?;
         for _ in 0..n {
@@ -1249,15 +1544,12 @@ impl DerivedHour {
     /// The hour's creations, addresses interned in `keys`.
     pub(crate) fn creates(&self, keys: &mut Keys) -> Result<Vec<Create>> {
         let (off, len) = self.f.creates;
-        creates(
-            &self.data[off as usize..(off + len as u64) as usize],
-            &self.f,
-            keys,
-        )
+        creates(self.at(off, len as u64), &self.f, keys)
     }
 
     /// Chunk `i` (block `i` of the hour), checked against its CRC (base
-    /// columns only; `ctx.compute` does not need v4 extended columns).
+    /// columns only; `ctx.compute` does not need v4 extended columns; an
+    /// error when it was not read: [`DerivedHour::has`]).
     pub(crate) fn piece(&self, i: usize, keys: &Keys) -> Result<Piece> {
         self.piece_mode(i, keys, false)
     }
@@ -1269,16 +1561,17 @@ impl DerivedHour {
 
     fn piece_mode(&self, i: usize, keys: &Keys, extended: bool) -> Result<Piece> {
         let c = self.table.get(i).context("chunk")?;
-        let z = &self.data[c.offset as usize..(c.offset + c.length as u64) as usize];
+        let base = self.f.hour * HOUR_MS;
+        let z = match &self.part {
+            None => self.at(c.offset, c.length as u64),
+            Some(p) => p
+                .chunks
+                .get(i)
+                .and_then(Option::as_deref)
+                .context("chunk not read")?,
+        };
         let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
-        decode_piece(
-            &raw,
-            c,
-            self.f.hour * HOUR_MS,
-            keys.len() as u64,
-            self.f.version,
-            extended,
-        )
+        decode_piece(&raw, c, base, keys.len() as u64, self.f.version, extended)
     }
 }
 
@@ -1388,6 +1681,7 @@ impl Partial {
         let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
         let (file, len, f) = tail(dir, &files.name)?;
         check_footer(&f, files, seal)?;
+        no_readahead(&file);
         let keys_end = f
             .dict_off
             .checked_add(f.nbin as u64 * 32)

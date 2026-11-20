@@ -449,7 +449,7 @@ impl Creations {
             .sum::<u64>()
     }
     /// The first creation of `mint` in window `w`.
-    fn first_in(&self, mint: &Key, w: Window) -> Option<&Creation> {
+    pub(crate) fn first_in(&self, mint: &Key, w: Window) -> Option<&Creation> {
         self.by_mint.get(mint)?.iter().find(|c| w.contains(c.time))
     }
 }

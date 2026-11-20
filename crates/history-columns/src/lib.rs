@@ -356,6 +356,11 @@ pub struct ReadOptions {
     /// reads each sealed hour from its derived file when current
     /// (`crate::slim`), else from its blocks. `TOKEN_HISTORY_DERIVED_READS=off`.
     pub derived_reads: bool,
+    /// `ctx.compute` over hours, when its plans can count the trades of a
+    /// few known mints only (`tokens`, `created`): reads of each hour's
+    /// derived file only the chunks of the blocks their postings name.
+    /// `TOKEN_HISTORY_COMPUTE_BLOCKS=off`.
+    pub compute_blocks: bool,
 }
 
 impl Default for ReadOptions {
@@ -366,6 +371,7 @@ impl Default for ReadOptions {
             read_ahead: Some(ReadAhead::default()),
             wallet_days: true,
             derived_reads: true,
+            compute_blocks: true,
         }
     }
 }
@@ -397,6 +403,7 @@ impl ReadOptions {
                 .then_some(read_ahead),
             wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
             derived_reads: !off("TOKEN_HISTORY_DERIVED_READS"),
+            compute_blocks: !off("TOKEN_HISTORY_COMPUTE_BLOCKS"),
         }
     }
 }
