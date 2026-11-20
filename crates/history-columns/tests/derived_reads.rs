@@ -886,6 +886,18 @@ fn rich_rows(hour: i64, journal: bool) -> Vec<Value> {
         r["recipients"] = json!({ wallet(1): { "amount": n("0.123456789") } });
         push(&mut v, r);
     }
+    // A distribution paid in the token itself: its quote is the token
+    // (address 0 of the batch, not a second entry).
+    {
+        let mut r = row(&m2, hour * H + 45 * MIN, 0, SOL_MINT, &[]);
+        r["action"] = "distributeFees".into();
+        r["type"] = "holders".into();
+        r["feeMint"] = m2.clone().into();
+        r["pool"] = "pump-amm".into();
+        r["poolId"] = p_amm2.clone().into();
+        r["recipients"] = json!({ wallet(2): { "amount": n("12.5") } });
+        push(&mut v, r);
+    }
     v
 }
 

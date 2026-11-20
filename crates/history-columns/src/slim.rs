@@ -112,6 +112,9 @@ impl ChainEntry for Trade {
 /// A token's sealed hour read from its derived file.
 pub(crate) struct Slim {
     mint: String,
+    /// The mint's id in the hour: address 0 of the batch, whatever column
+    /// names it (a fee distribution paid in the token quotes it).
+    mint_id: Option<u32>,
     trades: Vec<Trade>,
     /// Addresses of the pool, trader and quote ids.
     names: HashMap<u32, String>,
@@ -425,6 +428,7 @@ pub(crate) fn token_hour(
         .collect();
     Ok(Some(Slim {
         mint: t.key.to_owned(),
+        mint_id: mine,
         trades: kept,
         names,
         skipped_times,
@@ -441,7 +445,7 @@ impl Slim {
         let n = self.trades.len();
         let has = |bit: u64| self.mask & bit != 0;
         let mut addresses = vec![self.mint];
-        let mut index: HashMap<u32, u32> = HashMap::new();
+        let mut index: HashMap<u32, u32> = self.mint_id.map(|m| (m, 0)).into_iter().collect();
         let mut at = |id: u32, addresses: &mut Vec<String>| -> u32 {
             *index.entry(id).or_insert_with(|| {
                 addresses.push(self.names[&id].clone());

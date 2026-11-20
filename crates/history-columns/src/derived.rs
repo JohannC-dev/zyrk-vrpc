@@ -638,6 +638,8 @@ fn encode_events_separate(events: &[EventRow], ids: &[u32], base: i64) -> Vec<u8
 fn decode_events_separate(bytes: &[u8], base: i64, nkeys: u64) -> Result<Vec<EventRow>> {
     let mut c = Cur(bytes);
     let n = c.uint()? as usize;
+    // Each event takes at least a byte of each stream.
+    ensure!(n <= bytes.len(), "events count");
     if n == 0 {
         ensure!(c.done(), "events trailing");
         return Ok(Vec::new());
