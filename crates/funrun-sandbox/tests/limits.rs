@@ -277,6 +277,34 @@ fn read_time_limit_stops_the_execution() {
     assert_eq!(ran.ok(), &json!(1));
 }
 
+/// A `tokenTradesMany` read stops between its token reads once the read
+/// time is used up: not after every token's first read (64 here, 1.3 s).
+#[test]
+fn read_time_limit_stops_a_many_tokens_read_between_its_reads() {
+    let since = H0 * 3_600_000;
+    let mut fake = slow_sandbox(
+        &format!(
+            r#"many: async (ctx) => {{
+                const tokens = Array.from({{ length: 64 }}, (_, i) => "Nope" + i);
+                let n = 0;
+                for await (const b of ctx.data.tokenTradesMany({{ tokens, sinceMs: {since}, untilMs: {} }})) n++;
+                return n;
+            }}"#,
+            since + 4 * 3_600_000
+        ),
+        20,
+    );
+    let limits = ExecLimits {
+        read_ms: 200,
+        ..small_limits()
+    };
+    let started = Instant::now();
+    let ran = fake.run_limited("p", "many", json!({}), limits);
+    assert_limit(&ran, "read_time_limit");
+    assert!(ran.usage.read_ms < 500.0, "{:?}", ran.usage);
+    assert!(started.elapsed().as_millis() < 1_000);
+}
+
 /// A reader that waits `wait` per call without spending CPU, like a cold
 /// read of a busy disk (or the read queue).
 struct WaitingHistory {

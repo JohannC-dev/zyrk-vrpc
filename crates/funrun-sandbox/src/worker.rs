@@ -4,7 +4,7 @@
 //! retains much is replaced after its execution (`crate::headroom`), its
 //! bootstrap and bundle compiled at once from the bundle's code cache.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +25,7 @@ use crate::engine::{BufferBudget, buffer_allocator};
 use crate::frame::Outbox;
 use crate::headroom::{Headroom, SandboxStats, Slot, TrimBackoff, process_rss};
 use crate::natives;
+use crate::tiering::{AdaptiveSafe, Ended, ExecBounds, Sample, TierMode};
 use crate::watchdog::{
     Limits, ReadClock, Running, Squeeze, StopReason, Watchdog, clock_ns, current_thread_clock,
 };
@@ -33,6 +34,9 @@ use crate::watchdog::{
 pub const MAX_INVOKE_DEPTH: u32 = 32;
 /// Compiled bundles kept per isolate.
 const MAX_SCRIPTS: usize = 64;
+/// Safe copies of bundles kept per isolate (`crate::tiering`), apart: they
+/// never push out a Normal one.
+const MAX_SAFE_SCRIPTS: usize = 16;
 /// Validation of a bundle at `Load` (top-level code only), as v1.
 pub const LOAD_CPU_MS: u64 = 1_500;
 /// Largest JSON program declaration (`describe()`) accepted at `Load`, as
@@ -165,6 +169,8 @@ pub struct Shared {
     pub headroom: Arc<Headroom>,
     /// [`crate::SandboxConfig::code_cache`].
     pub code_cache: bool,
+    /// [`crate::SandboxConfig::tiering`]: Normal or Safe per execution.
+    pub tiering: Arc<AdaptiveSafe>,
 }
 
 /// Runs a worker until `Stop` or until its channel closes.
@@ -200,6 +206,13 @@ pub fn worker_loop(
                     .send(crate::server::Event::Worker(WorkerEvent::Finished {
                         worker: index,
                     }));
+                // After `Finished` (a copy compiles in about a millisecond):
+                // the next execution waits for it here, on this isolate,
+                // rather than going to another one (whose heap would add to
+                // the account's memory). Unbilled: its clock starts later.
+                if let Some(e) = engine.as_mut() {
+                    e.sync_safe_copy(&bundle, &shared.tiering);
+                }
             }
             WorkerMsg::Load(bundle, limits) => {
                 let result = load_bundle(&mut engine, &shared, &slot, &tx, &bundle, &limits);
@@ -304,7 +317,7 @@ fn recycle_engine(engine: &mut Option<Engine>, shared: &Shared, slot: &Arc<Slot>
     let heap_bytes = old.heap_bytes;
     drop(old);
     let mut fresh = Engine::new(heap_bytes, slot, shared);
-    fresh.prewarm(bundle);
+    fresh.prewarm(bundle, shared.tiering.uses_safe(&bundle.hash));
     *engine = Some(fresh);
     stats.recycles.fetch_add(1, Ordering::Relaxed);
     stats
@@ -424,10 +437,93 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         .max(current)
 }
 
+/// Compiled bundles of an isolate, by hash and mode: Safe executions
+/// (`crate::tiering`) run their own copy of the bundle (its own functions,
+/// type feedback and tiering decisions), so that Normal executions of the
+/// same isolate never change how a Safe one runs, nor the reverse.
+type Scripts = ScriptCache<v8::Global<v8::UnboundScript>>;
+
+/// Compiled bundles by hash and mode, bounded per mode: over
+/// [`MAX_SCRIPTS`] Normal ones everything is dropped (as before Safe
+/// copies existed), over [`MAX_SAFE_SCRIPTS`] Safe copies the least
+/// recently used one.
+struct ScriptCache<T> {
+    map: HashMap<(String, TierMode), T>,
+    /// Hashes of the Safe copies, least recently used first.
+    safe_order: VecDeque<String>,
+}
+
+impl<T> ScriptCache<T> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            safe_order: VecDeque::new(),
+        }
+    }
+
+    /// A Safe copy used now.
+    fn touch(&mut self, hash: &str, mode: TierMode) {
+        if mode == TierMode::Safe
+            && let Some(i) = self.safe_order.iter().position(|h| h == hash)
+            && let Some(h) = self.safe_order.remove(i)
+        {
+            self.safe_order.push_back(h);
+        }
+    }
+
+    fn full(&self, mode: TierMode) -> bool {
+        self.count(mode)
+            >= match mode {
+                TierMode::Normal => MAX_SCRIPTS,
+                TierMode::Safe => MAX_SAFE_SCRIPTS,
+            }
+    }
+
+    fn get(&self, hash: &str, mode: TierMode) -> Option<&T> {
+        self.map.get(&(hash.to_string(), mode))
+    }
+
+    fn contains(&self, hash: &str, mode: TierMode) -> bool {
+        self.get(hash, mode).is_some()
+    }
+
+    fn count(&self, mode: TierMode) -> usize {
+        self.map.keys().filter(|k| k.1 == mode).count()
+    }
+
+    fn insert(&mut self, hash: String, mode: TierMode, value: T) {
+        if !self.contains(&hash, mode) && self.full(mode) {
+            match mode {
+                TierMode::Normal => {
+                    self.map.clear();
+                    self.safe_order.clear();
+                }
+                TierMode::Safe => {
+                    if let Some(oldest) = self.safe_order.pop_front() {
+                        self.map.remove(&(oldest, TierMode::Safe));
+                    }
+                }
+            }
+        }
+        if mode == TierMode::Safe {
+            self.safe_order.retain(|h| *h != hash);
+            self.safe_order.push_back(hash.clone());
+        }
+        self.map.insert((hash, mode), value);
+    }
+
+    fn remove(&mut self, hash: &str, mode: TierMode) -> bool {
+        if mode == TierMode::Safe {
+            self.safe_order.retain(|h| h != hash);
+        }
+        self.map.remove(&(hash.to_string(), mode)).is_some()
+    }
+}
+
 /// Field order matters: handles are dropped before the isolate, the isolate
 /// before the guard its callback points to.
 struct Engine {
-    scripts: HashMap<String, v8::Global<v8::UnboundScript>>,
+    scripts: Scripts,
     bootstrap: Option<v8::Global<v8::UnboundScript>>,
     isolate: v8::OwnedIsolate,
     guard: Box<HeapGuard>,
@@ -438,6 +534,11 @@ struct Engine {
     /// Compile bundles from their code cache.
     code_cache: bool,
     stats: Arc<SandboxStats>,
+    /// Priority the isolate has now (`crate::tiering`); a new isolate is
+    /// Normal (V8's default).
+    mode: TierMode,
+    /// The current execution compiled the bundle (no learning sample).
+    compiled: bool,
 }
 
 impl Drop for Engine {
@@ -469,7 +570,7 @@ impl Engine {
         isolate.add_gc_epilogue_callback(after_gc, data, v8::GCType::kGCTypeAll);
         slot.set_budget(Some(budget.clone()));
         let mut engine = Self {
-            scripts: HashMap::new(),
+            scripts: ScriptCache::new(),
             bootstrap: None,
             isolate,
             guard,
@@ -478,6 +579,8 @@ impl Engine {
             runs_above: 0,
             code_cache: shared.code_cache,
             stats: shared.headroom.stats.clone(),
+            mode: TierMode::Normal,
+            compiled: false,
         };
         engine.guard.reset(&mut engine.isolate);
         engine
@@ -499,8 +602,19 @@ impl Engine {
 
     /// A new isolate, before its first execution: the bootstrap and
     /// `bundle` compiled (the bundle from its code cache) in a scratch
-    /// context, so the next execution starts as on a kept isolate.
-    fn prewarm(&mut self, bundle: &Bundle) {
+    /// context, so the next execution starts as on a kept isolate; its
+    /// Safe copy too with `safe`.
+    fn prewarm(&mut self, bundle: &Bundle, safe: bool) {
+        let modes: &[TierMode] = if safe {
+            &[TierMode::Normal, TierMode::Safe]
+        } else {
+            &[TierMode::Normal]
+        };
+        self.prewarm_modes(bundle, modes);
+    }
+
+    /// [`Self::prewarm`] of the copies `modes`.
+    fn prewarm_modes(&mut self, bundle: &Bundle, modes: &[TierMode]) {
         let Engine {
             scripts,
             bootstrap,
@@ -517,8 +631,35 @@ impl Engine {
         {
             *bootstrap = Some(v8::Global::new(scope, script));
         }
-        if !scripts.contains_key(&bundle.hash) {
-            compile_bundle(scope, scripts, bundle, *code_cache, stats);
+        for &mode in modes {
+            if !scripts.contains(&bundle.hash, mode) {
+                compile_bundle(scope, scripts, bundle, *code_cache, stats, mode);
+            }
+        }
+    }
+
+    /// After an execution of `bundle` (unbilled): its Safe copy compiled
+    /// when a key of the bundle runs Safe or is ready to probe, dropped when
+    /// none does. The Normal copy is always kept.
+    fn sync_safe_copy(&mut self, bundle: &Bundle, tiering: &AdaptiveSafe) {
+        if !tiering.enabled() {
+            return;
+        }
+        let wanted = tiering.uses_safe(&bundle.hash);
+        let compiled = self.scripts.contains(&bundle.hash, TierMode::Safe);
+        // A full Safe cache gives room only to a bundle decided Safe (not to
+        // one still learning: it would push out a copy in use).
+        if wanted
+            && !compiled
+            && (!self.scripts.full(TierMode::Safe) || tiering.decided_safe(&bundle.hash))
+        {
+            self.prewarm(bundle, true);
+            tiering
+                .stats
+                .safe_copies_compiled
+                .fetch_add(1, Ordering::Relaxed);
+        } else if !wanted && compiled {
+            self.scripts.remove(&bundle.hash, TierMode::Safe);
         }
     }
 
@@ -530,7 +671,7 @@ impl Engine {
         if bundle.refreshed.load(Ordering::Relaxed) {
             return;
         }
-        let Some(global) = self.scripts.get(&bundle.hash) else {
+        let Some(global) = self.scripts.get(&bundle.hash, TierMode::Normal) else {
             return;
         };
         v8::scope!(let scope, &mut self.isolate);
@@ -548,6 +689,19 @@ impl Engine {
     fn clean(&mut self) {
         self.isolate.low_memory_notification();
         self.guard.reset(&mut self.isolate);
+    }
+
+    /// Gives the isolate `mode` before an execution (no call when it has it
+    /// already: with adaptive Safe off, never).
+    fn set_mode(&mut self, mode: TierMode, tiering: &AdaptiveSafe) {
+        if tiering.enabled() && self.mode != mode {
+            crate::tiering::set_priority(&mut self.isolate, mode);
+            self.mode = mode;
+            tiering
+                .stats
+                .set_priority_calls
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Heap in use plus array buffers, garbage included.
@@ -614,6 +768,9 @@ pub struct ExecState {
     /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
     pub outputs: HashMap<u32, crate::natives::Output>,
     pub next_output: u32,
+    /// `ctx.data.tokenTradesMany` reads open (`N.readMany`), by handle.
+    pub many: HashMap<u32, funrun_proto::many::ManyCursor>,
+    pub next_many: u32,
     /// The execution as the watchdog sees it: a compute call stops when it
     /// is stopped (cancelled, out of time, shutdown).
     pub running: Option<Arc<Running>>,
@@ -681,6 +838,21 @@ fn run_execution(
     .to_string();
 
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
+    // Normal or Safe (`crate::tiering`): no cleanup either way, both run the
+    // same compiled code.
+    let ticket = shared.tiering.begin(
+        &bundle.hash,
+        &request.function,
+        ExecBounds {
+            input_bytes: args_text.len() as u64,
+            cpu_ms: limits.cpu_ms,
+            wall_ms: limits.wall_ms,
+            max_duration_ms: limits.wall_ms.saturating_add(limits.read_wait_ms),
+            safe_ready: engine_ref.scripts.contains(&bundle.hash, TierMode::Safe),
+        },
+    );
+    engine_ref.set_mode(ticket.mode, &shared.tiering);
+    engine_ref.compiled = false;
     let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
@@ -707,6 +879,8 @@ fn run_execution(
         compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
+        many: HashMap::new(),
+        next_many: 0,
         running: None,
     }));
     let running = Arc::new(
@@ -806,13 +980,69 @@ fn run_execution(
         }
         other => other,
     };
-    let usage = usage(
+    let mut usage = usage(
         Some(&state.borrow()),
         peak,
         output_bytes,
         running.upkeep_ns(),
     );
+    // Billed as measured, whatever the mode.
+    let ended = ended(&outcome);
+    usage.cpu_ms = shared.tiering.record(
+        &bundle.hash,
+        &request.function,
+        ticket,
+        ended,
+        Sample {
+            cpu_ms: usage.cpu_ms,
+            wall_ms: usage.wall_ms,
+            read_bytes: usage.read_bytes,
+            input_bytes: args_text.len() as u64,
+            compiled: engine_ref.compiled,
+        },
+    );
+    // Out of CPU, wall time or stack in Safe where Normal might have
+    // passed: the key is Normal for good now (`crate::tiering`). Billed as
+    // measured; funrun retries it once without counting an attempt
+    // (`funrun::error::kinds::SAFE_MODE_LIMIT`), in Normal.
+    let outcome = match outcome {
+        Outcome::Failed(f)
+            if ticket.mode == TierMode::Safe
+                && f.kind == FailureKind::Limit
+                && [codes::CPU_LIMIT, codes::WALL_LIMIT, codes::STACK_LIMIT]
+                    .contains(&f.code.as_str()) =>
+        {
+            Outcome::Failed(codes::infrastructure(
+                codes::SAFE_MODE_LIMIT,
+                format!(
+                    "{} in V8's efficiency mode; retried in normal mode",
+                    f.message
+                ),
+            ))
+        }
+        other => other,
+    };
     (outcome, usage, after)
+}
+
+/// For the learning: limits the mode can change (time, memory, stack).
+fn ended(outcome: &Outcome) -> Ended {
+    match outcome {
+        Outcome::Ok(_) => Ended::Ok,
+        Outcome::Failed(f)
+            if f.kind == FailureKind::Limit
+                && [
+                    codes::CPU_LIMIT,
+                    codes::WALL_LIMIT,
+                    codes::MEMORY_LIMIT,
+                    codes::STACK_LIMIT,
+                ]
+                .contains(&f.code.as_str()) =>
+        {
+            Ended::Limit
+        }
+        Outcome::Failed(_) => Ended::Failed,
+    }
 }
 
 pub fn read_time_failure(limits: &ExecLimits) -> Failure {
@@ -843,6 +1073,8 @@ fn load_bundle(
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
+    // Bundles are validated as today.
+    engine_ref.set_mode(TierMode::Normal, &shared.tiering);
     let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
@@ -869,6 +1101,8 @@ fn load_bundle(
         compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
+        many: HashMap::new(),
+        next_many: 0,
         running: None,
     }));
     let running = Arc::new(Running::new(
@@ -973,6 +1207,8 @@ fn run_in_context(
         guard,
         code_cache,
         stats,
+        mode,
+        compiled,
         ..
     } = engine;
     let guard: &HeapGuard = guard;
@@ -1034,9 +1270,16 @@ fn run_in_context(
     };
 
     // Program bundle: compiled once per isolate (from its code cache).
-    let program = match scripts.get(&bundle.hash) {
+    scripts.touch(&bundle.hash, *mode);
+    let program = match scripts.get(&bundle.hash, *mode) {
         Some(script) => Some(v8::Local::new(tc, script)),
-        None => compile_bundle(tc, scripts, bundle, *code_cache, stats),
+        None => {
+            if matches!(call, Call::Start { .. }) {
+                stats.compiled_in_run.fetch_add(1, Ordering::Relaxed);
+                *compiled = true;
+            }
+            compile_bundle(tc, scripts, bundle, *code_cache, stats, *mode)
+        }
     };
     let evaluated = program.and_then(|p| p.bind_to_current_context(tc).run(tc));
     if evaluated.is_none() {
@@ -1057,7 +1300,7 @@ fn run_in_context(
             match text {
                 Some(text) => {
                     if !bundle.has_cache()
-                        && let Some(script) = scripts.get(&bundle.hash)
+                        && let Some(script) = scripts.get(&bundle.hash, *mode)
                     {
                         let script = v8::Local::new(tc, script);
                         if let Some(cache) = script.create_code_cache() {
@@ -1301,13 +1544,15 @@ fn js_str<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8:
 /// dropped: the next one produced replaces it).
 fn compile_bundle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    scripts: &mut HashMap<String, v8::Global<v8::UnboundScript>>,
+    scripts: &mut Scripts,
     bundle: &Bundle,
     use_cache: bool,
     stats: &SandboxStats,
+    mode: TierMode,
 ) -> Option<v8::Local<'s, v8::UnboundScript>> {
     let cache = if use_cache { bundle.cache() } else { None };
-    let (compiled, rejected) = compile_checked(scope, &bundle.code, "program.js", cache.as_deref());
+    let (compiled, rejected) =
+        compile_checked(scope, &bundle.code, "program.js", cache.as_deref(), mode);
     let counter = match (&cache, rejected) {
         (None, _) => &stats.cache_misses,
         (Some(_), false) => &stats.cache_hits,
@@ -1318,10 +1563,7 @@ fn compile_bundle<'s>(
     };
     counter.fetch_add(1, Ordering::Relaxed);
     if let Some(script) = compiled {
-        if scripts.len() >= MAX_SCRIPTS {
-            scripts.clear();
-        }
-        scripts.insert(bundle.hash.clone(), v8::Global::new(scope, script));
+        scripts.insert(bundle.hash.clone(), mode, v8::Global::new(scope, script));
     }
     compiled
 }
@@ -1332,21 +1574,30 @@ fn compile<'s>(
     name: &str,
     cache: Option<&[u8]>,
 ) -> Option<v8::Local<'s, v8::UnboundScript>> {
-    compile_checked(scope, code, name, cache).0
+    compile_checked(scope, code, name, cache, TierMode::Normal).0
 }
 
 /// Also says whether V8 rejected `cache` (another V8 version or flags, a
-/// different source).
+/// different source). A Safe copy differs from the Normal one only by its
+/// host-defined options (`[1]`), part of the key of V8's compilation cache:
+/// another script for V8, the same name and positions in stack traces.
 fn compile_checked<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &str,
     name: &str,
     cache: Option<&[u8]>,
+    mode: TierMode,
 ) -> (Option<v8::Local<'s, v8::UnboundScript>>, bool) {
     let (Some(source), Some(name)) = (v8::String::new(scope, code), v8::String::new(scope, name))
     else {
         return (None, false);
     };
+    let host_options = (mode == TierMode::Safe).then(|| {
+        let options = v8::PrimitiveArray::new(scope, 1);
+        let one = v8::Integer::new(scope, 1);
+        options.set(scope, 0, one.into());
+        v8::Local::<v8::Data>::from(options)
+    });
     let origin = v8::ScriptOrigin::new(
         scope,
         name.into(),
@@ -1358,7 +1609,7 @@ fn compile_checked<'s>(
         false,
         false,
         false,
-        None,
+        host_options,
     );
     match cache {
         Some(bytes) => {
@@ -1430,4 +1681,37 @@ fn describe_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Val
         .to_string(tc)
         .map(|s| s.to_rust_string_lossy(tc))
         .unwrap_or_else(|| "uncaught exception".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_copies_never_push_out_normal_scripts() {
+        let mut c = ScriptCache::new();
+        for i in 0..10 {
+            c.insert(format!("n{i}"), TierMode::Normal, i);
+        }
+        for i in 0..40 {
+            c.insert(format!("s{i}"), TierMode::Safe, i);
+            assert!(c.count(TierMode::Safe) <= MAX_SAFE_SCRIPTS);
+            // s0 stays in use: never the least recently used one.
+            c.touch("s0", TierMode::Safe);
+        }
+        assert_eq!(c.count(TierMode::Normal), 10);
+        assert!(c.contains("n0", TierMode::Normal));
+        assert!(c.contains("s39", TierMode::Safe));
+        assert!(c.contains("s0", TierMode::Safe));
+        // One at a time: the least recently used.
+        assert!(!c.contains("s24", TierMode::Safe));
+        assert!(c.contains("s25", TierMode::Safe));
+        // Over the Normal cap: everything dropped, as before.
+        for i in 10..MAX_SCRIPTS + 1 {
+            c.insert(format!("n{i}"), TierMode::Normal, i);
+        }
+        assert_eq!(c.count(TierMode::Normal), 1);
+        assert_eq!(c.count(TierMode::Safe), 0);
+        assert!(c.remove(&format!("n{MAX_SCRIPTS}"), TierMode::Normal));
+    }
 }

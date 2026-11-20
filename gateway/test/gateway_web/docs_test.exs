@@ -2,7 +2,7 @@ defmodule GatewayWeb.DocsTest do
   use ExUnit.Case, async: true
   import Plug.Test
 
-  @doc_md File.read!(Path.expand("../../priv/llms.txt", __DIR__))
+  @doc_md GatewayWeb.DocsController.llms_full()
 
   # Les routes des fonctions hébergées, relevées une fois dans le routeur du
   # service des fonctions (tout ce que `/v1/functions/*` relaie), puis
@@ -85,7 +85,8 @@ defmodule GatewayWeb.DocsTest do
   @internal [
     {~r/\b(funrun|token-api|thp2|history2|convex)\b/i, "un composant"},
     {~r/\bhistory[-_]columns\b/i, "un composant"},
-    {~r{crates/|docs/|feat/|zyrk-vrpc}, "un chemin du dépôt"},
+    # `](docs/page.md)` : lien vers une page du site, pas un chemin du dépôt.
+    {~r{crates/|(?<!\]\()docs/|feat/|zyrk-vrpc}, "un chemin du dépôt"},
     {~r/\.t2\b/, "un format de fichier interne"},
     {~r/\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_]/, "un chemin Rust"},
     {~r/\blakebed\b/i, "un produit externe"}
@@ -94,12 +95,54 @@ defmodule GatewayWeb.DocsTest do
   defp table_rows,
     do: @doc_md |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "| `"))
 
-  test "la racine sert la doc IA sans clé" do
+  defp get(path, accept \\ "*/*") do
+    conn(:get, path)
+    |> Plug.Conn.put_req_header("accept", accept)
+    |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+  end
+
+  test "la racine sert le sommaire IA sans clé, et la page d'accueil à un navigateur" do
     for path <- ["/", "/llms.txt"] do
-      conn = conn(:get, path) |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+      conn = get(path)
       assert conn.status == 200
-      assert conn.resp_body == @doc_md
+      assert conn.resp_body == GatewayWeb.DocsController.llms_txt()
     end
+
+    assert get("/llms-full.txt").resp_body == @doc_md
+    html = get("/", "text/html,*/*").resp_body
+    assert html =~ "<!doctype html>"
+    assert html =~ ~s(href="/docs/quick-start")
+  end
+
+  test "chaque page existe en Markdown et en HTML, et le sommaire la cite" do
+    pages = GatewayWeb.DocsController.pages()
+
+    files =
+      Path.wildcard(Path.expand("../../priv/docs/*.md", __DIR__))
+      |> Enum.map(&Path.basename(&1, ".md"))
+
+    assert Enum.sort(files -- ["intro"]) == Enum.sort(Enum.map(pages, & &1.slug)),
+           "chaque fichier de priv/docs doit être dans @groups"
+
+    for p <- pages do
+      assert GatewayWeb.DocsController.llms_txt() =~ "(docs/#{p.slug}.md)"
+      md = get("/docs/#{p.slug}.md")
+      assert md.status == 200 and md.resp_body == p.md
+      html = get("/docs/#{p.slug}")
+      assert html.status == 200 and html.resp_body =~ "<article class=\"doc\">"
+      refute html.resp_body =~ ~r/href="[a-z0-9-]+\.md/, "lien .md non réécrit dans #{p.slug}"
+    end
+
+    assert get("/docs/nope").status == 404
+    assert get("/docs/search.json").status == 200
+  end
+
+  test "chaque lien interne mène à une page qui existe" do
+    slugs = Enum.map(GatewayWeb.DocsController.pages(), & &1.slug)
+
+    for p <- GatewayWeb.DocsController.pages(),
+        [_, target] <- Regex.scan(~r/\]\(([a-z0-9-]+)\.md[)#]/, p.md),
+        do: assert(target in slugs, "#{p.slug} cite #{target}.md, qui n'existe pas")
   end
 
   test "chaque route des fonctions est une ligne du tableau des routes" do
@@ -107,7 +150,7 @@ defmodule GatewayWeb.DocsTest do
 
     for route <- @functions_routes do
       assert Enum.any?(rows, &String.contains?(&1, "`" <> route)),
-             "route #{route} absente du tableau de priv/llms.txt"
+             "route #{route} absente du tableau de priv/docs/routes.md"
     end
 
     for route <- @absolute_routes, do: assert(@doc_md =~ route, "#{route} absent")
@@ -123,7 +166,7 @@ defmodule GatewayWeb.DocsTest do
   test "la surface retirée n'est pas documentée" do
     for {pattern, what} <- @removed do
       refute @doc_md =~ pattern,
-             "#{what} documenté(e) dans priv/llms.txt : #{inspect(Regex.run(pattern, @doc_md))}"
+             "#{what} documenté(e) dans priv/docs : #{inspect(Regex.run(pattern, @doc_md))}"
     end
 
     # Les routes de données encore servies par le routeur n'apparaissent pas
@@ -138,7 +181,7 @@ defmodule GatewayWeb.DocsTest do
   test "aucun nom interne n'est publié" do
     for {pattern, what} <- @internal do
       refute @doc_md =~ pattern,
-             "#{what} dans priv/llms.txt : #{inspect(Regex.run(pattern, @doc_md))}"
+             "#{what} dans priv/docs : #{inspect(Regex.run(pattern, @doc_md))}"
     end
   end
 

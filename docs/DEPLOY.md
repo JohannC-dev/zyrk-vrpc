@@ -370,7 +370,7 @@ pour ne jamais déployer rust sans funrun).
    Interrupteurs du chemin de lecture (`docs/READ_PATH.md`) : funrun vide
    l'environnement de chaque sandbox et ne lui passe que la liste
    `funrun::sandbox::FORWARDED_ENV` : `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`,
-   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`,
+   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`, `FUNRUN_ADAPTIVE_SAFE`,
    `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`,
    `FUNRUN_SANDBOX_RECYCLE_PERCENT` et les neuf
    `TOKEN_HISTORY_*` (`READ_QUEUE`, `READ_DEPTH`, `WINDOW_PLAN`,
@@ -382,6 +382,12 @@ pour ne jamais déployer rust sans funrun).
    production tant que la mesure sur le disque de production n'est pas
    faite ; le lanceur local du SDK suit la même variable de son propre
    processus : la poser de la même façon des deux côtés.
+
+   `FUNRUN_ADAPTIVE_SAFE` (par défaut `1`, posée dans le compose) : chaque
+   fonction d'un programme apprend si le mode « efficacité » de V8 la rend
+   plus rapide et l'utilise alors (`crates/funrun-sandbox/README.md`,
+   « Adaptive Safe mode »). `0` : coupé, chaque exécution exactement comme
+   avant ; un redémarrage du service suffit.
 
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par

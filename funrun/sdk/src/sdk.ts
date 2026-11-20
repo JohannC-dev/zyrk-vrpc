@@ -82,50 +82,96 @@ export interface TradeQuery extends Window {
    * Only these columns of each {@link HourBatch} (the others are
    * `undefined`; `hour`, `source`, `complete`, `skipped`, `length` and
    * `addresses` are always there, and the groups `withMarket`, `withOrder`,
-   * `withTx`, `withSignatures` ask for come whole). Same values as without
-   * `columns`, but `addresses` holds only the addresses these columns name,
-   * so their indexes differ. Token reads of {@link FastColumn}s only (no
-   * `with*` option) are served from pre-decoded columns: several times
-   * faster for backtests over many tokens. Fewer columns also count less
-   * against the read limit.
+   * `withTx`, `withSignatures` ask for come whole unless
+   * `marketColumns: "listed"` is set). Same values as without `columns`,
+   * but `addresses` holds only the addresses these columns name, so their
+   * indexes differ. Token reads of {@link FastColumn}s (and, with
+   * `marketColumns: "listed"`, {@link FastMarketColumn}s, `withEvents` and
+   * `withOrder`) are served from pre-decoded columns: several times faster
+   * for backtests over many tokens. Fewer columns also count less against
+   * the read limit.
    */
   readonly columns?: readonly Column[];
+  /**
+   * Controls which `market.*` columns are kept when `withMarket` or
+   * `withEvents` is set alongside `columns`:
+   * - `"all"` (default): every non-signed `market.*` column is included,
+   *   even if not listed in `columns` (existing behaviour).
+   * - `"listed"`: only the `market.*` columns explicitly listed in `columns`
+   *   are returned. When `columns` names only {@link FastColumn}s and
+   *   {@link FastMarketColumn}s (plus `signalFlags`), `tokenTrades` reads
+   *   with `withEvents` and/or `withOrder` are served from pre-decoded
+   *   columns (faster, same result).
+   */
+  readonly marketColumns?: "all" | "listed";
+}
+
+/**
+ * Options of `ctx.data.tokenTradesMany`: the tokens (`tokens`, all over
+ * `sinceMs`/`untilMs`) or one window per token (`tokenWindows`; an entry
+ * without `sinceMs`/`untilMs` takes the shared ones), and the options of
+ * `tokenTrades` for all of them. 1 to 5000 tokens; a mint may appear twice.
+ */
+export type TokenTradesManyQuery = Omit<
+  TradeQuery,
+  "sinceMs" | "untilMs" | "marketColumns"
+> &
+  (
+    | {
+        readonly tokens: readonly Address[];
+        readonly sinceMs: number;
+        readonly untilMs: number;
+        readonly tokenWindows?: undefined;
+      }
+    | {
+        readonly tokenWindows: readonly {
+          readonly mint: Address;
+          readonly sinceMs?: number;
+          readonly untilMs?: number;
+        }[];
+        readonly sinceMs?: number;
+        readonly untilMs?: number;
+        readonly tokens?: undefined;
+      }
+  );
+
+/**
+ * A batch of `ctx.data.tokenTradesMany`: the {@link HourBatch} that
+ * `tokenTrades(token, window)` gives for this hour, with its token.
+ */
+export interface TokenHourBatch extends HourBatch {
+  /** The mint of this batch. */
+  readonly token: Address;
+  /** Its place in `tokens` (or `tokenWindows`). */
+  readonly tokenIndex: number;
 }
 
 /** A column of {@link HourBatch} a read can ask for (`columns`). */
 export type Column =
   | FastColumn
+  | FastMarketColumn
   /**
    * Manipulation signals ({@link SignalFlag}), only sent when named; a read
-   * of {@link FastColumn}s and `signalFlags` is still served from the
-   * pre-decoded columns.
+   * of {@link FastColumn}s / {@link FastMarketColumn}s and `signalFlags` is
+   * still served from the pre-decoded columns.
    */
   | "signalFlags"
   | "receivedMs"
-  | "pool"
   | "price"
   | "priceSol"
   | "priceUsd"
   | "quotePriceUsd"
   | "usdValue"
-  | "market.tokenReserve"
-  | "market.quoteReserve"
-  | "market.virtualTokenReserve"
-  | "market.virtualQuoteReserve"
-  | "market.poolFeeBps"
-  | "market.routeFeeBps"
   | "market.holderRewardsBps"
   | "market.creatorFeeRecipient"
   | "market.signer"
-  | "market.priorityFeeRaw"
-  | "market.event"
-  | "market.virtualTokenReserveSigned"
-  | "market.virtualQuoteReserveSigned";
+  | "market.priorityFeeRaw";
 
 /**
- * Columns kept pre-decoded: a token read asking for these only is served
- * from them. The execution price is `quoteAmount[i] / tokenAmount[i]` (or
- * exactly, from `quoteRaw` and `tokenRaw`).
+ * Columns kept pre-decoded for every sealed hour: a token read asking for
+ * these only is served from them. The execution price is
+ * `quoteAmount[i] / tokenAmount[i]` (or exactly, from `quoteRaw` and
+ * `tokenRaw`).
  */
 export type FastColumn =
   | "line"
@@ -144,6 +190,24 @@ export type FastColumn =
   | "tokenAmount"
   | "quoteAmount"
   | "market.flags";
+
+/**
+ * Pool and market columns also kept pre-decoded (on hours prepared since
+ * they were added; older hours read them from blocks, same result): served
+ * from pre-decoded columns together with {@link FastColumn}s, including with
+ * `withEvents` and/or `withOrder` when `marketColumns: "listed"` is set.
+ */
+export type FastMarketColumn =
+  | "pool"
+  | "market.event"
+  | "market.tokenReserve"
+  | "market.quoteReserve"
+  | "market.virtualTokenReserve"
+  | "market.virtualQuoteReserve"
+  | "market.virtualTokenReserveSigned"
+  | "market.virtualQuoteReserveSigned"
+  | "market.poolFeeBps"
+  | "market.routeFeeBps";
 
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;
@@ -1637,6 +1701,15 @@ export interface Context {
     walletTrades(wallet: Address, query: TradeQuery): AsyncIterable<HourBatch>;
     /** Trades of a token, one hour per batch, oldest first. */
     tokenTrades(mint: Address, query: TradeQuery): AsyncIterable<HourBatch>;
+    /**
+     * Trades of many tokens, read hour by hour: each hour's batch of each
+     * token, in increasing hour then in the order of the tokens. A token's
+     * batches are exactly those of its own `tokenTrades` read (same columns,
+     * same read bytes); with pre-decoded `columns` only, each hour's file
+     * is read once for all the tokens: much faster on a cold cache than a
+     * `tokenTrades` loop per token.
+     */
+    tokenTradesMany(query: TokenTradesManyQuery): AsyncIterable<TokenHourBatch>;
     /**
      * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
      * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its

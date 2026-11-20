@@ -449,7 +449,7 @@ impl Creations {
             .sum::<u64>()
     }
     /// The first creation of `mint` in window `w`.
-    fn first_in(&self, mint: &Key, w: Window) -> Option<&Creation> {
+    pub(crate) fn first_in(&self, mint: &Key, w: Window) -> Option<&Creation> {
         self.by_mint.get(mint)?.iter().find(|c| w.contains(c.time))
     }
 }
@@ -1335,11 +1335,13 @@ fn key_cmp(gk: GroupKey, v: u64, lit: &Lit, keys: &Keys) -> Option<Ordering> {
 /// The finished result of a plan: its columns and rows.
 /// `memory(extra)`: checks the call's memory with `extra` bytes more (the
 /// rows and texts about to be built); `max_rows` is checked before any text.
+/// Texts, order and columns on up to `threads` threads (the same result).
 pub(crate) fn finish(
     p: &CPlan,
     mut g: Groups,
     keys: &mut Keys,
     max_rows: usize,
+    par: super::Par,
     memory: &dyn Fn(u64) -> Result<()>,
 ) -> Result<(Vec<(String, Column)>, usize)> {
     let plan = &p.plan;
@@ -1379,15 +1381,15 @@ pub(crate) fn finish(
             + n * (24 + 16 + text_keys * (24 + 64) + 8)
             + final_rows as u64 * plan.measures.len() as u64 * 16,
     )?;
-    // Key texts once per remaining group (address order is text order).
-    let mut texts: Vec<Vec<Option<String>>> = rows
+    // Key texts once per remaining group (address order is text order),
+    // per key part.
+    let mut texts: Vec<Vec<Option<String>>> = plan
+        .group_by
         .iter()
-        .map(|r| {
-            plan.group_by
-                .iter()
-                .enumerate()
-                .map(|(j, k)| part_text(*k, r.key[j], keys))
-                .collect()
+        .enumerate()
+        .map(|(j, &k)| {
+            let keys = &*keys;
+            par_map(rows.len(), par, &|i| part_text(k, rows[i].key[j], keys))
         })
         .collect();
     let key_order = |a: usize, b: usize, j: usize| -> Ordering {
@@ -1397,7 +1399,7 @@ pub(crate) fn finish(
             }
             GroupKey::Side | GroupKey::Protocol => rows[a].key[j].cmp(&rows[b].key[j]),
             // Null (no trader) last.
-            _ => match (&texts[a][j], &texts[b][j]) {
+            _ => match (&texts[j][a], &texts[j][b]) {
                 (Some(x), Some(y)) => x.cmp(y),
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
@@ -1411,10 +1413,12 @@ pub(crate) fn finish(
             .find(|o| *o != Ordering::Equal)
             .unwrap_or(Ordering::Equal)
     };
+    // Every order below ends with the keys (one row per key): a total
+    // order, so the sort's result does not depend on how it is cut.
     let mut idx: Vec<usize> = (0..rows.len()).collect();
     if let Some(t) = &plan.top {
         // Partitions by `per`, each by `by` descending (ties: key order).
-        idx.sort_by(|&a, &b| {
+        par_sort(&mut idx, par, &|a, b| {
             t.per
                 .iter()
                 .map(|&j| key_order(a, b, j))
@@ -1460,47 +1464,179 @@ pub(crate) fn finish(
             _ => by_keys(a, b),
         }
     };
-    idx.sort_by(|&a, &b| ordered(a, b));
+    par_sort(&mut idx, par, &ordered);
     if let Some(l) = plan.limit {
         idx.truncate(l);
     }
     debug_assert_eq!(idx.len(), final_rows);
-    let mut cols = Vec::new();
-    for (j, k) in plan.group_by.iter().enumerate() {
-        let col = match k {
-            GroupKey::Time(_) | GroupKey::Age(_) => {
-                Column::F64(idx.iter().map(|&i| rows[i].key[j] as i64 as f64).collect())
-            }
-            // Each row once: its texts move into the column.
-            _ => Column::Text(idx.iter().map(|&i| texts[i][j].take()).collect()),
-        };
-        cols.push((k.name().to_string(), col));
+    // The columns, one per thread at a time; each row's texts move into
+    // its key's column.
+    let idx = &idx;
+    let rows = &rows;
+    enum Job<'a> {
+        Key(usize, &'a mut Vec<Option<String>>),
+        Measure(usize),
     }
-    for (mi, m) in plan.measures.iter().enumerate() {
-        let col = match m.agg.kind() {
-            Kind::Count | Kind::Float => {
-                Column::F64(idx.iter().map(|&i| rows[i].vals[mi].f64()).collect())
+    let mut jobs: Vec<Job> = texts
+        .iter_mut()
+        .enumerate()
+        .map(|(j, t)| Job::Key(j, t))
+        .chain((0..plan.measures.len()).map(Job::Measure))
+        .collect();
+    let build = |job: &mut Job| -> Result<Column> {
+        Ok(match job {
+            Job::Key(j, texts) => match plan.group_by[*j] {
+                GroupKey::Time(_) | GroupKey::Age(_) => {
+                    Column::F64(idx.iter().map(|&i| rows[i].key[*j] as i64 as f64).collect())
+                }
+                _ => Column::Text(idx.iter().map(|&i| texts[i].take()).collect()),
+            },
+            Job::Measure(mi) => {
+                let (mi, m) = (*mi, &plan.measures[*mi]);
+                match m.agg.kind() {
+                    Kind::Count | Kind::Float => {
+                        Column::F64(idx.iter().map(|&i| rows[i].vals[mi].f64()).collect())
+                    }
+                    Kind::Int => Column::Int(
+                        idx.iter()
+                            .map(|&i| match rows[i].vals[mi] {
+                                Val::Int(Some(v)) => u64::try_from(v).map(Some).map_err(|_| {
+                                    anyhow::Error::from(super::ComputeError::new(
+                                        pc::codes::OVERFLOW,
+                                        format!(
+                                            "measure {}: the exact sum does not fit in 64 bits (measure quoteAmount or tokenAmount instead)",
+                                            m.name
+                                        ),
+                                    ))
+                                }),
+                                _ => Ok(None),
+                            })
+                            .collect::<Result<_>>()?,
+                    ),
+                }
             }
-            Kind::Int => Column::Int(
-                idx.iter()
-                    .map(|&i| match rows[i].vals[mi] {
-                        Val::Int(Some(v)) => u64::try_from(v).map(Some).map_err(|_| {
-                            anyhow::Error::from(super::ComputeError::new(
-                                pc::codes::OVERFLOW,
-                                format!(
-                                    "measure {}: the exact sum does not fit in 64 bits (measure quoteAmount or tokenAmount instead)",
-                                    m.name
-                                ),
-                            ))
-                        }),
-                        _ => Ok(None),
+        })
+    };
+    let built: Vec<Result<Column>> = if par.threads <= 1 || idx.len() < par_min() {
+        jobs.iter_mut().map(build).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<&mut Job>>> = jobs
+            .iter_mut()
+            .map(|j| std::sync::Mutex::new(Some(j)))
+            .collect();
+        let out: Vec<std::sync::Mutex<Option<Result<Column>>>> =
+            slots.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..par.threads.min(slots.len()) {
+                s.spawn(|| {
+                    par.charged(|| {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(slot) = slots.get(k) else { break };
+                            let job = slot.lock().unwrap().take().unwrap();
+                            *out[k].lock().unwrap() = Some(build(job));
+                        }
                     })
-                    .collect::<Result<_>>()?,
-            ),
-        };
-        cols.push((m.name.clone(), col));
+                });
+            }
+        });
+        out.into_iter()
+            .map(|o| o.into_inner().unwrap().unwrap())
+            .collect()
+    };
+    let names = plan
+        .group_by
+        .iter()
+        .map(|k| k.name().to_string())
+        .chain(plan.measures.iter().map(|m| m.name.clone()));
+    let mut cols = Vec::with_capacity(built.len());
+    // The first error in column order, as when built one after another.
+    for (name, col) in names.zip(built) {
+        cols.push((name, col?));
     }
     Ok((cols, idx.len()))
+}
+
+/// Rows below which the finishing runs on one thread.
+fn par_min() -> usize {
+    super::PARALLEL_FINISH_MIN_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `f(0..n)` on up to `threads` threads, in order.
+fn par_map<T: Send>(n: usize, par: super::Par, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    if par.threads <= 1 || n < par_min().max(2) {
+        return (0..n).map(f).collect();
+    }
+    let chunk = n.div_ceil(par.threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = (0..n)
+            .step_by(chunk)
+            .map(|a| {
+                s.spawn(move || par.charged(|| (a..(a + chunk).min(n)).map(f).collect::<Vec<T>>()))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(n);
+        for p in parts {
+            out.extend(p.join().unwrap());
+        }
+        out
+    })
+}
+
+/// Sorts `v` by `cmp`, a total order (no two items equal: the result is
+/// that of any sort), on up to `threads` threads: runs sorted in parallel,
+/// then merged pairwise.
+fn par_sort(v: &mut Vec<usize>, par: super::Par, cmp: &(dyn Fn(usize, usize) -> Ordering + Sync)) {
+    let n = v.len();
+    if par.threads <= 1 || n < par_min().max(2) {
+        v.sort_by(|&a, &b| cmp(a, b));
+        return;
+    }
+    let chunk = n.div_ceil(par.threads);
+    std::thread::scope(|s| {
+        for c in v.chunks_mut(chunk) {
+            s.spawn(move || par.charged(|| c.sort_by(|&a, &b| cmp(a, b))));
+        }
+    });
+    let mut runs: Vec<Vec<usize>> = v.chunks(chunk).map(<[usize]>::to_vec).collect();
+    while runs.len() > 1 {
+        let mut pairs = Vec::new();
+        let mut it = runs.into_iter();
+        while let Some(a) = it.next() {
+            pairs.push((a, it.next()));
+        }
+        runs = std::thread::scope(|s| {
+            let hs: Vec<_> = pairs
+                .into_iter()
+                .map(|(a, b)| {
+                    s.spawn(move || {
+                        par.charged(|| match b {
+                            None => a,
+                            Some(b) => {
+                                let mut out = Vec::with_capacity(a.len() + b.len());
+                                let (mut i, mut j) = (0, 0);
+                                while i < a.len() && j < b.len() {
+                                    if cmp(b[j], a[i]) == Ordering::Less {
+                                        out.push(b[j]);
+                                        j += 1;
+                                    } else {
+                                        out.push(a[i]);
+                                        i += 1;
+                                    }
+                                }
+                                out.extend_from_slice(&a[i..]);
+                                out.extend_from_slice(&b[j..]);
+                                out
+                            }
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+    }
+    *v = runs.pop().unwrap_or_default();
 }
 
 /// A stage's values by token, after its `having`.
@@ -1549,5 +1685,38 @@ mod tests {
             val_order(Val::Int(Some(2)), Val::Int(Some(1)), true),
             Ordering::Less
         );
+    }
+
+    /// The parallel sort and map give what one thread gives, for every
+    /// count of threads and sizes around the cuts.
+    #[test]
+    fn parallel_sort_and_map_equal_one_thread() {
+        let cpu = std::sync::atomic::AtomicU64::new(0);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for n in [0usize, 1, 2, 3, 7, 1000, 4097] {
+            // Values with many ties, broken by the index: a total order.
+            let vals: Vec<u64> = (0..n).map(|_| next() % 50).collect();
+            let cmp = |a: usize, b: usize| vals[b].cmp(&vals[a]).then(a.cmp(&b));
+            let mut want: Vec<usize> = (0..n).collect();
+            want.sort_by(|&a, &b| cmp(a, b));
+            for threads in [1, 2, 3, 4, 8] {
+                let par = super::super::Par { threads, cpu: &cpu };
+                let mut got: Vec<usize> = (0..n).rev().collect();
+                // Below the threshold, one thread: forced through the cut.
+                super::super::PARALLEL_FINISH_MIN_ROWS
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                par_sort(&mut got, par, &cmp);
+                assert_eq!(got, want, "n {n}, threads {threads}");
+                let m = par_map(n, par, &|i| vals[i] * 3 + i as u64);
+                let w: Vec<u64> = (0..n).map(|i| vals[i] * 3 + i as u64).collect();
+                assert_eq!(m, w, "n {n}, threads {threads}");
+            }
+        }
     }
 }

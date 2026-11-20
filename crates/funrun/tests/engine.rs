@@ -990,3 +990,44 @@ async fn a_parent_holding_a_reservation_does_not_starve_its_child() {
         h.close().await;
     }
 }
+
+/// `safe_mode_limit` (the sandbox's efficiency mode ran out of time): billed
+/// and measured like any attempt (its reads count in the workflow), but its
+/// first one per job is retried at once without counting as an attempt.
+#[tokio::test]
+async fn a_first_safe_mode_limit_is_retried_without_counting_an_attempt() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 60_000);
+    let code = program(json!({
+        "work": [{"read": 1000}, {"safeLimitTimes": 1}, {"return": "done"}],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let launched = h.launch("alice", "analysis", "work", json!(null), "w");
+    let done = h.settle("alice", &launched.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    assert_eq!(done.attempt, 1);
+    assert!(done.safe_retried);
+    let usage = h.db.tx(|s| s.workflow_usage(&launched.id)).unwrap();
+    assert_eq!(usage.attempts, 1);
+    // Both runs read: both billed.
+    assert_eq!(usage.reads, 2000);
+    h.close().await;
+}
+
+/// A second `safe_mode_limit` on the same job follows the usual retry
+/// policy: it counts.
+#[tokio::test]
+async fn a_second_safe_mode_limit_counts_as_an_attempt() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "work": [{"read": 1000}, {"safeLimitTimes": 2}, {"return": "done"}],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let launched = h.launch("alice", "analysis", "work", json!(null), "w");
+    let done = h.settle("alice", &launched.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    assert_eq!(done.attempt, 2);
+    let usage = h.db.tx(|s| s.workflow_usage(&launched.id)).unwrap();
+    assert_eq!(usage.attempts, 2);
+    assert_eq!(usage.reads, 3000);
+    h.close().await;
+}

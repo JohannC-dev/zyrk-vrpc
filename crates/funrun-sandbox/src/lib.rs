@@ -12,6 +12,7 @@ pub mod isolation;
 pub mod memory;
 mod natives;
 pub mod server;
+pub mod tiering;
 pub mod watchdog;
 pub mod worker;
 

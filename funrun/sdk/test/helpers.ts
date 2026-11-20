@@ -341,6 +341,9 @@ export async function runFunction(
       creatorHistory: async () => {
         throw new Error("no snapshots in this mock");
       },
+      tokenTradesMany: () => {
+        throw new Error("no tokenTradesMany in this mock");
+      },
     },
     state: {
       get: async (key) => state.get(key) ?? null,

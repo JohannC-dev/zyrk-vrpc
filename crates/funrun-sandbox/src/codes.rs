@@ -67,6 +67,9 @@ pub const SANDBOX_SHUTDOWN: &str = "sandbox_shutdown";
 pub const DUPLICATE_EXECUTION: &str = "duplicate_execution";
 /// Internal error of the sandbox (V8 refused to create a context…).
 pub const SANDBOX_ERROR: &str = "sandbox_error";
+/// Out of CPU or wall time in V8's efficiency mode (`crate::tiering`): the
+/// function runs in normal mode from then on, and this failure is retried.
+pub const SAFE_MODE_LIMIT: &str = "safe_mode_limit";
 
 /// History read errors (`funrun_proto::columns::ReadError::code`).
 pub const INVALID_WINDOW: &str = "invalid_window";

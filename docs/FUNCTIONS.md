@@ -196,6 +196,7 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.execution`                                   | `{ id, workflow, program, version, attempt }` de l'exécution en cours                      |
 | `ctx.data.walletTrades(wallet, q)`                | trades d'un wallet, **une heure par lot** ([`HourBatch`](#lhistorique-en-colonnes))        |
 | `ctx.data.tokenTrades(mint, q)`                   | trades d'un token, une heure par lot                                                       |
+| `ctx.data.tokenTradesMany(q)`                     | trades de plusieurs tokens, heure par heure ([Plusieurs tokens](#plusieurs-tokens-dun-coup-tokentradesmany)) |
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
 | `ctx.data.tokenInfo(mint)`                        | même JSON que `/v1/tokens/{mint}/info` : métadonnées et création, sans volumes             |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
@@ -231,6 +232,7 @@ Les fenêtres de lecture `q` :
   withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
   withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
   columns?: Column[];       // seulement ces colonnes du lot (voir « Ne lire que certaines colonnes »)
+  marketColumns?: "all" | "listed"; // "listed" : avec withMarket/withEvents, ne garder que les colonnes market.* listées dans columns
 }
 ```
 
@@ -325,21 +327,45 @@ rien ne change.
   (`columns: []`) ne lit que les longueurs.
 - **Colonnes rapides.** `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
   `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
-  `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
-  déjà décodées pour chaque heure scellée (`signalFlags`, joint à toute
-  lecture, ne change rien à cette règle). Une lecture `tokenTrades` qui ne
-  demande **que** celles-là, sans option `with*`, est servie depuis elles :
-  mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
-  `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
-  les options `with*` se lisent comme sans `columns`. Le prix d'exécution
-  est `quoteAmount[i] / tokenAmount[i]` (exact depuis `quoteRaw` et
-  `tokenRaw`) ; `price` est le prix donné par le fournisseur.
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`, ainsi que
+  (fichiers pré-décodés v4) `pool`, `market.event`, `market.tokenReserve`,
+  `market.quoteReserve`, `market.virtualTokenReserve`,
+  `market.virtualQuoteReserve`, `market.virtualTokenReserveSigned`,
+  `market.virtualQuoteReserveSigned`, `market.poolFeeBps` et
+  `market.routeFeeBps` sont gardées déjà décodées pour chaque heure scellée
+  (`signalFlags`, joint à toute lecture, ne change rien à cette règle).
+  Une lecture `tokenTrades` qui ne demande **que** celles-là est servie
+  depuis elles : mêmes valeurs, beaucoup moins de travail. Les options
+  `with*` permises :
+  - `withOrder` et `withTx` (joints aux colonnes rapides, trade par trade),
+    sans `withMarket` ni `withEvents`. `withTx` n'est servi ainsi qu'avec les
+    colonnes rapides de la première liste (pas `pool` ni les autres colonnes
+    v4) ; `withOrder` avec `market.flags` ne l'est que par un fichier v4
+    (les bits de chaîne suivent alors l'ordre réel et sont recalculés).
+  - Sans `marketColumns: "listed"`, `withMarket` et `withEvents` ajoutent
+    toutes les colonnes `market.*` (y compris `market.signer`,
+    `market.priorityFeeRaw`, etc.), ce qui relit les blocs complets (comportement
+    inchangé).
+  - Avec **`marketColumns: "listed"`**, `withMarket` et `withEvents` ne
+    gardent que les colonnes `market.*` nommées dans `columns`. Une lecture
+    `tokenTrades` avec `marketColumns: "listed"`, `withEvents: true` et/ou
+    `withOrder: true` (joint via `order.t2`) dont `columns` ne cite que les
+    colonnes rapides ci-dessus est servie depuis les fichiers pré-décodés
+    (y compris sur des fenêtres qui coupent une heure : les bits de chaîne de
+    `market.flags` sont recalculés exactement).
+
+  Les autres colonnes (`price`, `receivedMs`, prix du fournisseur,
+  `market.holderRewardsBps`, `market.creatorFeeRecipient`, `market.signer`,
+  `market.priorityFeeRaw`), `withSignatures`, et `withTx` avec `withMarket`,
+  `withEvents` ou une colonne v4 se lisent depuis les blocs. Le prix
+  d'exécution est `quoteAmount[i] / tokenAmount[i]` (exact depuis
+  `quoteRaw` et `tokenRaw`) ; `price` est le prix donné par le fournisseur.
 - `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien
-  d'autre de `market`. Ses bits de chaîne (`chainBreak`, `chainUnchecked`,
-  `quoteChainBreak`, `quoteChainUnchecked`)
-  dépendent du lot : quand votre fenêtre coupe les trades d'un token dans une
-  heure, cette heure se lit depuis les données complètes (même résultat,
-  plus lent). Fenêtres en heures entières : toujours rapide.
+  d'autre de `market`. Sur un ancien fichier pré-décodé v3 en attente de
+  reconstruction, une fenêtre qui coupe les trades d'un token dans une heure
+  se lit depuis les données complètes (même résultat) ; sur un fichier v4,
+  même les heures coupées et `withOrder` sont servis depuis les colonnes
+  pré-décodées.
 - `walletTrades` accepte `columns` (mêmes règles, lot réduit, moins d'octets
   comptés) mais n'est pas servi depuis les colonnes rapides.
 - **Limite de lecture.** Un lot compte les octets de ses colonnes
@@ -397,6 +423,101 @@ export default defineProgram({
     },
   },
 });
+```
+
+### Plusieurs tokens d'un coup (`tokenTradesMany`)
+
+Un backtest sur beaucoup de tokens lit d'habitude token après token
+(`for (const mint of mints) for await (const b of tokenTrades(mint, …))`).
+L'historique est rangé **par heure** : cette boucle relit les mêmes fichiers
+d'heure une fois par token, par petits morceaux dispersés. Quand le disque
+est froid, c'est l'attente du disque qui domine. `tokenTradesMany` lit les
+mêmes trades **heure par heure** : chaque heure est ouverte une seule fois
+pour tous vos tokens, ses morceaux lus ensemble, et l'heure suivante est
+déjà demandée au disque pendant que votre code traite celle-ci.
+
+```ts
+ctx.data.tokenTradesMany({
+  tokens: ["mintA", "mintB", …],      // tous sur la même fenêtre…
+  sinceMs, untilMs,
+  // …ou une fenêtre par token (sinceMs/untilMs absents : ceux du dessus) :
+  // tokenWindows: [{ mint, sinceMs?, untilMs? }, …],
+  columns: ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"],
+  // et les mêmes options que tokenTrades : side, allowPartial, with*…
+})
+```
+
+- **Les mêmes lots.** Chaque lot est exactement celui que
+  `tokenTrades(token, sa fenêtre)` rend pour cette heure (mêmes colonnes,
+  mêmes valeurs, même `complete`, `skipped` et `addresses`), avec en plus
+  `token` (le mint) et `tokenIndex` (sa place dans `tokens` ou
+  `tokenWindows`). Les lots d'un token, mis bout à bout, sont ceux de sa
+  propre lecture. Mêmes octets comptés (`readBytes`).
+- **L'ordre.** Par `hour` croissante, puis dans l'ordre de vos tokens. Un
+  mint peut apparaître deux fois (deux fenêtres) : deux suites de lots.
+- **Rapide avec les colonnes rapides.** Avec seulement des
+  [colonnes rapides](#ne-lire-que-certaines-colonnes-columns) de la première
+  liste (pas `pool` ni les autres colonnes v4) et sans option `with*` (ni
+  `withOrder`, ni `withTx`), la lecture se fait heure par heure comme décrit. Sinon elle reste
+  juste (mêmes lots, même ordre) mais lit chaque token comme `tokenTrades`
+  (aucun gain), en gardant d'avance au plus 32 Mo de lots (un lot de plus
+  est relu quand vient son tour). `marketColumns` n'est pas accepté
+  (`invalid_argument`) : lisez ces tokens avec `tokenTrades`.
+- **Vérifié d'abord.** La couverture de chaque fenêtre est vérifiée au
+  premier `next()` : un trou de couverture (`partial_coverage`) ou
+  `history_preparing` arrivent avant le premier lot. Seule exception, comme
+  avec `tokenTrades` : sans `allowPartial`, une heure qui contient des
+  opérations rejetées donne `partial_coverage` au moment de son lot, donc
+  possiblement au milieu de la lecture (les lots d'avant sont déjà livrés).
+- **Une photo prise au départ.** La lecture porte sur les heures telles
+  qu'elles sont au premier `next()` : une heure scellée ou ouverte après ce
+  moment n'est pas lue (relancez une lecture pour la voir). Une heure
+  scellée de nouveau entre-temps est lue telle qu'elle est maintenant.
+- **Limites.** 1 à 5 000 tokens par lecture ; 8 lectures ouvertes à la fois
+  au plus par exécution (sortir de la boucle par `break`, une erreur ou la
+  fin de la lecture la ferment). Mêmes limites de lecture
+  (`read_limit`, temps de lecture) que `tokenTrades` ; une lecture longue
+  s'arrête entre deux morceaux de travail quand le temps de lecture est
+  épuisé. La mémoire du service reste bornée, par lecture ouverte : la liste
+  des heures où chaque token a des trades, un groupe de tokens d'une heure à
+  la fois (260 000 trades au plus) et, hors colonnes rapides, 32 Mo de lots
+  lus d'avance au plus.
+- **En local**, `zyrk dev` lit chaque token dans son export, comme
+  `tokenTrades` : exportez chaque token sur sa fenêtre.
+
+Mesuré à froid (cache disque vidé avant chaque essai) sur une vraie journée
+(24 h, environ 1 M de trades par heure), les tokens au plus gros volume SOL
+lus avec 6 colonnes rapides, sur un seul fil comme un programme, médiane de
+3 à 5 essais sur une machine chargée :
+
+| Tokens | Boucle `tokenTrades` | `tokenTradesMany` | Disque lent simulé (1 ms par lecture absente du cache) |
+| ------ | -------------------- | ----------------- | ------------------------------------------------------- |
+| 20     | 0,38 s               | 0,29 s            | 0,66 s → 0,34 s                                         |
+| 200    | 2,9 s                | 1,8 s             | 6,5 s → 3,1 s                                           |
+| 1 000  | 6,5 s                | 4,3 s             | 27,8 s → 5,5 s                                          |
+
+Mêmes octets lus sur le disque dans les deux cas : le gain vient de lectures
+groupées et lancées à l'avance au lieu d'attentes une par une. Il grandit
+quand le disque est lent et avec le nombre de tokens.
+
+Le backtest ci-dessus, en une lecture :
+
+```js
+const results = new Map(); // mint -> { position, cost, pnl }
+for await (const b of ctx.data.tokenTradesMany({ tokens: mints, sinceMs, untilMs, allowPartial: true, columns: COLS })) {
+  let r = results.get(b.token);
+  if (!r) results.set(b.token, (r = { position: 0n, cost: 0n, pnl: 0n }));
+  const sol = b.addresses.indexOf(SOL);
+  for (let i = 0; i < b.length; i++) {
+    if (b.quoteMint[i] !== sol) continue;
+    if (b.side[i] === 0 && r.position === 0n) {
+      r.position = b.tokenRaw[i]; r.cost = b.quoteRaw[i];
+    } else if (b.side[i] === 1 && r.position > 0n) {
+      r.pnl += (r.position * b.quoteRaw[i]) / b.tokenRaw[i] - r.cost;
+      r.position = 0n;
+    }
+  }
+}
 ```
 
 ### Ordre réel on-chain (`withOrder`)
@@ -2427,8 +2548,15 @@ Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
 `program_stalled`, `invalid_result` (program) ; `cancelled` (permission) ;
 `sandbox_crashed`, `sandbox_killed`, `sandbox_start_failed`,
 `sandbox_capacity`, `sandbox_isolation`, `process_memory_limit`,
-`history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`
-(infrastructure). Deux codes pour la mémoire :
+`history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`,
+`safe_mode_limit` (infrastructure).
+
+`safe_mode_limit` : une exécution relancée aussitôt par le service, une fois,
+sans compter comme une tentative (le CPU utilisé reste facturé). Comme toute
+nouvelle tentative, ses effets déjà faits (écritures, webhooks) peuvent se
+refaire.
+
+Deux codes pour la mémoire :
 
 - `memory_limit` : le tas JavaScript de **cette** exécution a atteint
   256 MiB. Elle n'est pas réessayée (elle l'atteindrait encore) : gardez

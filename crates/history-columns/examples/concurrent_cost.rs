@@ -81,6 +81,7 @@ fn main() -> Result<()> {
         with_order: false,
         with_tx: false,
         columns: None,
+        market_columns_listed: false,
     };
     if std::env::var("CYCLE").is_ok_and(|v| v == "1") {
         let t = Instant::now();

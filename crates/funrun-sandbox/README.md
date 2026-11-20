@@ -102,6 +102,103 @@ isolate that reached its heap limit, or whose heap limit changes, is dropped
 and recreated. Garbage of earlier contexts stays in the heap until the next
 GC; it is unreachable from JavaScript.
 
+### Adaptive Safe mode (V8 efficiency mode per function)
+
+`src/tiering.rs`. V8's flags are unchanged (`engine::V8_FLAGS`, TurboFan
+threshold 16000). Before each execution the worker gives its isolate one
+of two priorities (`v8::Isolate::SetPriority`, not wrapped by the `v8`
+crate: raw FFI to `librusty_v8.a`):
+
+- **Normal** (`kUserBlocking`, V8's default): exactly what ran before;
+- **Safe** (`kUserVisible`, V8's efficiency mode): TurboFan held back,
+  functions stay in Maglev. Long scans OSR-compiled again in each execution
+  (fresh context) win; code that needs TurboFan loses.
+
+Each `(bundle hash, function)` of the account's process learns which one is
+faster, and runs it:
+
+- executions run Normal first; small functions (Normal median CPU < 3 ms)
+  never leave Normal;
+- then one Safe probe at a time, only for arguments of a size Normal
+  executions already had, and only when the slowest of them used less than
+  50 % of *this* execution's CPU and wall limits (limits vary with the
+  account's budget); a probe never reported (worker gone) is forgotten
+  after the longest its execution could last (and its key is never evicted
+  meanwhile). Probes start only once the worker's isolate has the bundle's
+  Safe copy (compiled after a run, unbilled); a run that compiled the
+  bundle (new isolate) is no sample;
+- billing: always the CPU an execution used, in every mode (no discount).
+  Learning may cost a little more, once per function and bundle version:
+  a few probes that turn out slower (the adversarial benches below: +15 to
+  +30 ms in all over their first 12 executions);
+- a probe is compared only with a Normal execution of the same size
+  (arguments of about the same length, history read within 10 %), in both
+  orders (Safe after Normal and Normal after Safe, so that a run of the
+  same work being cheaper the second time cancels out); with 3 pairs of
+  each order, Safe only if the geometric mean of the two medians is ≤ 0.93;
+  ties stay Normal. Costs are CPU per MiB read for executions that read
+  history, CPU otherwise; the class (reading or not) with the most CPU
+  decides, and a key is learned again (twice at most) when the other class
+  overtakes it (an `onWorker` that polls for a while, then scans); only
+  probes that fall in the deciding class count toward the 32-probe budget
+  (128 probes in all at most);
+- a key decided Safe runs Normal for arguments of a size never run in
+  Safe, when this execution's limits are below twice the slowest Safe run
+  of that size, and one execution in 32 (a control); those Normal runs keep
+  its Normal baseline, so drift shows on keys that read history too;
+- no periodic re-check: a key decided Safe is learned again only on drift
+  (the median Safe/Normal ratio of its Safe runs against Normal runs of the
+  same size 15 % above the learned one, after 32 Safe runs and 10
+  minutes); a Safe execution hitting a limit turns the key Normal for
+  good, and one out of CPU, wall time or stack fails with
+  `safe_mode_limit` (Infrastructure), billed and measured as used: funrun
+  runs it again at once, in Normal, giving back its workflow attempt (not
+  its budget), once per job (`Job::safe_retried`); a second one follows the
+  usual retry policy. Its side effects may be redone, as for any retry; 32 probes without enough pairs: Normal for 10 minutes, then the
+  learning goes on (pairs kept). A new bundle version is a new key;
+- Safe executions run their own compiled copy of the bundle in the
+  isolate (same source and name, different host-defined options: another
+  script for V8's compilation cache, same stack traces, compiled from the
+  same code cache), so tiering decisions V8 caches on Normal functions never
+  leak into a Safe execution nor the reverse. The copy is compiled after an
+  execution (or when a recycled isolate is prewarmed) once a key of the
+  bundle runs Safe or is ready to probe, and dropped after an execution
+  once none does; at most 16 Safe copies per isolate, apart from the 64
+  Normal bundles (they never push one out), the least recently used evicted
+  first; a full Safe cache makes room only for a bundle decided Safe (with
+  more than 16 bundles decided Safe on an isolate, a bundle still learning
+  waits for a slot there; it learns on the other isolates). The Normal copy
+  is always kept. No cleanup, no GC, no code cache drop in the execution
+  path;
+- at most 512 keys per process, least recently used evicted one at a time;
+  the state is shared by the workers under one mutex.
+
+Each decision is one line on the sandbox's stderr (relayed to funrun's
+log): `funrun-sandbox: adaptive-safe <hash> <function>: Safe|Normal (normal
+…, safe …, safe/normal … = … after Normal x … after Safe, n+m pairs, k
+probes)`.
+
+**Kill switch**: `FUNRUN_ADAPTIVE_SAFE=0` (or `off`, `false`, `no`) on the
+funrun service (forwarded to the sandboxes): no `SetPriority` call at all,
+exactly the behaviour before. Default: on.
+
+Measured 2026-11-19 (`taskset -c 2-5`, CPU pressure ≤ 20 % before each run,
+3 rounds, medians):
+
+| Workload | today | feature | |
+| --- | --- | --- | --- |
+| real prod `swr-pipeline` replay, total CPU billed (3 rounds) | after learning 54.1 s, learning 53.9 s | after 50.8 s (learned Safe in 2 rounds: −12 %, −14 %; 1 learned Normal), learning 55.2 s | −6 % after (median); learning +2.4 % |
+| real prod `zyrkv2` replay (analyze, backtest, reality, paper), total after learning | 57.3 s | 57.3 s (Normal, but `backtest` Safe in 1 round: 21.6 s against 23.3–23.6) | learning: −1.6 % |
+| `examples/adaptive_safe_bench.rs` `osr_scan` (scan of `bench/build-fresh.mjs`), 16 rounds | 51.7 ms, peak RSS 167–187 MiB | 45.0 ms, peak RSS 166–187 MiB (Safe) | −12 %, RSS = |
+| 300 functions × 1000 calls / 50 × 3000 / hybrid / `poly_deopt` / long object loop | 20.3 / 6.28 / 54.3 / 7.19 / 44.6 ms | 20.3 / 6.15 / 53.7 / 7.04 / 43.5 ms (all Normal) | noise |
+| tiny handler | 0.50 ms | 0.49 ms (never probed) | noise |
+| `rss8` (8 streams, recycling on): CPU per execution / peak RSS | 9.19 ms / 987 MiB | 9.22 ms / 987 MiB | = |
+
+Sandbox peak RSS in the replays: swr 878 → 893 MiB (medians of 3; ranges 868–932 and 851–937), zyrkv2 −5 %. The Normal
+copy is always kept; Safe copies are synced after `Finished` so the next execution stays on
+its isolate (`osr_scan`, 6 rounds: peak RSS 178 → 167 MiB medians, bimodal 165/185 in both modes).
+Billing is the CPU used: learning costs +8 ms (300 functions × 1000 calls), +15 ms (hybrid) once per key; `rss8` was measured before the review fixes.
+
 ## Limits and codes
 
 All in `ExecLimits`; codes are stable (`src/codes.rs`).
@@ -123,7 +220,7 @@ Other failures: `program_error`, `invalid_program`, `unknown_function`,
 `invocation_depth`, `unawaited_operation`, `program_stalled`,
 `invalid_result`, `invalid_argument` (User); `cancelled` (Limit, see the
 contract notes in the report); `unknown_bundle`, `sandbox_shutdown`,
-`duplicate_execution`, `sandbox_error` (Infrastructure). Read errors keep
+`duplicate_execution`, `sandbox_error`, `safe_mode_limit` (Infrastructure). Read errors keep
 the reader's code: `invalid_window`, `partial_coverage` (User);
 `history_preparing`, `storage_busy`, `history_unavailable` (Infrastructure).
 

@@ -31,6 +31,7 @@ fn read(reader: &ColumnsReader, scope: Scope, since: i64, until: i64) -> Result<
         with_order: false,
         with_tx: false,
         columns: None,
+        market_columns_listed: false,
     };
     let mut out = Vec::new();
     while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {

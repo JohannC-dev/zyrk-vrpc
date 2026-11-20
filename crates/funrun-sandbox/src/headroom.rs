@@ -415,6 +415,9 @@ pub struct SandboxStats {
     pub cache_misses: AtomicU64,
     /// Code caches produced after executions (richer than the one of Load).
     pub cache_refreshed: AtomicU64,
+    /// Bundles compiled inside an execution (billed): none on a kept or
+    /// prewarmed isolate.
+    pub compiled_in_run: AtomicU64,
     /// Executions stopped by the headroom.
     pub sheds: AtomicU64,
     /// Isolate cleanups after executions (trim threshold).

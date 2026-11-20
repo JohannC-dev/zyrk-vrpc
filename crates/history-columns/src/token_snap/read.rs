@@ -744,6 +744,7 @@ fn creations_of(
                 with_order: false,
                 with_tx: false,
                 columns: None,
+                market_columns_listed: false,
             };
             let Some(b) = reader.read_hour(&r)? else {
                 break;

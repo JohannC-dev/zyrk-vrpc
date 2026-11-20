@@ -26,7 +26,7 @@ use eval::{CPlan, Creation, Creations, Groups, HourPlan, Shared, StageValues};
 use funrun_proto::columns::{BatchSource, ReadError, ReadRequest, Scope, SideFilter};
 use funrun_proto::compute::{self as pc, ComputeResult, Control, Plan, Stats, Window};
 use hour::{Create, Key, Keys, Piece};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -84,6 +84,54 @@ pub const TOKEN_READS_MAX: usize = 64;
 /// Trades of an open hour per piece.
 const OPEN_PIECE: usize = 1 << 16;
 
+/// The columns of a token read that [`Piece::push_rows`] takes (all
+/// pre-decoded: [`column::FAST`]), `trader` aside (only when a plan reads it:
+/// [`reads_trader`]).
+const TOKEN_COLUMNS: u64 = {
+    use funrun_proto::columns::column::*;
+    TIME_MS
+        | SIDE
+        | PROTOCOL
+        | QUOTE_MINT
+        | QUOTE_RAW
+        | TOKEN_RAW
+        | TOKEN_DECIMALS
+        | QUOTE_DECIMALS
+        | LINE
+        | OP
+        | SLOT
+};
+const _: () = assert!(
+    (TOKEN_COLUMNS
+        | funrun_proto::columns::column::TRADER
+        | funrun_proto::columns::column::M_FLAGS)
+        & !funrun_proto::columns::column::FAST
+        == 0
+);
+
+/// Whether `p` reads the trader of a trade: groups by it, filters or
+/// measures it, `isCreator` (the trader against the creator), anchors (their
+/// items carry it).
+fn reads_trader(p: &Plan) -> bool {
+    p.anchors.is_some()
+        || p.group_by.iter().any(|k| matches!(k, pc::GroupKey::Trader))
+        || p.needs(pc::Field::Trader)
+        || p.needs(pc::Field::IsCreator)
+}
+
+/// Plans scanning hours whose trades can only be of known mints (their
+/// `tokens`, those created in their `created` window): at most this many
+/// per sealed hour of the call, at most [`BLOCK_FILTER_MAX`] in all, and at
+/// most [`BLOCK_FILTER_LISTED_PER_HOUR`] per hour from `tokens` lists, the
+/// call reads of each hour's derived file only the chunks of the blocks the
+/// mints' postings name. Postings cost random index reads per mint, large
+/// for a busy token (its rows list many blocks), small for a token created
+/// in the window: listed mints are held to fewer. Most chunks wanted: the
+/// file is read whole (`DerivedHour::open_blocks`).
+const BLOCK_FILTER_PER_HOUR: usize = 1024;
+const BLOCK_FILTER_LISTED_PER_HOUR: usize = 128;
+const BLOCK_FILTER_MAX: usize = 2048;
+
 /// CPU time of the calling thread, ns.
 pub fn thread_cpu_ns() -> u64 {
     let mut t = libc::timespec {
@@ -93,6 +141,25 @@ pub fn thread_cpu_ns() -> u64 {
     // SAFETY: plain clock read into a local.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// Threads a call's finishing work may use, and where their CPU time is
+/// charged (the call's).
+#[derive(Clone, Copy)]
+pub(crate) struct Par<'a> {
+    pub threads: usize,
+    pub cpu: &'a AtomicU64,
+}
+
+impl Par<'_> {
+    /// Runs `f` (on a thread of its own), charging its CPU time.
+    pub fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
+        let c = thread_cpu_ns();
+        let r = f();
+        self.cpu
+            .fetch_add(thread_cpu_ns().saturating_sub(c), Ordering::Relaxed);
+        r
+    }
 }
 
 /// What a call reads: an hour of the store or of the live index, or one
@@ -180,6 +247,56 @@ impl Order {
     }
 }
 
+/// The blocks of sealed hours where some mints have trades (their postings),
+/// with what each hour was when they were read: used for an hour only while
+/// it is still that seal.
+struct HourBlocks {
+    hours: HashMap<i64, ([u8; 32], derived::Content, BTreeSet<u32>)>,
+}
+impl HourBlocks {
+    /// The blocks of the hour `files` planned, whose content hash is `seal`
+    /// (`None`: sealed again since, or not known).
+    fn of(
+        &self,
+        files: &token_history::thp2::HourFiles,
+        seal: derived::Content,
+    ) -> Option<&BTreeSet<u32>> {
+        let (revision, s, blocks) = self.hours.get(&files.hour)?;
+        (*revision == files.revision && *s == seal).then_some(blocks)
+    }
+}
+
+/// Every mint whose trades some plan can count (`HourPlan::tok`: in its
+/// `tokens`, created in its `created` window), and how many mints `tokens`
+/// lists name; `None`: any mint can be.
+fn passing_mints(plans: &[Plan], creations: &Creations) -> Option<(Vec<String>, usize)> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
+    for p in plans {
+        let created = |k: &Key| creations.first_in(k, p.creation_window()).is_some();
+        match (&p.tokens, p.created) {
+            (Some(t), None) => {
+                out.extend(t.iter().cloned());
+                listed.extend(t.iter().map(String::as_str));
+            }
+            (Some(t), Some(_)) => {
+                out.extend(t.iter().filter(|m| created(&Key::of(m))).cloned());
+                listed.extend(t.iter().map(String::as_str));
+            }
+            (None, Some(_)) => out.extend(
+                creations
+                    .by_mint
+                    .keys()
+                    .filter(|k| created(k))
+                    .map(Key::text),
+            ),
+            (None, None) => return None,
+        }
+    }
+    let listed = listed.len();
+    Some((out.into_iter().collect(), listed))
+}
+
 /// Hours read by a call, by source.
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -211,6 +328,11 @@ fn loading_bytes(keys: &Keys, pieces: &[Piece], creates: usize) -> u64 {
     keys.bytes() + pieces.iter().map(Piece::bytes).sum::<u64>() + creates as u64 * CREATE_BYTES
 }
 
+/// Rows of a result below which its texts, order and columns are built on
+/// one thread (tests lower it: the result is the same either way).
+#[doc(hidden)]
+pub static PARALLEL_FINISH_MIN_ROWS: AtomicUsize = AtomicUsize::new(1 << 16);
+
 /// Largest estimate a call of this process reached (tests, benches).
 #[doc(hidden)]
 pub static PEAK_ESTIMATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -222,6 +344,14 @@ struct Run<'a> {
     order: bool,
     /// A plan reads `signalFlags`.
     signals: bool,
+    /// A plan reads the trader ([`reads_trader`]).
+    trader: bool,
+    /// A plan reads `marketFlags` (else a token read leaves the column out:
+    /// a window cutting an hour is then still served from the derived file).
+    market_flags: bool,
+    /// The blocks of the sealed hours the plans of the call can need
+    /// (`None`: every block).
+    blocks: Option<HourBlocks>,
     abort: AtomicBool,
     error: Mutex<Option<anyhow::Error>>,
     count: Mutex<Count>,
@@ -231,6 +361,9 @@ struct Run<'a> {
     merged: AtomicU64,
     /// Bytes of the jobs' outputs waiting to be merged.
     pending: AtomicU64,
+    /// Bytes of the anchored plans' streams and the batches queued for them
+    /// (`anchor::Shards`).
+    streams: AtomicU64,
     /// Bytes of each worker's job in progress (its input and groups).
     working: Vec<AtomicU64>,
 }
@@ -287,6 +420,7 @@ impl Run<'_> {
         self.kept.load(Ordering::Relaxed)
             + self.merged.load(Ordering::Relaxed)
             + self.pending.load(Ordering::Relaxed)
+            + self.streams.load(Ordering::Relaxed)
             + self
                 .working
                 .iter()
@@ -329,6 +463,39 @@ trait Work: Sync {
     /// The pass reads only creations.
     fn creations_only(&self) -> bool {
         false
+    }
+}
+
+/// What a pass's threads do besides their jobs and the merge: feeding the
+/// anchored plans' streams (`anchor::Shards`).
+trait Helper: Sync {
+    /// Does one piece of it on thread `who`; answers whether there was one.
+    fn help(&self, who: usize) -> Result<bool>;
+    /// Nothing left to do (once every output is merged).
+    fn idle(&self) -> bool;
+}
+
+/// [`Helper`] of the anchored plans of a pass.
+struct StreamHelp<'a> {
+    shards: &'a anchor::Shards,
+    plans: &'a [CPlan],
+    run: &'a Run<'a>,
+}
+
+impl Helper for StreamHelp<'_> {
+    fn help(&self, who: usize) -> Result<bool> {
+        let trades = |n: u64| {
+            self.run.control.trades.fetch_add(n, Ordering::Relaxed);
+        };
+        if !self.shards.help(self.plans, who, &trades) {
+            return Ok(false);
+        }
+        self.shards.publish(&self.run.streams);
+        self.run.memory(0)?;
+        Ok(true)
+    }
+    fn idle(&self) -> bool {
+        self.shards.inflight() == 0
     }
 }
 
@@ -419,18 +586,22 @@ impl ColumnsReader {
                 v.into_values().collect()
             }
         };
-        let run = Run {
+        let mut run = Run {
             control,
             order: plans
                 .iter()
                 .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
             signals: plans.iter().any(|p| p.needs(pc::Field::SignalFlags)),
+            trader: plans.iter().any(reads_trader),
+            market_flags: plans.iter().any(|p| p.needs(pc::Field::MarketFlags)),
+            blocks: None,
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
             count: Mutex::new(Count::default()),
             kept: AtomicU64::new(0),
             merged: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            streams: AtomicU64::new(0),
             working: (0..64).map(|_| AtomicU64::new(0)).collect(),
         };
         let mut passes = 0u64;
@@ -438,21 +609,46 @@ impl ColumnsReader {
         let mut creations = Creations::default();
         if mains.iter().chain(&stages).any(|p| p.needs_creations) {
             let work = CreationsWork { window: hull };
-            self.run_pass(&jobs, hull, &work, &run, &mut |out: Vec<(
-                Key,
-                Creation,
-            )>| {
-                for (k, c) in out {
-                    creations.add(k, c);
-                }
-                Ok(())
-            })?;
+            self.run_pass(
+                &jobs,
+                hull,
+                &work,
+                &run,
+                &mut |out: Vec<(Key, Creation)>| {
+                    for (k, c) in out {
+                        creations.add(k, c);
+                    }
+                    Ok(())
+                },
+                None,
+            )?;
             creations.finish();
             passes += 1;
             run.kept.store(creations.bytes(), Ordering::Relaxed);
             run.memory(0)?;
             // Hours read again by the next pass: counted once.
             *run.count.lock().unwrap() = Count::default();
+        }
+        // The blocks the next passes can need, once the creations are known.
+        if tokens.is_none() && self.options.compute_blocks {
+            let sealed_hours: Vec<i64> = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Sealed(h) => Some(*h),
+                    _ => None,
+                })
+                .collect();
+            let n = sealed_hours.len();
+            if let Some((mints, listed)) = passing_mints(plans, &creations)
+                && listed <= n * BLOCK_FILTER_LISTED_PER_HOUR
+                && mints.len() <= (n * BLOCK_FILTER_PER_HOUR).min(BLOCK_FILTER_MAX)
+                && n > 0
+            {
+                // Postings that cannot be read: every block, as before.
+                run.blocks = self
+                    .hour_blocks(&mints, &sealed_hours, control.budget.threads, &run)
+                    .ok();
+            }
         }
         // 2. Stages.
         let mut stage_values: Vec<StageValues> = Vec::new();
@@ -489,6 +685,10 @@ impl ColumnsReader {
         let (groups, mut keys) = self.run_plans(&jobs, hull, &mains, &shared, &run)?;
         passes += 1;
         let count = *run.count.lock().unwrap();
+        let par = Par {
+            threads: pass_threads(&run, &jobs),
+            cpu: control.cpu_ns,
+        };
         let mut out = Vec::with_capacity(plans.len());
         // Finishing: the groups of the plans not finished yet, the call's
         // keys and the results so far are held; each plan's rows and texts
@@ -511,7 +711,7 @@ impl ColumnsReader {
             run.merged
                 .store(left + keys.bytes() + results, Ordering::Relaxed);
             let (columns, length) =
-                eval::finish(p, g, &mut keys, control.budget.result_rows, &|extra| {
+                eval::finish(p, g, &mut keys, control.budget.result_rows, par, &|extra| {
                     run.memory(extra)
                 })?;
             results += columns
@@ -558,58 +758,89 @@ impl ColumnsReader {
         shared: &Shared,
         run: &Run,
     ) -> Result<(Vec<Groups>, Keys)> {
-        let work = PlansWork { plans, shared };
-        let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
-        let mut streams: Vec<Option<anchor::Stream>> = plans
+        let threads = pass_threads(run, jobs);
+        // Anchored plans: their streams cut by token, fed on the pass's
+        // threads (the merger only interns their keys, in job order).
+        let shards = plans
             .iter()
-            .map(|p| p.anchored.then(|| anchor::Stream::new(p)))
-            .collect();
+            .any(|p| p.anchored)
+            .then(|| anchor::Shards::new(plans, threads * 2));
+        let work = PlansWork {
+            plans,
+            shared,
+            shards: shards.as_ref().map_or(1, anchor::Shards::len),
+        };
+        let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
         let mut keys = Keys::default();
-        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk, hour): (
-            Vec<Groups>,
-            Keys,
-            Option<i64>,
-        )| {
-            for (((p, g), st), mut h) in plans
-                .iter()
-                .zip(groups.iter_mut())
-                .zip(streams.iter_mut())
-                .zip(hg)
-            {
-                match st {
-                    Some(st) => {
-                        let before = st.work;
-                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys, hour);
-                        run.control
-                            .trades
-                            .fetch_add(st.work - before, Ordering::Relaxed);
-                        g.skipped += h.skipped;
-                        g.trades += h.trades;
+        let helper = shards
+            .as_ref()
+            .map(|shards| StreamHelp { shards, plans, run });
+        self.run_pass(
+            jobs,
+            hull,
+            &work,
+            run,
+            &mut |(hg, hk, hour, mut splits): PlansOut| {
+                let mut fed = Vec::with_capacity(plans.len());
+                for (((p, g), h), split) in plans
+                    .iter()
+                    .zip(groups.iter_mut())
+                    .zip(hg)
+                    .zip(splits.iter_mut())
+                {
+                    match split.take() {
+                        Some(s) => {
+                            // The ids a single stream gave, in its order.
+                            fed.push(Some((anchor::intern(&s.used, &hk, &mut keys), s.parts)));
+                            g.skipped += h.skipped;
+                            g.trades += h.trades;
+                        }
+                        None => {
+                            fed.push(None);
+                            g.merge(p, h, &hk, &mut keys);
+                        }
                     }
-                    None => g.merge(p, h, &hk, &mut keys),
+                }
+                if let (Some(shards), Some(helper)) = (&shards, &helper) {
+                    // At most two jobs queued ahead of each shard's streams
+                    // (memory): counted per shard, so one slow shard (a token
+                    // with most of the trades) cannot queue more.
+                    while shards.deepest() >= 2 && !run.stopped() {
+                        if !helper.help(threads)? {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                    }
+                    shards.push(hour, fed);
+                    shards.publish(&run.streams);
+                }
+                let mem = groups.iter().map(Groups::mem).sum::<u64>() + keys.bytes();
+                run.merged.store(mem, Ordering::Relaxed);
+                run.memory(0)
+            },
+            helper.as_ref().map(|h| h as &dyn Helper),
+        )?;
+        if let Some(shards) = shards {
+            let rows = shards.finish(
+                plans,
+                Par {
+                    threads,
+                    cpu: run.control.cpu_ns,
+                },
+            );
+            for (g, rows) in groups.iter_mut().zip(rows) {
+                if rows.is_some() {
+                    g.anchor_rows = rows;
                 }
             }
-            let mem = groups.iter().map(Groups::mem).sum::<u64>()
-                + streams
-                    .iter()
-                    .flatten()
-                    .map(anchor::Stream::mem)
-                    .sum::<u64>()
-                + keys.bytes();
-            run.merged.store(mem, Ordering::Relaxed);
-            run.memory(0)
-        })?;
-        for ((p, g), st) in plans.iter().zip(groups.iter_mut()).zip(streams) {
-            if let Some(mut st) = st {
-                st.finish(p);
-                g.anchor_rows = Some(st.rows);
-            }
+            run.streams.store(0, Ordering::Relaxed);
         }
         Ok((groups, keys))
     }
 
     /// Runs `work` over `jobs` on the call's workers; `merge` takes the
-    /// outputs in job order, on a thread of its own.
+    /// outputs in job order, on a thread of its own. `helper`: more work
+    /// the workers and the merger do when they would wait (and before a
+    /// new job), until it is idle once every output is merged.
     fn run_pass<W: Work>(
         &self,
         jobs: &[Job],
@@ -617,13 +848,9 @@ impl ColumnsReader {
         work: &W,
         run: &Run,
         merge: &mut (dyn FnMut(W::Out) -> Result<()> + Send),
+        helper: Option<&dyn Helper>,
     ) -> Result<()> {
-        let threads = run
-            .control
-            .budget
-            .threads
-            .clamp(1, 64)
-            .min(jobs.len().max(1));
+        let threads = pass_threads(run, jobs);
         let next = AtomicUsize::new(0);
         // Outputs waiting for their turn (`None`: nothing to merge), and the
         // next job to merge.
@@ -632,11 +859,45 @@ impl ColumnsReader {
         let turn = Condvar::new();
         let ahead = threads * 2;
         let creations_only = work.creations_only();
+        // Every output merged (the merger only helps from then on).
+        let merged_all = AtomicBool::new(false);
+        // One piece of the helper's work on thread `who` (false: none, or
+        // the call failed).
+        let assist = |who: usize, cpu: &mut u64| -> bool {
+            let Some(h) = helper else { return false };
+            match h.help(who).and_then(|did| run.charge(cpu).map(|_| did)) {
+                Ok(did) => did,
+                Err(e) => {
+                    run.fail(e);
+                    turn.notify_all();
+                    false
+                }
+            }
+        };
+        // Helps until the helper is idle once every output is merged.
+        let drain = |who: usize, cpu: &mut u64| {
+            let Some(h) = helper else { return };
+            loop {
+                if run.stopped() || (merged_all.load(Ordering::Acquire) && h.idle()) {
+                    break;
+                }
+                if !assist(who, cpu) {
+                    let g = state.lock().unwrap();
+                    drop(turn.wait_timeout(g, Duration::from_millis(2)).unwrap());
+                }
+            }
+        };
+        let wait = if helper.is_some() {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(20)
+        };
         std::thread::scope(|s| {
             for w in 0..threads {
                 let next = &next;
                 let state = &state;
                 let turn = &turn;
+                let (assist, drain) = (&assist, &drain);
                 s.spawn(move || {
                     let slot = &run.working[w];
                     let mut cpu = thread_cpu_ns();
@@ -649,13 +910,24 @@ impl ColumnsReader {
                         }
                     };
                     while !run.stopped() {
+                        if assist(w, &mut cpu) {
+                            continue;
+                        }
                         let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(job) = jobs.get(k) else { break };
+                        let Some(job) = jobs.get(k) else {
+                            drain(w, &mut cpu);
+                            break;
+                        };
                         {
                             // Not too far ahead of the merge (memory).
                             let mut g = state.lock().unwrap();
                             while k >= g.1 + ahead && !run.stopped() {
-                                g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                                drop(g);
+                                let did = assist(w, &mut cpu);
+                                g = state.lock().unwrap();
+                                if !did && k >= g.1 + ahead {
+                                    g = turn.wait_timeout(g, wait).unwrap().0;
+                                }
                             }
                         }
                         // Until the job publishes what it holds: a sealed
@@ -707,7 +979,12 @@ impl ColumnsReader {
                                 turn.notify_all();
                                 break Some((o, bytes));
                             }
-                            g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                            drop(g);
+                            let did = assist(threads, &mut cpu);
+                            g = state.lock().unwrap();
+                            if !did && !g.0.contains_key(&g.1) {
+                                g = turn.wait_timeout(g, wait).unwrap().0;
+                            }
                         }
                     };
                     let Some((o, bytes)) = item else { break };
@@ -718,12 +995,17 @@ impl ColumnsReader {
                         turn.notify_all();
                         break;
                     }
+                    // Helpers waiting: the merge may have queued work.
+                    turn.notify_all();
                     if let Err(e) = run.charge(&mut cpu) {
                         run.fail(e);
                         turn.notify_all();
                         break;
                     }
                 }
+                merged_all.store(true, Ordering::Release);
+                turn.notify_all();
+                drain(threads, &mut cpu);
                 let _ = run.charge(&mut cpu);
             });
             let _ = merger.join();
@@ -808,9 +1090,14 @@ impl ColumnsReader {
                     signals: None,
                 }));
             }
-        } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
-            .and_then(|d| d.check(&files, seal).map(|_| d))
-            .inspect_err(|u| derived::report(&files.name, u))
+        } else if let Ok(d) = match run.blocks.as_ref().and_then(|b| b.of(&files, seal)) {
+            Some(blocks) => {
+                derived::DerivedHour::open_blocks(&self.dir, &files.name, blocks, run.trader)
+            }
+            None => derived::DerivedHour::open(&self.dir, &files.name),
+        }
+        .and_then(|d| d.check(&files, seal).map(|_| d))
+        .inspect_err(|u| derived::report(&files.name, u))
             && let Ok(mut keys) = d.keys().inspect_err(|e| {
                 derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
             })
@@ -962,6 +1249,123 @@ impl ColumnsReader {
         })
     }
 
+    /// The blocks of sealed hours `hours` where `mints` have trades: the
+    /// hours' rows (revision, content hash) in one read transaction, then
+    /// the mints' postings on `threads` connections at once (random index
+    /// reads: a cold read waits on the disk for several together). Postings
+    /// read after a new seal of an hour are not used for it: that seal has
+    /// another revision than the one read first ([`HourBlocks::of`]).
+    fn hour_blocks(
+        &self,
+        mints: &[String],
+        hours: &[i64],
+        threads: usize,
+        run: &Run,
+    ) -> Result<HourBlocks> {
+        let (first, last) = (
+            hours.iter().min().copied().unwrap_or(0),
+            hours.iter().max().copied().unwrap_or(0),
+        );
+        let c = self.conn(None)?;
+        let read = token_history::thp2::in_read_tx(&c.store.db, || {
+            let db = &c.store.db;
+            let mut hours_of: HashMap<i64, ([u8; 32], derived::Content, BTreeSet<u32>)> =
+                HashMap::new();
+            for &h in hours {
+                if let Some(row) = token_history::thp2::hour_row(db, h)? {
+                    hours_of.insert(
+                        h,
+                        (
+                            row.revision(),
+                            derived::content_hash(db, h)?,
+                            BTreeSet::new(),
+                        ),
+                    );
+                }
+            }
+            Ok(hours_of)
+        });
+        let mut hours_of = read?;
+        self.give(c);
+        // Each day's rows of the hours scanned only (an older index: the
+        // day's row), as `sealed::token_plan` reads them.
+        let days: Vec<(i64, i64, i64)> = (first.div_euclid(24)..=last.div_euclid(24))
+            .map(|d| (d, (first - d * 24).max(0), (last - d * 24).min(23)))
+            .collect();
+        let postings = |mints: &[String]| -> Result<Vec<(i64, u32)>> {
+            // Its CPU charged to the call; stopped with it.
+            let mut cpu = thread_cpu_ns();
+            let c = self.conn(None)?;
+            let s = &c.store;
+            let out = token_history::thp2::in_read_tx(&s.db, || {
+                let table = token_history::thp2::TokenLayout::of(&s.db)?.blocks();
+                let mut day_rows = s.db.prepare_cached(&format!(
+                    "SELECT hod,blocks FROM {table} WHERE mint=?1 AND day=?2 AND hod=-1"
+                ))?;
+                let mut hour_rows = s.db.prepare_cached(&format!(
+                    "SELECT hod,blocks FROM {table} WHERE mint=?1 AND day=?2 AND hod>=?3 AND hod<=?4"
+                ))?;
+                let mut ids: Vec<u32> = Vec::with_capacity(mints.len());
+                for m in mints {
+                    if let Some(id) = s.id(m)? {
+                        ids.push(id);
+                    }
+                }
+                // In id order: a mint's rows are next to each other.
+                ids.sort_unstable();
+                let mut out = Vec::new();
+                for id in ids {
+                    if run.stopped() {
+                        anyhow::bail!("stopped");
+                    }
+                    for &(day, lo, hi) in &days {
+                        for mut q in [
+                            day_rows.query(rusqlite::params![id, day])?,
+                            hour_rows.query(rusqlite::params![id, day, lo, hi])?,
+                        ] {
+                            while let Some(row) = q.next()? {
+                                let (hod, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+                                for e in token_history::thp2::parse_entries(&data, 4)? {
+                                    if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
+                                        out.push((day * 24 + e[0] as i64, u32::try_from(e[1])?));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            });
+            if out.is_ok() {
+                self.give(c);
+            }
+            run.charge(&mut cpu)?;
+            out
+        };
+        let per = mints.len().div_ceil(threads.clamp(1, 16)).max(1);
+        let found: Vec<Result<Vec<(i64, u32)>>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = mints
+                .chunks(per)
+                .map(|part| sc.spawn(move || postings(part)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("postings thread")))
+                })
+                .collect()
+        });
+        for part in found {
+            for (h, b) in part? {
+                if let Some(x) = hours_of.get_mut(&h) {
+                    x.2.insert(b);
+                }
+            }
+        }
+        Ok(HourBlocks { hours: hours_of })
+    }
+
     /// One token over the call's window, read as `ctx.data` reads it: one
     /// piece per hour (plain reads), or its creations (reads with events).
     /// What it holds so far is published in `slot` after every hour read,
@@ -981,6 +1385,10 @@ impl ColumnsReader {
         let mut after = None;
         let mut held = 0u64;
         let far = Instant::now() + Duration::from_secs(365 * 86_400);
+        // Creations need the events, the on-chain order its own columns
+        // (and its `market.flags` chain bits follow it): both read whole, as
+        // every read with derived reads off (`ReadOptions::derived_reads`).
+        let fast = self.options.derived_reads && !creations_only && !run.order;
         while !run.stopped() {
             let r = ReadRequest {
                 scope: Scope::Token(mint.to_owned()),
@@ -993,11 +1401,20 @@ impl ColumnsReader {
                 // Trades are a plain read's (a read with events makes the
                 // operations of some event rows, a migration's buy, events);
                 // creations come from a read with events.
-                with_market: true,
+                with_market: !fast,
                 with_events: creations_only,
                 with_order: run.order && !creations_only,
                 with_tx: false,
-                columns: None,
+                // Only the columns a piece takes (`Piece::push_rows`): the
+                // read is then served from the derived files when current
+                // (`crate::slim`, same values), else from the blocks.
+                columns: fast.then_some({
+                    use funrun_proto::columns::column::{M_FLAGS, TRADER};
+                    TOKEN_COLUMNS
+                        | if run.trader { TRADER } else { 0 }
+                        | if run.market_flags { M_FLAGS } else { 0 }
+                }),
+                market_columns_listed: false,
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
             let Some(b) = got.batch else { break };
@@ -1044,6 +1461,15 @@ impl ColumnsReader {
             signals: None,
         })
     }
+}
+
+/// Workers of a pass over `jobs`.
+fn pass_threads(run: &Run, jobs: &[Job]) -> usize {
+    run.control
+        .budget
+        .threads
+        .clamp(1, 64)
+        .min(jobs.len().max(1))
 }
 
 /// A token read's target for every trade of `key`.
@@ -1103,12 +1529,25 @@ impl Work for CreationsWork {
 struct PlansWork<'a> {
     plans: &'a [CPlan],
     shared: &'a Shared<'a>,
+    /// Shards of the anchored plans' items (`anchor::Shards`).
+    shards: usize,
 }
 
+/// A job's groups per plan, its dictionary and hour file, and per anchored
+/// plan its items cut by shard.
+type PlansOut = (Vec<Groups>, Keys, Option<i64>, Vec<Option<anchor::Split>>);
+
 impl Work for PlansWork<'_> {
-    type Out = (Vec<Groups>, Keys, Option<i64>);
+    type Out = PlansOut;
     fn out_bytes(&self, out: &Self::Out) -> u64 {
-        out.0.iter().map(Groups::mem).sum::<u64>() + out.1.bytes()
+        out.0.iter().map(Groups::mem).sum::<u64>()
+            + out.1.bytes()
+            + out
+                .3
+                .iter()
+                .flatten()
+                .map(anchor::Split::bytes)
+                .sum::<u64>()
     }
     fn work(&self, mut input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out> {
         let mut groups: Vec<Groups> = self.plans.iter().map(Groups::new).collect();
@@ -1185,17 +1624,23 @@ impl Work for PlansWork<'_> {
                     if run.stopped() {
                         break;
                     }
+                    // Not read: none of its trades can pass a plan.
+                    if !d.has(i) {
+                        continue;
+                    }
                     let mut p = d.piece(i, keys)?;
                     flags(*h, &mut p)?;
                     each(*h, &p, &mut groups)?;
                 }
             }
         }
+        let mut splits = Vec::with_capacity(self.plans.len());
         for (p, g) in self.plans.iter().zip(groups.iter_mut()) {
-            if p.anchored {
+            splits.push(p.anchored.then(|| {
                 anchor::finish_items(&mut g.items);
-            }
+                anchor::split(std::mem::take(&mut g.items), &input.keys, self.shards)
+            }));
         }
-        Ok((groups, input.keys, input.hour))
+        Ok((groups, input.keys, input.hour, splits))
     }
 }

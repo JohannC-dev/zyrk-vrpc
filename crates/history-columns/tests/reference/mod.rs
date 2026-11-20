@@ -119,6 +119,7 @@ pub fn read_signals(
             with_order: false,
             with_tx: false,
             columns: Some(column::LINE | column::OP | column::SIGNAL_FLAGS),
+            market_columns_listed: false,
         };
         let Some(b) = reader.read_hour(&r).unwrap() else {
             break;
@@ -157,6 +158,7 @@ fn read_raw(
             with_order: order,
             with_tx: false,
             columns: None,
+            market_columns_listed: false,
         };
         let Some(b) = reader.read_hour(&r).unwrap() else {
             break;

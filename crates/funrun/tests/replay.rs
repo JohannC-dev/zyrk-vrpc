@@ -882,7 +882,33 @@ fn counter() -> String {
         ],
         "child": [ret(json!(null))],
         "flaky": [{"crashIfAttempt": 1}, ret(json!("ok"))],
+        "safeFlaky": [{"safeLimitTimes": 1}, ret(json!("ok"))],
     }))
+}
+
+/// An inline delivery's first `safe_mode_limit`: measured (the replay's
+/// usage counts both runs), retried at once with the same attempt number.
+#[tokio::test]
+async fn inline_deliveries_retry_a_first_safe_mode_limit_without_an_attempt() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 60_000);
+    h.deploy_ok("alice", "p", &counter()).await;
+    h.upstream.state().history = vec![trade(1, A, true)];
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": {"function": "safeFlaky", "trigger": {"kind": "trade", "mint": A}},
+            "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    let done = finish(&h, r["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let all = jobs(&h, r["id"].as_str().unwrap());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].attempt, 1, "{:?}", all[0]);
+    assert!(all[0].safe_retried);
+    assert_eq!(all[0].result, Some(json!("ok")));
+    assert_eq!(done["usage"]["attempts"], 2, "both runs measured");
+    h.close().await;
 }
 
 #[tokio::test]

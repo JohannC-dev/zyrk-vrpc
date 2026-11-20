@@ -208,6 +208,10 @@ pub struct Job {
     /// times `ExecLimits`' (`replay.rs`); 1 otherwise.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub scale: u32,
+    /// It already had its one retry that did not count as an attempt
+    /// (`crate::error::kinds::SAFE_MODE_LIMIT`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safe_retried: bool,
     pub usage: Usage,
     pub logs: Vec<Value>,
     pub status: JobStatus,
@@ -275,6 +279,7 @@ impl Job {
             subscription: input.subscription,
             replay: input.replay,
             scale: 1,
+            safe_retried: false,
             usage: Usage::default(),
             logs: Vec::new(),
             status: JobStatus::Queued,

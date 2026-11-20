@@ -59,6 +59,7 @@ fn main() -> Result<()> {
                     with_order: order,
                     with_tx: tx,
                     columns: None,
+                    market_columns_listed: false,
                 };
                 if let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                     trades += b.len;

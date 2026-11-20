@@ -4,6 +4,7 @@
 //! - [`compute`]: `ctx.compute` plans, run natively by the history reader.
 //! - [`ipc`]: messages between the orchestrator (`funrun`) and an account sandbox.
 //! - [`limits`]: the limits every component enforces.
+//! - [`many`]: `ctx.data.tokenTradesMany`, token reads of many mints hour by hour.
 //! - [`snapshots`]: `ctx.data.tokenSnapshots` / `creatorHistory` queries.
 //! - [`b64`]: base64 of binary storage values in IPC frames.
 //!
@@ -14,4 +15,5 @@ pub mod columns;
 pub mod compute;
 pub mod ipc;
 pub mod limits;
+pub mod many;
 pub mod snapshots;

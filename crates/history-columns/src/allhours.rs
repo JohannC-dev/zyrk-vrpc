@@ -71,10 +71,10 @@ impl AllHours {
     }
 }
 
-/// A token read's target for `key`: every side, every time, trades only,
-/// with their market columns (`market.flags`; `signed`: the signed virtual
-/// reserves too, which change nothing else).
-fn target(key: &str, signed: bool) -> Target<'_> {
+/// A token read's target for `key`: every side, every time, with market
+/// columns and signed virtual reserves. When `events` is true (for `cols.t2`
+/// v4), also collects pool event rows alongside trades (`keep_event_trades`).
+fn target(key: &str, events: bool, signed: bool) -> Target<'_> {
     Target {
         key,
         wallet: false,
@@ -83,7 +83,7 @@ fn target(key: &str, signed: bool) -> Target<'_> {
         until: i64::MAX,
         with_signatures: false,
         market: true,
-        events: false,
+        events,
         order: false,
         tx: false,
         signed_virtual: signed,
@@ -195,7 +195,9 @@ impl AllHours {
                 .collect();
             flat::resolve(&self.store, &mut ids, &mut self.external)?;
             for ((b, raw), f) in group.iter().zip(&raws).zip(flats) {
-                out.pieces.push(Piece::new(b.id));
+                let mut piece = Piece::new(b.id);
+                piece.extended = out.signals.is_none();
+                out.pieces.push(piece);
                 let at = out.pieces.len() - 1;
                 match f {
                     Some(f) => self.flat_block(hour, b, at, &f, &multi, &mut open, &mut out)?,
@@ -288,9 +290,14 @@ impl AllHours {
         }
         for (id, positions) in &order {
             let key = w.text(*id).map_err(|_| anyhow::anyhow!("mint word"))?;
-            let signed = out.signals.is_some();
-            let mut c = open.remove(key).unwrap_or_else(|| Carry::new(key, signed));
-            let t = target(key, signed);
+            if key.is_empty() {
+                continue;
+            }
+            let events = out.signals.is_none();
+            let mut c = open
+                .remove(key)
+                .unwrap_or_else(|| Carry::new(key, events, true));
+            let t = target(key, events, true);
             c.scan.block_start(b.id, b.row_start);
             flat::select(
                 &t,
@@ -364,11 +371,14 @@ impl AllHours {
             }
         }
         for (mint, ps) in order.iter().zip(&positions) {
-            let signed = out.signals.is_some();
+            if mint.is_empty() {
+                continue;
+            }
+            let events = out.signals.is_none();
             let mut c = open
                 .remove(mint)
-                .unwrap_or_else(|| Carry::new(mint, signed));
-            let t = target(mint, signed);
+                .unwrap_or_else(|| Carry::new(mint, events, true));
+            let t = target(mint, events, true);
             c.scan.block_start(b.id, b.row_start);
             for &pos in ps {
                 let r = row::from_value(&values[pos])?;
@@ -418,10 +428,14 @@ struct Carry {
 }
 
 impl Carry {
-    fn new(mint: &str, signed: bool) -> Carry {
+    fn new(mint: &str, events: bool, signed: bool) -> Carry {
+        let mut scan = Scan::new(&target(mint, events, signed));
+        if events {
+            scan.set_keep_event_trades(true);
+        }
         Carry {
             mint: mint.to_owned(),
-            scan: Scan::new(&target(mint, signed)),
+            scan,
             pieces: Vec::new(),
             rows: HashMap::new(),
         }
@@ -471,9 +485,15 @@ impl Carry {
                 Vec::new()
             };
             let lines = &self.rows;
-            out.pieces[self.pieces[k]].push_rows(&mut out.keys, mint, &batch, rows, s, &|l| {
-                lines.get(&l).map(|x| x.1)
-            })?;
+            out.pieces[self.pieces[k]].push_rows(
+                &mut out.keys,
+                mint,
+                &batch,
+                rows,
+                s,
+                &|l| lines.get(&l).map(|x| x.1),
+                true,
+            )?;
         }
         Ok(())
     }

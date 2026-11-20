@@ -23,7 +23,8 @@ defmodule Gateway.MixProject do
       {:bandit, "~> 1.5"},
       {:jason, "~> 1.4"},
       {:req, "~> 0.5"},
-      {:mint_web_socket, "~> 1.0"}
+      {:mint_web_socket, "~> 1.0"},
+      {:earmark, "~> 1.4"}
     ]
   end
 end

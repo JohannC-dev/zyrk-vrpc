@@ -48,6 +48,11 @@ fn sandbox(cap: u64, recycle: u8, code_cache: bool) -> (Fake, Arc<SandboxStats>)
         },
         code_cache,
         stats: stats.clone(),
+        // These tests count bundle compiles: no Safe copy (`tests/adaptive_safe.rs`).
+        tiering: Arc::new(funrun_sandbox::tiering::AdaptiveSafe::new(
+            false,
+            Default::default(),
+        )),
         ..SandboxConfig::default()
     };
     let mut fake = Fake::with_config(Arc::new(MemoryHistory::default()), config);
