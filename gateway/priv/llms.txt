@@ -482,8 +482,8 @@ changes.
   batch.trader[i])` is the same address. `columns: []` reads lengths only.
 - **Fast columns**: `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
   `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
-  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`, plus (v4
-  pre-decoded files) `pool`, `market.event`, `market.tokenReserve`,
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`, plus (hours
+  prepared since they were added) `pool`, `market.event`, `market.tokenReserve`,
   `market.quoteReserve`, `market.virtualTokenReserve`,
   `market.virtualQuoteReserve`, `market.virtualTokenReserveSigned`,
   `market.virtualQuoteReserveSigned`, `market.poolFeeBps`,
@@ -500,10 +500,10 @@ changes.
     `market.holderRewardsBps`, `market.creatorFeeRecipient`, `market.signer`,
     `market.priorityFeeRaw`), `withSignatures`, and `withTx` read from blocks.
     Execution price = `quoteRaw / tokenRaw` (`price` is the provider's).
-- `market.flags` alone gives `batch.market.flags` only. On v4 pre-decoded
-  files even cut hours and `withOrder` are served fast; older v3 files fall
-  back to blocks for cut-hour chain bits, v4 columns, `withEvents` and
-  `withOrder` (same result).
+- `market.flags` alone gives `batch.market.flags` only. On hours prepared
+  since the pool and market columns were added, even cut hours and
+  `withOrder` are served fast; older hours read cut-hour chain bits, those
+  columns, `withEvents` and `withOrder` from blocks (same result).
 - `walletTrades` accepts `columns` (smaller batch) but is not served fast.
 - **Read limit**: a batch counts the bytes of its columns only
   (`readBytes`), so the same limit reads about 4x more trades with 4

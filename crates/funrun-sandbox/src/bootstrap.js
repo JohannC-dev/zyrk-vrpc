@@ -194,11 +194,7 @@
     const withMarket = !!w.withMarket;
     const withEvents = !!w.withEvents;
     const withOrder = !!w.withOrder;
-    const withTx = !!w.withTx;
-    const rawMarketColumns = w.marketColumns;
-    if (rawMarketColumns !== undefined && rawMarketColumns !== "all" && rawMarketColumns !== "listed")
-      throw fail("invalid_argument", 'marketColumns must be "all" or "listed"');
-    const marketColumnsListed = rawMarketColumns === "listed";
+    const withTx = !!w.withTx, mc = w.marketColumns, marketColumnsListed = mc === "listed"; if (mc !== undefined && mc !== "all" && !marketColumnsListed) throw fail("invalid_argument", 'marketColumns must be "all" or "listed"');
     const rawColumns = w.columns;
     // One string of names (checked by the reader); `null`: every column.
     let columns = null;

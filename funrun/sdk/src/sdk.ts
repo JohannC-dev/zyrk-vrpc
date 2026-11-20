@@ -101,7 +101,7 @@ export interface TradeQuery extends Window {
    *   are returned. When `columns` names only {@link FastColumn}s and
    *   {@link FastMarketColumn}s (plus `signalFlags`), `tokenTrades` reads
    *   with `withEvents` and/or `withOrder` are served from pre-decoded
-   *   columns (`cols.t2`).
+   *   columns (faster, same result).
    */
   readonly marketColumns?: "all" | "listed";
 }
@@ -128,7 +128,7 @@ export type Column =
   | "market.priorityFeeRaw";
 
 /**
- * Columns kept pre-decoded in `cols.t2` (v3 and v4): a token read asking for
+ * Columns kept pre-decoded for every sealed hour: a token read asking for
  * these only is served from them. The execution price is
  * `quoteAmount[i] / tokenAmount[i]` (or exactly, from `quoteRaw` and
  * `tokenRaw`).
@@ -152,7 +152,8 @@ export type FastColumn =
   | "market.flags";
 
 /**
- * Additional pool/market columns kept pre-decoded in `cols.t2` v4: served
+ * Pool and market columns also kept pre-decoded (on hours prepared since
+ * they were added; older hours read them from blocks, same result): served
  * from pre-decoded columns together with {@link FastColumn}s, including with
  * `withEvents` and/or `withOrder` when `marketColumns: "listed"` is set.
  */

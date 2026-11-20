@@ -226,6 +226,7 @@ fn reads(
                                 with_order: false,
                                 with_tx: false,
                                 columns,
+                                market_columns_listed: false,
                             };
                             while let Some(b) = reader.read_hour(&r).expect("read") {
                                 r.after_hour = Some(b.hour);
