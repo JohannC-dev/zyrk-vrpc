@@ -34,6 +34,7 @@ fn read(
         with_order: mode == 2,
         with_tx: false,
         columns: None,
+        market_columns_listed: false,
     };
     let t = Instant::now();
     let mut out = Vec::new();

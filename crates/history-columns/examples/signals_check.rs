@@ -41,6 +41,7 @@ fn main() -> anyhow::Result<()> {
                 with_order: false,
                 with_tx: false,
                 columns: Some(column::NAMED),
+                market_columns_listed: false,
             };
             let Some(b) = reader
                 .read_hour(&rq)
@@ -172,6 +173,7 @@ fn main() -> anyhow::Result<()> {
                 columns: Some(
                     column::LINE | column::OP | column::SIGNAL_FLAGS | column::QUOTE_MINT,
                 ),
+                market_columns_listed: false,
             };
             let Some(b) = reader
                 .read_hour(&rq)

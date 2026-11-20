@@ -231,6 +231,7 @@ Les fenêtres de lecture `q` :
   withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
   withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
   columns?: Column[];       // seulement ces colonnes du lot (voir « Ne lire que certaines colonnes »)
+  marketColumns?: "all" | "listed"; // "listed" : avec withMarket/withEvents, ne garder que les colonnes market.* listées dans columns
 }
 ```
 
@@ -325,21 +326,37 @@ rien ne change.
   (`columns: []`) ne lit que les longueurs.
 - **Colonnes rapides.** `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
   `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
-  `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
-  déjà décodées pour chaque heure scellée (`signalFlags`, joint à toute
-  lecture, ne change rien à cette règle). Une lecture `tokenTrades` qui ne
-  demande **que** celles-là, sans option `with*`, est servie depuis elles :
-  mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
-  `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
-  les options `with*` se lisent comme sans `columns`. Le prix d'exécution
-  est `quoteAmount[i] / tokenAmount[i]` (exact depuis `quoteRaw` et
-  `tokenRaw`) ; `price` est le prix donné par le fournisseur.
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`, ainsi que
+  (fichiers pré-décodés v4) `pool`, `market.event`, `market.tokenReserve`,
+  `market.quoteReserve`, `market.virtualTokenReserve`,
+  `market.virtualQuoteReserve`, `market.virtualTokenReserveSigned`,
+  `market.virtualQuoteReserveSigned`, `market.poolFeeBps` et
+  `market.routeFeeBps` sont gardées déjà décodées pour chaque heure scellée
+  (`signalFlags`, joint à toute lecture, ne change rien à cette règle).
+  Une lecture `tokenTrades` qui ne demande **que** celles-là est servie
+  depuis elles : mêmes valeurs, beaucoup moins de travail.
+  - Sans `marketColumns: "listed"`, `withMarket` et `withEvents` ajoutent
+    toutes les colonnes `market.*` (y compris `market.signer`,
+    `market.priorityFeeRaw`, etc.), ce qui relit les blocs complets (comportement
+    inchangé).
+  - Avec **`marketColumns: "listed"`**, `withMarket` et `withEvents` ne
+    gardent que les colonnes `market.*` nommées dans `columns`. Une lecture
+    `tokenTrades` avec `marketColumns: "listed"`, `withEvents: true` et/ou
+    `withOrder: true` (joint via `order.t2`) dont `columns` ne cite que les
+    colonnes rapides ci-dessus est servie depuis les fichiers pré-décodés
+    (y compris sur des fenêtres qui coupent une heure : les bits de chaîne de
+    `market.flags` sont recalculés exactement). Les autres colonnes (`price`,
+    `receivedMs`, prix du fournisseur, `market.holderRewardsBps`,
+    `market.creatorFeeRecipient`, `market.signer`, `market.priorityFeeRaw`),
+    `withSignatures` et `withTx` se lisent depuis les blocs. Le prix
+    d'exécution est `quoteAmount[i] / tokenAmount[i]` (exact depuis
+    `quoteRaw` et `tokenRaw`) ; `price` est le prix donné par le fournisseur.
 - `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien
-  d'autre de `market`. Ses bits de chaîne (`chainBreak`, `chainUnchecked`,
-  `quoteChainBreak`, `quoteChainUnchecked`)
-  dépendent du lot : quand votre fenêtre coupe les trades d'un token dans une
-  heure, cette heure se lit depuis les données complètes (même résultat,
-  plus lent). Fenêtres en heures entières : toujours rapide.
+  d'autre de `market`. Sur un ancien fichier pré-décodé v3 en attente de
+  reconstruction, une fenêtre qui coupe les trades d'un token dans une heure
+  se lit depuis les données complètes (même résultat) ; sur un fichier v4,
+  même les heures coupées et `withOrder` sont servis depuis les colonnes
+  pré-décodées.
 - `walletTrades` accepte `columns` (mêmes règles, lot réduit, moins d'octets
   comptés) mais n'est pas servi depuis les colonnes rapides.
 - **Limite de lecture.** Un lot compte les octets de ses colonnes

@@ -296,6 +296,7 @@ fn request(g: &mut Rng, c: &Case) -> ReadRequest {
         with_order: bits & 8 != 0,
         with_tx: bits & 16 != 0,
         columns: None,
+        market_columns_listed: false,
     }
 }
 

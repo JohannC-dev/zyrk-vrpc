@@ -43,6 +43,7 @@ fn req(m: &str, after: Option<i64>, events: bool) -> ReadRequest {
         with_order: !events,
         with_tx: false,
         columns: None,
+        market_columns_listed: false,
     }
 }
 

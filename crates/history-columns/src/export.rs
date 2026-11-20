@@ -303,6 +303,11 @@ pub fn request_from_query(
                 .ok_or_else(|| bad(format!("unknown column {name}")))
         })?),
     };
+    let market_columns_listed = match get("market_columns").map(String::as_str) {
+        None | Some("all") => false,
+        Some("listed") => true,
+        Some(_) => return Err(bad("market_columns must be all or listed".into())),
+    };
     Ok(ReadRequest {
         scope,
         since_ms,
@@ -316,6 +321,7 @@ pub fn request_from_query(
         with_order: flag("with_order", false)?,
         with_tx: flag("with_tx", false)?,
         columns,
+        market_columns_listed,
     })
 }
 

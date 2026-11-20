@@ -403,6 +403,8 @@ impl ReadOptions {
 
 pub struct ColumnsReader {
     dir: PathBuf,
+    /// Where `derived/<hour>/cols.t2` lives (defaults to `dir`).
+    derived_dir: PathBuf,
     open: Option<Index>,
     pool: Mutex<Vec<Conn>>,
     options: ReadOptions,
@@ -462,6 +464,7 @@ impl ColumnsReader {
         };
         let reader = Self {
             dir: dir.to_owned(),
+            derived_dir: dir.to_owned(),
             open,
             pool: Mutex::new(Vec::new()),
             options: ReadOptions::from_env(),
@@ -483,6 +486,14 @@ impl ColumnsReader {
     /// This reader with `options` instead of [`ReadOptions::from_env`].
     pub fn with_options(mut self, options: ReadOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Reads `derived/<hour>/cols.t2` from `derived_dir` instead of the store
+    /// directory (for read-only benchmarks).
+    #[doc(hidden)]
+    pub fn with_derived_dir(mut self, derived_dir: PathBuf) -> Self {
+        self.derived_dir = derived_dir;
         self
     }
 
@@ -626,12 +637,12 @@ impl ColumnsReader {
             return Ok(p.clone());
         }
         // The footer first: a missing or stale file costs no hour plan.
-        derived::Partial::probe(&self.dir, row, hour, seal)?;
+        derived::Partial::probe(&self.derived_dir, row, hour, seal)?;
         let files = token_history::thp2::hour_files(db, &self.dir, hour)
             .map_err(corrupt)?
             .filter(|f| f.revision == revision)
             .ok_or(derived::Unusable::Stale("revision"))?;
-        let p = Arc::new(derived::Partial::open(&self.dir, &files, seal)?);
+        let p = Arc::new(derived::Partial::open(&self.derived_dir, &files, seal)?);
         let mut cache = self.derived.lock().unwrap();
         // Bounded (each holds a file open): the oldest hour goes first.
         while cache.len() >= DERIVED_OPEN {
@@ -782,9 +793,9 @@ impl ColumnsReader {
             let source = sources.get(&hour).copied();
             let from_derived = |db: &rusqlite::Connection,
                                 row: &token_history::thp2::HourRow,
-                                ids: &[u32]|
+                                ids: &[(u32, u32)]|
              -> Option<slim::Slim> {
-                let mut mask = r.columns.unwrap_or(0);
+                let mut mask = r.batch_columns().unwrap_or(0);
                 {
                     use funrun_proto::columns::column::{LINE, OP, SIGNAL_FLAGS};
                     // `signalFlags` is not in the files: joined afterwards,
@@ -794,7 +805,7 @@ impl ColumnsReader {
                     }
                 }
                 let read = self.derived_hour(db, hour, row).and_then(|p| {
-                    slim::token_hour(&p, t, mask, ids)
+                    slim::token_hour(&p, &self.dir, row, t, mask, ids)
                         .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
                 });
                 match read {

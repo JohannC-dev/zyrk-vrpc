@@ -399,6 +399,7 @@ fn read(reader: &dyn HistoryReader, m: &str) -> (Vec<T>, Option<(u64, Option<Str
                 with_order: false,
                 with_tx: false,
                 columns: Some(column::NAMED),
+                market_columns_listed: false,
             };
             let Some(b) = reader.read_hour(&r).unwrap() else {
                 break;

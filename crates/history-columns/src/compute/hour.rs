@@ -169,6 +169,35 @@ pub(crate) struct Run {
     pub skipped: Vec<Option<i64>>,
 }
 
+/// One pool event of a block (`withEvents`: `migrate`, `createPool`, `add`,
+/// `remove`, `create`, `distributeFees`), stored in `cols.t2` v4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EventRow {
+    pub mint: u32,
+    pub event: u8,
+    pub protocol: u8,
+    pub time: i64,
+    pub line: u32,
+    pub slot: u64,
+    /// Row of the event in its block (`NONE` outside sealed hours): joins `order.t2`.
+    pub pos: u32,
+    pub pool: u32,
+    pub trader: u32,
+    pub quote: u32,
+    pub token_raw: u64,
+    pub quote_raw: u64,
+    pub token_decimals: u8,
+    pub quote_decimals: u8,
+    pub market_flags: u16,
+    pub vt_signed: i64,
+    pub vq_signed: i64,
+    pub tok_res: u64,
+    pub quo_res: u64,
+    /// Fee rates as `f64::to_bits()`.
+    pub pool_fee_bits: u64,
+    pub route_fee_bits: u64,
+}
+
 /// Trades of consecutive runs, column by column, in run order and, within a
 /// run, provider order `(line, op)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -206,6 +235,22 @@ pub(crate) struct Piece {
     /// `signalFlags` (`crate::signals`), filled when a plan reads them
     /// (empty otherwise).
     pub signal_flags: Vec<u8>,
+    /// Whether the v4 extended columns (`pool`, reserves, fees, `events`)
+    /// are populated on this piece.
+    pub extended: bool,
+    /// Pool id per trade (`NONE` when absent; v4).
+    pub pool: Vec<u32>,
+    /// Real reserves per trade (v4).
+    pub tok_res: Vec<u64>,
+    pub quo_res: Vec<u64>,
+    /// Signed virtual reserves per trade (v4).
+    pub vt_signed: Vec<i64>,
+    pub vq_signed: Vec<i64>,
+    /// Pool and route fee rates (`f64::to_bits()`) per trade (v4).
+    pub pool_fee: Vec<u64>,
+    pub route_fee: Vec<u64>,
+    /// Pool events in this block (v4).
+    pub events: Vec<EventRow>,
 }
 
 /// A trade's place in its token's sequence: the order of
@@ -262,6 +307,14 @@ impl Piece {
             + vec_bytes(&self.order_tx)
             + vec_bytes(&self.order_event)
             + vec_bytes(&self.signal_flags)
+            + vec_bytes(&self.pool)
+            + vec_bytes(&self.tok_res)
+            + vec_bytes(&self.quo_res)
+            + vec_bytes(&self.vt_signed)
+            + vec_bytes(&self.vq_signed)
+            + vec_bytes(&self.pool_fee)
+            + vec_bytes(&self.route_fee)
+            + vec_bytes(&self.events)
     }
 
     /// Appends the trades (sides 0 and 1) of a token read's batch as one
@@ -277,10 +330,12 @@ impl Piece {
         pos: &dyn Fn(u32) -> Option<u32>,
     ) -> anyhow::Result<()> {
         let all: Vec<usize> = (0..b.len).collect();
-        self.push_rows(keys, mint, b, &all, skipped, pos)
+        self.push_rows(keys, mint, b, &all, skipped, pos, false)
     }
 
-    /// [`Piece::push_batch`] of rows `rows` of the batch only.
+    /// [`Piece::push_batch`] of rows `rows` of the batch only. When `extended`
+    /// is true, also records the v4 market/pool columns and pool event rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_rows(
         &mut self,
         keys: &mut Keys,
@@ -289,52 +344,122 @@ impl Piece {
         rows: &[usize],
         skipped: Vec<Option<i64>>,
         pos: &dyn Fn(u32) -> Option<u32>,
+        extended: bool,
     ) -> anyhow::Result<()> {
         let bits = funrun_proto::compute::MARKET_FLAG_BITS as u16;
-        let mut quote_ids = vec![NONE; b.addresses.len()];
+        let mut addr_ids = vec![NONE; b.addresses.len()];
         let ids = |a: usize, keys: &mut Keys, memo: &mut Vec<u32>| -> u32 {
             if memo[a] == NONE {
                 memo[a] = keys.text_id(&b.addresses[a]);
             }
             memo[a]
         };
-        let mut trader_ids = vec![NONE; b.addresses.len()];
+        if extended {
+            self.extended = true;
+        }
+        let m = b.market.as_ref();
         let mut n = 0u32;
         for &i in rows {
-            if b.side[i] > 1 {
-                continue;
-            }
             let t = b.time_ms[i];
             anyhow::ensure!(
                 t.is_finite() && t.fract() == 0.0 && t.abs() < 9.0e15,
                 "trade time {t}"
             );
-            self.time.push(t as i64);
+            let time = t as i64;
+            let slot = b.slot[i];
+            let slot = if slot.is_finite() && slot >= 0.0 {
+                slot as u64
+            } else {
+                0
+            };
+            let quote = ids(b.quote_mint[i] as usize, keys, &mut addr_ids);
+            let tr = b.trader[i];
+            let trader = if tr < 0 {
+                NONE
+            } else {
+                ids(tr as usize, keys, &mut addr_ids)
+            };
+            let mflags = m.map_or(0, |m| m.flags[i] & bits);
+            let row_pos = pos(b.line[i]).unwrap_or(NONE);
+
+            if b.side[i] > 1 {
+                if extended {
+                    let pl = b.pool[i];
+                    let pool = if pl < 0 {
+                        NONE
+                    } else {
+                        ids(pl as usize, keys, &mut addr_ids)
+                    };
+                    let ev = m.map_or(funrun_proto::columns::market_flags::EVENT_NONE, |m| {
+                        m.event[i]
+                    });
+                    self.events.push(EventRow {
+                        mint,
+                        event: ev,
+                        protocol: b.protocol[i],
+                        time,
+                        line: b.line[i],
+                        slot,
+                        pos: row_pos,
+                        pool,
+                        trader,
+                        quote,
+                        token_raw: b.token_raw[i],
+                        quote_raw: b.quote_raw[i],
+                        token_decimals: b.token_decimals[i],
+                        quote_decimals: b.quote_decimals[i],
+                        market_flags: mflags,
+                        vt_signed: m.map_or(0, |m| {
+                            m.virtual_token_reserve_signed.get(i).copied().unwrap_or(0)
+                        }),
+                        vq_signed: m.map_or(0, |m| {
+                            m.virtual_quote_reserve_signed.get(i).copied().unwrap_or(0)
+                        }),
+                        tok_res: m.map_or(0, |m| m.token_reserve[i]),
+                        quo_res: m.map_or(0, |m| m.quote_reserve[i]),
+                        pool_fee_bits: m
+                            .map_or(f64::NAN.to_bits(), |m| m.pool_fee_bps[i].to_bits()),
+                        route_fee_bits: m
+                            .map_or(f64::NAN.to_bits(), |m| m.route_fee_bps[i].to_bits()),
+                    });
+                }
+                continue;
+            }
+            self.time.push(time);
             self.side.push(b.side[i]);
             self.protocol.push(b.protocol[i]);
-            self.quote
-                .push(ids(b.quote_mint[i] as usize, keys, &mut quote_ids));
+            self.quote.push(quote);
             self.quote_raw.push(b.quote_raw[i]);
             self.token_raw.push(b.token_raw[i]);
             self.token_decimals.push(b.token_decimals[i]);
             self.quote_decimals.push(b.quote_decimals[i]);
             self.line.push(b.line[i]);
             self.op.push(b.op[i]);
-            let tr = b.trader[i];
-            self.trader.push(if tr < 0 {
-                NONE
-            } else {
-                ids(tr as usize, keys, &mut trader_ids)
-            });
-            self.market_flags
-                .push(b.market.as_ref().map_or(0, |m| m.flags[i] & bits));
-            self.pos.push(pos(b.line[i]).unwrap_or(NONE));
-            let slot = b.slot[i];
-            self.slot.push(if slot.is_finite() && slot >= 0.0 {
-                slot as u64
-            } else {
-                0
-            });
+            self.trader.push(trader);
+            self.market_flags.push(mflags);
+            self.pos.push(row_pos);
+            self.slot.push(slot);
+            if extended {
+                let pl = b.pool[i];
+                let pool = if pl < 0 {
+                    NONE
+                } else {
+                    ids(pl as usize, keys, &mut addr_ids)
+                };
+                self.pool.push(pool);
+                self.tok_res.push(m.map_or(0, |m| m.token_reserve[i]));
+                self.quo_res.push(m.map_or(0, |m| m.quote_reserve[i]));
+                self.vt_signed.push(m.map_or(0, |m| {
+                    m.virtual_token_reserve_signed.get(i).copied().unwrap_or(0)
+                }));
+                self.vq_signed.push(m.map_or(0, |m| {
+                    m.virtual_quote_reserve_signed.get(i).copied().unwrap_or(0)
+                }));
+                self.pool_fee
+                    .push(m.map_or(f64::NAN.to_bits(), |m| m.pool_fee_bps[i].to_bits()));
+                self.route_fee
+                    .push(m.map_or(f64::NAN.to_bits(), |m| m.route_fee_bps[i].to_bits()));
+            }
             if let Some(o) = &b.order {
                 self.order_flags.push(o.flags[i]);
                 self.order_tx.push(o.tx_index[i]);

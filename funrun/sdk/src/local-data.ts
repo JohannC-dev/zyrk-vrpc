@@ -69,6 +69,11 @@ export interface ReadSpec {
    * column. An export with columns serves reads of some of them.
    */
   readonly columns?: readonly string[];
+  /**
+   * `"listed"` when `marketColumns: "listed"` was passed (only listed
+   * `market.*` columns are kept under `withMarket`/`withEvents`).
+   */
+  readonly marketColumns?: "all" | "listed";
 }
 
 /** `coverage` of the export window, as the server computed it. */
@@ -110,6 +115,7 @@ export function spec(input: {
   withOrder?: boolean | undefined;
   withTx?: boolean | undefined;
   columns?: readonly string[] | null | undefined;
+  marketColumns?: "all" | "listed" | undefined;
 }): ReadSpec {
   const withEvents = !!input.withEvents;
   const columns = input.columns ?? undefined;
@@ -123,6 +129,9 @@ export function spec(input: {
   return {
     ...(columns
       ? { columns: COLUMN_NAMES.filter((c) => columns.includes(c)) }
+      : {}),
+    ...(input.marketColumns === "listed"
+      ? { marketColumns: "listed" as const }
       : {}),
     scope: input.scope,
     key: input.key,
@@ -176,12 +185,13 @@ const holds = (have: ReadSpec, want: ReadSpec) =>
 
 /**
  * The columns of a read's batches: `columns`, and every market one with
- * `withMarket` (but the signed ones, only sent when named).
+ * `withMarket` (but the signed ones, only sent when named) unless
+ * `marketColumns === "listed"`.
  */
 export const batchColumns = (s: ReadSpec): readonly string[] | undefined =>
   s.columns === undefined
     ? undefined
-    : s.withMarket
+    : s.withMarket && s.marketColumns !== "listed"
       ? COLUMN_NAMES.filter(
           (c) =>
             s.columns!.includes(c) ||
