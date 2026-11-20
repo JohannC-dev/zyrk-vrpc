@@ -85,7 +85,8 @@ defmodule GatewayWeb.DocsTest do
   @internal [
     {~r/\b(funrun|token-api|thp2|history2|convex)\b/i, "un composant"},
     {~r/\bhistory[-_]columns\b/i, "un composant"},
-    {~r{crates/|docs/|feat/|zyrk-vrpc}, "un chemin du dépôt"},
+    # `](docs/page.md)` : lien vers une page du site, pas un chemin du dépôt.
+    {~r{crates/|(?<!\]\()docs/|feat/|zyrk-vrpc}, "un chemin du dépôt"},
     {~r/\.t2\b/, "un format de fichier interne"},
     {~r/\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_]/, "un chemin Rust"},
     {~r/\blakebed\b/i, "un produit externe"}
