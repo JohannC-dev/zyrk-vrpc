@@ -112,7 +112,10 @@ export interface TradeQuery extends Window {
  * without `sinceMs`/`untilMs` takes the shared ones), and the options of
  * `tokenTrades` for all of them. 1 to 5000 tokens; a mint may appear twice.
  */
-export type TokenTradesManyQuery = Omit<TradeQuery, "sinceMs" | "untilMs" | "marketColumns"> &
+export type TokenTradesManyQuery = Omit<
+  TradeQuery,
+  "sinceMs" | "untilMs" | "marketColumns"
+> &
   (
     | {
         readonly tokens: readonly Address[];

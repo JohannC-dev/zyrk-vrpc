@@ -226,14 +226,16 @@ test('marketColumns: "listed" keeps only listed market columns in local reads', 
   const def = await runLocal(
     code,
     "read",
-    { mint: MINT, since: T0, until: T0 + H, columns: ["line", "market.flags", "market.event"] },
+    {
+      mint: MINT,
+      since: T0,
+      until: T0 + H,
+      columns: ["line", "market.flags", "market.event"],
+    },
     { data },
   );
   assert.equal(def.status, "succeeded", JSON.stringify(def.error));
-  assert.equal(
-    ((def.result as { market: string[] }[])[0]!.market).length,
-    12,
-  );
+  assert.equal((def.result as { market: string[] }[])[0]!.market.length, 12);
   const listed = await runLocal(
     code,
     "read",
@@ -247,9 +249,9 @@ test('marketColumns: "listed" keeps only listed market columns in local reads', 
     { data },
   );
   assert.equal(listed.status, "succeeded", JSON.stringify(listed.error));
-  assert.deepEqual(
-    (listed.result as { market: string[] }[])[0]!.market,
-    ["flags", "event"],
-  );
+  assert.deepEqual((listed.result as { market: string[] }[])[0]!.market, [
+    "flags",
+    "event",
+  ]);
   rmSync(data, { recursive: true });
 });
