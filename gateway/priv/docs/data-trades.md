@@ -169,11 +169,12 @@ for await (const b of ctx.data.tokenTradesMany({
 - **Order.** Increasing `hour`, then the order of your tokens. A mint may
   appear twice (two windows): two series of batches.
 - **Fast with fast columns** of the first list only (not `pool` or the
-  columns added since) and no `with*` option (no `withOrder`, `withTx` or
-  `marketColumns` either). Otherwise it is still exact (same batches, same
+  columns added since) and no `with*` option (no `withOrder` or `withTx`
+  either). Otherwise it is still exact (same batches, same
   order) but reads each token as `tokenTrades` does (no gain), holding at
   most 32 MB of batches read ahead (one more is read again when its turn
-  comes).
+  comes). `marketColumns` is not accepted
+  (`invalid_argument`): read those tokens with `tokenTrades`.
 - **Checked first.** Each window's coverage is checked at the first
   `next()`: a coverage gap (`partial_coverage`) and `history_preparing` come
   before the first batch. One exception, as with `tokenTrades`: without

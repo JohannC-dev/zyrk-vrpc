@@ -901,7 +901,7 @@
     const rawTokens = q.tokens;
     const rawWindows = q.tokenWindows;
     const sinceMs = q.sinceMs;
-    const untilMs = q.untilMs;
+    const untilMs = q.untilMs; if (q.marketColumns !== undefined && q.marketColumns !== "all") throw fail("invalid_argument", "tokenTradesMany does not take marketColumns: read those tokens with tokenTrades");
     const perToken = rawWindows !== undefined && rawWindows !== null;
     if ((rawTokens !== undefined && rawTokens !== null) === perToken)
       throw fail("invalid_argument", "Give either tokens or tokenWindows");

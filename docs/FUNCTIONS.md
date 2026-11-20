@@ -458,10 +458,11 @@ ctx.data.tokenTradesMany({
 - **Rapide avec les colonnes rapides.** Avec seulement des
   [colonnes rapides](#ne-lire-que-certaines-colonnes-columns) de la première
   liste (pas `pool` ni les autres colonnes v4) et sans option `with*` (ni
-  `withOrder`, ni `withTx`, ni `marketColumns`), la lecture se fait heure par heure comme décrit. Sinon elle reste
+  `withOrder`, ni `withTx`), la lecture se fait heure par heure comme décrit. Sinon elle reste
   juste (mêmes lots, même ordre) mais lit chaque token comme `tokenTrades`
   (aucun gain), en gardant d'avance au plus 32 Mo de lots (un lot de plus
-  est relu quand vient son tour).
+  est relu quand vient son tour). `marketColumns` n'est pas accepté
+  (`invalid_argument`) : lisez ces tokens avec `tokenTrades`.
 - **Vérifié d'abord.** La couverture de chaque fenêtre est vérifiée au
   premier `next()` : un trou de couverture (`partial_coverage`) ou
   `history_preparing` arrivent avant le premier lot. Seule exception, comme

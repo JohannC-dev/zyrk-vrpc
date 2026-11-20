@@ -228,6 +228,10 @@ fn bad_requests_are_refused() {
             "invalid_argument",
         ),
         (
+            json!({ "tokens": ["MintA"], "sinceMs": since, "untilMs": until, "marketColumns": "listed" }),
+            "invalid_argument",
+        ),
+        (
             json!({ "tokens": ["MintA"], "sinceMs": until, "untilMs": since }),
             "invalid_window",
         ),
