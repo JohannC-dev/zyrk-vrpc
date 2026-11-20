@@ -115,7 +115,7 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_STORAGE_HTTP_PER_ACCOUNT', 'FUNRUN_STORAGE_HTTP_GLOBAL', 'FUNRUN_STORAGE_HTTP_MIN_KBPS',
                     'FUNRUN_EXPORT_GLOBAL',
                     'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS',
-                    'FUNRUN_EXEC_COMPUTE_MS', 'FUNRUN_EXPORT_COMPUTE_GLOBAL', 'FUNRUN_COMPUTE_DAILY_S'}, tunables
+                    'FUNRUN_EXEC_COMPUTE_MS', 'FUNRUN_EXPORT_COMPUTE_GLOBAL', 'FUNRUN_COMPUTE_DAILY_S', 'FUNRUN_ADAPTIVE_SAFE'}, tunables
 # Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
 # code's default (so the compose never silently changes a limit).
 code = '\n'.join((root / f).read_text() for f in ['crates/funrun/src/main.rs', 'crates/funrun/src/export.rs'])
