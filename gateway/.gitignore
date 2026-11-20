@@ -2,3 +2,4 @@
 /deps/
 /cover/
 erl_crash.dump
+/gateway_usage.dets
