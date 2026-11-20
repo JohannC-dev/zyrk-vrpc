@@ -106,6 +106,43 @@ export interface TradeQuery extends Window {
   readonly marketColumns?: "all" | "listed";
 }
 
+/**
+ * Options of `ctx.data.tokenTradesMany`: the tokens (`tokens`, all over
+ * `sinceMs`/`untilMs`) or one window per token (`tokenWindows`; an entry
+ * without `sinceMs`/`untilMs` takes the shared ones), and the options of
+ * `tokenTrades` for all of them. 1 to 5000 tokens; a mint may appear twice.
+ */
+export type TokenTradesManyQuery = Omit<TradeQuery, "sinceMs" | "untilMs"> &
+  (
+    | {
+        readonly tokens: readonly Address[];
+        readonly sinceMs: number;
+        readonly untilMs: number;
+        readonly tokenWindows?: undefined;
+      }
+    | {
+        readonly tokenWindows: readonly {
+          readonly mint: Address;
+          readonly sinceMs?: number;
+          readonly untilMs?: number;
+        }[];
+        readonly sinceMs?: number;
+        readonly untilMs?: number;
+        readonly tokens?: undefined;
+      }
+  );
+
+/**
+ * A batch of `ctx.data.tokenTradesMany`: the {@link HourBatch} that
+ * `tokenTrades(token, window)` gives for this hour, with its token.
+ */
+export interface TokenHourBatch extends HourBatch {
+  /** The mint of this batch. */
+  readonly token: Address;
+  /** Its place in `tokens` (or `tokenWindows`). */
+  readonly tokenIndex: number;
+}
+
 /** A column of {@link HourBatch} a read can ask for (`columns`). */
 export type Column =
   | FastColumn
@@ -1661,6 +1698,15 @@ export interface Context {
     walletTrades(wallet: Address, query: TradeQuery): AsyncIterable<HourBatch>;
     /** Trades of a token, one hour per batch, oldest first. */
     tokenTrades(mint: Address, query: TradeQuery): AsyncIterable<HourBatch>;
+    /**
+     * Trades of many tokens, read hour by hour: each hour's batch of each
+     * token, in increasing hour then in the order of the tokens. A token's
+     * batches are exactly those of its own `tokenTrades` read (same columns,
+     * same read bytes); with pre-decoded `columns` only, each hour's file
+     * is read once for all the tokens: much faster on a cold cache than a
+     * `tokenTrades` loop per token.
+     */
+    tokenTradesMany(query: TokenTradesManyQuery): AsyncIterable<TokenHourBatch>;
     /**
      * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
      * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its

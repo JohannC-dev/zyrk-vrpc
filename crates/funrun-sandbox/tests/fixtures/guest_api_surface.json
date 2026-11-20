@@ -291,6 +291,25 @@
           },
           "writable": false
         }
+      ],
+      [
+        "tokenTradesMany",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "tradesMany",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(q) => {\n    const { mints, windows, o } = manyQuery(q);\n    return freeze({\n      [asyncIterator]() {\n        let handle = null;\n        let done = false;\n        const close = () => {\n          done = true;\n          if (handle !== null) N.readManyDrop(handle);\n          handle = null;\n        };\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            let batch;\n            try {\n              if (handle === null)\n                handle = N.readMany(mints, windows, o.side, o.allowPartial, o.withSignatures, o.withMarket, o.withEvents, o.withOrder, o.withTx, o.columns);\n              // undefined: the reader gave its turn back; call again.\n              do batch = N.readManyNext(handle);\n              while (batch === undefined);\n            } catch (e) {\n              close();\n              throw e;\n            }\n            if (batch === null) {\n              close();\n              return { done: true, value: undefined };\n            }\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            close();\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
+          },
+          "writable": false
+        }
       ]
     ],
     "proto": "Object.prototype",

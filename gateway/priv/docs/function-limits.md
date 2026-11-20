@@ -30,8 +30,8 @@ may tune them. The values are exported by `@johannc-dev/zyrk/limits`.
   can be caught.
 
 **Wall time and history reads.** The time an execution waits for
-`walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`, `volumeSearch`
-and `ctx.compute` (its call and its wait for its turn) is given back to the
+`walletTrades`, `tokenTrades`, `tokenTradesMany`, `tokenTotals`, `tokenInfo`,
+`volumeSearch` and `ctx.compute` (its call and its wait for its turn) is given back to the
 60 s wall limit (in steps of about 0.2 s). Your code, `ctx.jobs.wait`, the
 other `ctx` calls (not `ctx.compute`) and `ctx.storage` still count. One
 read call gives back at most 2 minutes (a read that hangs ends up counting);

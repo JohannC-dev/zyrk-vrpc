@@ -1346,3 +1346,327 @@ fn totals_and_info_on_pooled_connections_equal_a_fresh_store() -> Result<()> {
     check();
     Ok(())
 }
+
+// ---- tokenTradesMany: every token's batches, hour by hour -------------------------
+
+use funrun_proto::many::{ManyBatch, ManyCursor, ManyRequest, ManyToken};
+
+thread_local! {
+    /// `ManyCursor::ahead_limit` of the reads of `many`.
+    static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(funrun_proto::many::AHEAD_BYTES) };
+}
+
+/// Every batch of a `tokenTradesMany` read.
+fn many(reader: &ColumnsReader, req: ManyRequest) -> Result<Vec<ManyBatch>, ReadError> {
+    let mut c = ManyCursor::new(req)?;
+    c.ahead_limit = AHEAD.with(|a| a.get());
+    let mut out = Vec::new();
+    while let Some(b) = c.next_batch(reader)? {
+        out.push(b);
+    }
+    // Done: nothing more.
+    assert!(c.next_batch(reader)?.is_none());
+    Ok(out)
+}
+
+/// The read of `req` gives, for every token, the batches of its own
+/// `tokenTrades` read (or an error when one of them fails, with one of
+/// their codes), in increasing hour then token order. Returns the batches.
+fn same_many(reader: &ColumnsReader, req: &ManyRequest) -> usize {
+    let own: Vec<Result<Vec<String>, ReadError>> = (0..req.tokens.len())
+        .map(|i| exact(batches(reader, req.request(i, None))))
+        .collect();
+    let got = many(reader, req.clone());
+    let codes: Vec<&str> = own
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(|e| e.code.as_str()))
+        .collect();
+    if !codes.is_empty() {
+        let e = got.expect_err("an error when a token's read fails");
+        assert!(
+            codes.contains(&e.code.as_str()),
+            "{e:?} vs {codes:?} {req:?}"
+        );
+        return 0;
+    }
+    let got = got.unwrap_or_else(|e| panic!("{e:?} {req:?}"));
+    for w in got.windows(2) {
+        assert!(
+            (w[0].batch.hour, w[0].token) < (w[1].batch.hour, w[1].token),
+            "order {req:?}"
+        );
+    }
+    for (i, own) in own.iter().enumerate() {
+        let mine: Vec<HourBatch> = got
+            .iter()
+            .filter(|b| b.token == i)
+            .map(|b| b.batch.clone())
+            .collect();
+        assert_eq!(
+            &exact(Ok(mine)).unwrap(),
+            own.as_ref().unwrap(),
+            "token {i} {req:?}"
+        );
+    }
+    got.len()
+}
+
+fn many_request(tokens: Vec<ManyToken>, side: SideFilter, partial: bool, mask: u64) -> ManyRequest {
+    ManyRequest {
+        tokens,
+        side,
+        allow_partial: partial,
+        with_signatures: false,
+        with_market: false,
+        with_events: false,
+        with_order: false,
+        with_tx: false,
+        columns: Some(mask),
+    }
+}
+
+/// Token lists: every mint (and an unknown one) over one window, a few in
+/// another order, a mint twice with different windows, every mint each
+/// over its own window.
+fn token_lists() -> Vec<Vec<ManyToken>> {
+    let tok = |m: String, (since_ms, until_ms): (i64, i64)| ManyToken {
+        mint: m,
+        since_ms,
+        until_ms,
+    };
+    let ws = windows();
+    let mut out = Vec::new();
+    for &w in &ws {
+        let mut all: Vec<ManyToken> = every_mint().into_iter().map(|m| tok(m, w)).collect();
+        all.push(tok(address("mint", 99), w));
+        out.push(all);
+    }
+    out.push(vec![
+        tok(mint(6), ws[0]),
+        tok(mint(0), ws[2]),
+        tok(mint(3), ws[1]),
+        tok(mint(0), ws[4]),
+        tok(mint(0), ws[2]),
+    ]);
+    out.push(
+        every_mint()
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| tok(m, ws[i % ws.len()]))
+            .collect(),
+    );
+    // Enough tokens for the plan's index prewarm (16 or more).
+    out.push(
+        (0..24)
+            .map(|i| tok(mint(i % 8), ws[(i as usize / 8 + i as usize) % ws.len()]))
+            .collect(),
+    );
+    out
+}
+
+/// Every token list, side, partial or not, column set (pre-decoded or
+/// not, with `signalFlags`): the batches of each token's own read.
+fn same_many_reads(reader: &ColumnsReader) -> usize {
+    let mut n = 0;
+    let mut sets = masks();
+    sets.push(column::LINE | column::OP | column::SIGNAL_FLAGS | column::TIME_MS);
+    for tokens in token_lists() {
+        for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+            for partial in [false, true] {
+                for &mask in &sets {
+                    n += same_many(reader, &many_request(tokens.clone(), side, partial, mask));
+                }
+            }
+        }
+    }
+    n
+}
+
+/// `tokenTradesMany` gives each token the batches of its own read: before
+/// the derived files are built, from them (in groups of every size), and
+/// once some are corrupt, stale or missing.
+#[test]
+fn token_trades_many_equals_each_tokens_own_read() -> Result<()> {
+    let f = fixture()?;
+    let (with, without) = readers(&f)?;
+    let n = same_many_reads(&with);
+    assert!(n > 1000, "{n}");
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    let before = with.derived_hours();
+    assert_eq!(same_many_reads(&with), n);
+    assert!(with.derived_hours() - before > 1000);
+    assert_eq!(same_many_reads(&without), n);
+    // Groups of one token each.
+    let one = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?.with_many_group_trades(1);
+    assert_eq!(same_many_reads(&one), n);
+    // A coverage gap in a sealed hour: its hour is incomplete (an empty
+    // batch for a token without trades there, with `allowPartial`).
+    {
+        let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL);
+             INSERT INTO gaps VALUES ({}, {}, 'test');",
+            (H0 + 2) * H + 10 * MIN,
+            (H0 + 2) * H + 11 * MIN
+        ))?;
+        let (with, _) = readers(&f)?;
+        let gapped = same_many_reads(&with);
+        assert!(gapped > 500, "{gapped}");
+        db.execute_batch("DELETE FROM gaps WHERE reason='test'")?;
+    }
+    // Damaged files: as in `columns_reads_from_derived_files_equal_reads_from_blocks`.
+    let name = |h: i64| token_history::thp2::hour_name(h * H);
+    let file = |h: i64| f.dir.join("derived").join(name(h)).join("cols.t2");
+    let flip = |h: i64, at: u64| -> Result<()> {
+        let mut bytes = std::fs::read(file(h))?;
+        bytes[at as usize] ^= 0x55;
+        std::fs::write(file(h), bytes)?;
+        Ok(())
+    };
+    let chunks_end = history_columns::derived::sections(&f.dir, &name(H0)).unwrap()[0].1;
+    for at in (3..chunks_end).step_by(97) {
+        flip(H0, at)?;
+    }
+    let keys = history_columns::derived::sections(&f.dir, &name(H0 + 3)).unwrap()[0];
+    flip(H0 + 3, keys.1 + 5)?;
+    let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
+    db.execute(
+        "UPDATE hours SET content_hash=randomblob(32) WHERE hour=?1",
+        [H0 + 1],
+    )?;
+    std::fs::remove_file(file(H0 + 2))?;
+    let (with, _) = readers(&f)?;
+    assert_eq!(same_many_reads(&with), n);
+    Ok(())
+}
+
+/// Reads merged per token (columns not pre-decoded) keeping no batch read
+/// ahead, or a few: the batches of each token's own read all the same.
+#[test]
+fn token_trades_many_merged_reads_within_their_ahead_bytes() -> Result<()> {
+    let f = fixture()?;
+    let (with, _) = readers(&f)?;
+    let mask = column::PRICE | column::LINE | column::OP | column::QUOTE_AMOUNT;
+    for limit in [0, 2 << 10] {
+        AHEAD.with(|a| a.set(limit));
+        let mut n = 0;
+        for tokens in token_lists() {
+            for partial in [false, true] {
+                n += same_many(
+                    &with,
+                    &many_request(tokens.clone(), SideFilter::Any, partial, mask),
+                );
+            }
+        }
+        assert!(n > 100, "{n}");
+    }
+    Ok(())
+}
+
+/// An hour sealed again between the plan and its read (the same trades in
+/// other blocks, its derived file rebuilt): its blocks as planned name
+/// other chunks now, so each token's own read reads it; every token's
+/// batches stay those of its own read.
+#[test]
+fn token_trades_many_reads_an_hour_sealed_again_since_its_plan() -> Result<()> {
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    // The same trades, in blocks of another size.
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..OPEN).map(|h| (h, rows(h, false))).collect();
+    let other = build(&hours, 5, 64)?;
+    let blocks = |d: &std::path::Path| -> Result<u64> {
+        Ok(token_history::thp2::Store::open(d)?
+            .hour_files(H0 + 2)?
+            .unwrap()
+            .row
+            .blocks)
+    };
+    assert_ne!(blocks(&f.dir)?, blocks(other.dir.path())?);
+    let (with, _) = readers(&f)?;
+    let ws = windows();
+    let tokens: Vec<ManyToken> = every_mint()
+        .into_iter()
+        .map(|m| ManyToken {
+            mint: m,
+            since_ms: ws[0].0,
+            until_ms: ws[0].1,
+        })
+        .collect();
+    for mask in [column::FAST, column::FAST & !column::M_FLAGS] {
+        let req = many_request(tokens.clone(), SideFilter::Any, true, mask);
+        let mut c = ManyCursor::new(req.clone()).unwrap();
+        let mut got = Vec::new();
+        // Planned; the hours before H0 + 2 read.
+        while let Some(b) = c.next_batch(&with).unwrap() {
+            let h = b.batch.hour;
+            got.push(b);
+            if h > H0 {
+                break;
+            }
+        }
+        reseal_from(
+            &f.dir,
+            other.dir.path(),
+            H0 + 2,
+            true,
+            Some(&format!("again {mask}")),
+        )?;
+        assert!(matches!(
+            Builder::open(&f.dir)?.build(H0 + 2, false)?,
+            Built::Written(_)
+        ));
+        while let Some(b) = c.next_batch(&with).unwrap() {
+            got.push(b);
+        }
+        assert!(got.iter().any(|b| b.batch.hour == H0 + 2));
+        for i in 0..req.tokens.len() {
+            let own = exact(batches(&with, req.request(i, None))).unwrap();
+            let mine: Vec<HourBatch> = got
+                .iter()
+                .filter(|b| b.token == i)
+                .map(|b| b.batch.clone())
+                .collect();
+            assert_eq!(exact(Ok(mine)).unwrap(), own, "token {i} mask {mask}");
+        }
+    }
+    Ok(())
+}
+
+/// Bad requests: no token, too many, an invalid window.
+#[test]
+fn token_trades_many_checks_its_request() -> Result<()> {
+    let f = fixture()?;
+    let (with, _) = readers(&f)?;
+    let tok = |since_ms, until_ms| ManyToken {
+        mint: mint(0),
+        since_ms,
+        until_ms,
+    };
+    let code = |tokens| {
+        many(
+            &with,
+            many_request(tokens, SideFilter::Any, true, column::FAST),
+        )
+        .unwrap_err()
+        .code
+    };
+    assert_eq!(code(vec![]), "invalid_argument");
+    assert_eq!(
+        code(vec![
+            tok(H0 * H, OPEN * H);
+            funrun_proto::many::MAX_TOKENS + 1
+        ]),
+        "invalid_argument"
+    );
+    assert_eq!(
+        code(vec![tok(H0 * H, OPEN * H), tok(5, 5)]),
+        "invalid_window"
+    );
+    Ok(())
+}

@@ -1,4 +1,4 @@
-# Reading trades: `walletTrades` and `tokenTrades`
+# Reading trades: `walletTrades`, `tokenTrades` and `tokenTradesMany`
 
 `ctx.data.walletTrades(wallet, q)` and `ctx.data.tokenTrades(mint, q)` are
 async iterators of `HourBatch`, one hour per batch, oldest first (break out
@@ -139,6 +139,65 @@ for (const mint of mints) {
   }
 }
 ```
+
+## Many tokens at once (`tokenTradesMany`)
+
+History is stored hour by hour, so a loop of `tokenTrades` over many tokens
+re-reads the same hour files once per token, in small scattered pieces; on a
+cold disk the waits dominate. `ctx.data.tokenTradesMany(q)` reads the same
+trades hour by hour instead: each hour opened once for all your tokens, its
+pieces read together, the next hours requested while your code handles the
+current one.
+
+```js
+for await (const b of ctx.data.tokenTradesMany({
+  tokens: mints,                 // every token over sinceMs/untilMs, or
+  // tokenWindows: [{ mint, sinceMs?, untilMs? }],  // one window per token
+  sinceMs, untilMs,
+  columns: ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"],
+  // and the options of tokenTrades: side, allowPartial, with*...
+})) {
+  // b.token: the mint; b.tokenIndex: its index in tokens / tokenWindows.
+}
+```
+
+- **Same batches.** Each batch is exactly the `HourBatch` that
+  `tokenTrades(token, its window)` returns for that hour (same columns,
+  values, `complete`, `skipped`, `addresses`), plus `token` and
+  `tokenIndex`. A token's batches, in order, are those of its own read.
+  Same bytes counted against the read limit.
+- **Order.** Increasing `hour`, then the order of your tokens. A mint may
+  appear twice (two windows): two series of batches.
+- **Fast with fast columns** of the first list only (not `pool` or the
+  columns added since) and no `with*` option (no `withOrder`, `withTx` or
+  `marketColumns` either). Otherwise it is still exact (same batches, same
+  order) but reads each token as `tokenTrades` does (no gain), holding at
+  most 32 MB of batches read ahead (one more is read again when its turn
+  comes).
+- **Checked first.** Each window's coverage is checked at the first
+  `next()`: a coverage gap (`partial_coverage`) and `history_preparing` come
+  before the first batch. One exception, as with `tokenTrades`: without
+  `allowPartial`, an hour holding rejected operations fails with
+  `partial_coverage` at its batch, so possibly mid-read (earlier batches
+  already delivered).
+- **A snapshot at the start.** The read covers the hours as they are at the
+  first `next()`: an hour sealed or opened after that is not read (start a
+  new read to see it). An hour sealed again meanwhile is read as it is now.
+- **Limits.** 1 to 5000 tokens per read; at most 8 reads open at once per
+  execution (`break`, an error or the end of a read closes it). Same read
+  limits as `tokenTrades`; a long read stops between two pieces of work once
+  the read time is used up. Service memory stays bounded per open read: the
+  hours where each token has trades, one group of an hour's tokens at a time
+  (260,000 trades at most) and, without fast columns, at most 32 MB of
+  batches read ahead.
+- **Local runs** read each token from its own export, as `tokenTrades`.
+
+Measured cold (disk cache dropped before each run), one real day (24 h,
+about 1 M trades per hour), the tokens with the most SOL volume read with 6
+fast columns on one thread: 200 tokens 2.9 s → 1.8 s, 1000 tokens 6.5 s →
+4.3 s on a local NVMe disk; with a simulated slow disk (1 ms per read missing
+from the cache) 200 tokens 6.5 s → 3.1 s, 1000 tokens 27.8 s → 5.5 s. Same
+bytes read from the disk either way.
 
 ## Market fields (`withMarket`)
 

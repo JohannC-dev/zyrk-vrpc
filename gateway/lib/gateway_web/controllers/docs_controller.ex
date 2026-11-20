@@ -27,7 +27,7 @@ defmodule GatewayWeb.DocsController do
     {"Read history (ctx.data)",
      [
        {"data-trades",
-        "Trades of a wallet or token in columns: columns, market fields, events, on-chain order."},
+        "Trades of a wallet, a token or many tokens in columns: columns, many tokens, market fields, events, on-chain order."},
        {"data-coverage", "Quotes, old hours, how far back history goes."},
        {"data-tokens", "Per-token totals, token info and volume search."},
        {"data-snapshots", "Every token frozen at fixed ages, creator history, helpers."}

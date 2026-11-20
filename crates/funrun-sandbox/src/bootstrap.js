@@ -596,7 +596,7 @@
         },
         volumeSearch,
         tokenSnapshots: async (q) => N.snapshots(snapshotsQuery(q)),
-        creatorHistory: async (wallet, o) => N.snapshots(creatorQuery(wallet, o)),
+        creatorHistory: async (wallet, o) => N.snapshots(creatorQuery(wallet, o)), tokenTradesMany: tradesMany,
       }),
       state: freeze({
         get: (key) => call({ StateGet: { key } }),
@@ -888,7 +888,114 @@
         if (!waiting()) return PromiseCtor.resolve().then(() => N.snapshots(text));
         return wait(() => N.snapshots(text), null);
       },
+      tokenTradesMany: tradesMany,
     });
 
+  // `ctx.data.tokenTradesMany(q)` (both sides of the switch; defined last so
+  // that the lines above keep their numbers in guest stacks): the mints joined by "\n" (as `columns`
+  // by ","), their windows in a Float64Array; each field read once.
+  const F64 = Float64Array;
+  const manyQuery = (q) => {
+    if (typeOf(q) !== "object")
+      throw fail("invalid_argument", "Expected { tokens | tokenWindows, sinceMs, untilMs, ... }");
+    const rawTokens = q.tokens;
+    const rawWindows = q.tokenWindows;
+    const sinceMs = q.sinceMs;
+    const untilMs = q.untilMs;
+    const perToken = rawWindows !== undefined && rawWindows !== null;
+    if ((rawTokens !== undefined && rawTokens !== null) === perToken)
+      throw fail("invalid_argument", "Give either tokens or tokenWindows");
+    // The shared window may be left out with tokenWindows (each entry has its own).
+    const o = checkWindow({
+      sinceMs: perToken && sinceMs === undefined ? 0 : sinceMs,
+      untilMs: perToken && untilMs === undefined ? 0 : untilMs,
+      side: q.side,
+      allowPartial: q.allowPartial,
+      withSignatures: q.withSignatures,
+      withMarket: q.withMarket,
+      withEvents: q.withEvents,
+      withOrder: q.withOrder,
+      withTx: q.withTx,
+      columns: q.columns,
+    });
+    const list = perToken ? rawWindows : rawTokens;
+    if (!isArray(list))
+      throw fail("invalid_argument", perToken ? "tokenWindows must be an array" : "tokens must be an array of mint addresses");
+    const n = list.length;
+    if (n < 1 || n > 5000) throw fail("invalid_argument", "tokenTradesMany reads 1 to 5000 tokens");
+    const windows = new F64(2 * n);
+    let mints = "";
+    for (let i = 0; i < n; i++) {
+      const e = list[i];
+      let mint, since, until;
+      if (perToken) {
+        if (typeOf(e) !== "object")
+          throw fail("invalid_argument", "Expected tokenWindows entries { mint, sinceMs?, untilMs? }");
+        mint = e.mint;
+        const s = e.sinceMs;
+        const u = e.untilMs;
+        since = s === undefined ? sinceMs : s;
+        until = u === undefined ? untilMs : u;
+        if (typeof since !== "number" || typeof until !== "number")
+          throw fail("invalid_argument", "sinceMs and untilMs must be numbers (ms since epoch)");
+      } else {
+        mint = e;
+        since = o.since;
+        until = o.until;
+      }
+      if (typeof mint !== "string" || mint.includes("\n"))
+        throw fail("invalid_argument", "Expected a mint address");
+      windows[2 * i] = since;
+      windows[2 * i + 1] = until;
+      mints = i === 0 ? mint : mints + "\n" + mint;
+    }
+    return { mints, windows, o };
+  };
+  // Batches in increasing hour, then in the order of the tokens; each the
+  // batch tokenTrades gives for its token and hour, with `token` (the mint)
+  // and `tokenIndex`. The read opens at the first next(), closes at its end,
+  // on an error or at return(). Not part of the batched reads: made at once.
+  const tradesMany = (q) => {
+    const { mints, windows, o } = manyQuery(q);
+    return freeze({
+      [asyncIterator]() {
+        let handle = null;
+        let done = false;
+        const close = () => {
+          done = true;
+          if (handle !== null) N.readManyDrop(handle);
+          handle = null;
+        };
+        return {
+          async next() {
+            if (done) return { done: true, value: undefined };
+            let batch;
+            try {
+              if (handle === null)
+                handle = N.readMany(mints, windows, o.side, o.allowPartial, o.withSignatures, o.withMarket, o.withEvents, o.withOrder, o.withTx, o.columns);
+              // undefined: the reader gave its turn back; call again.
+              do batch = N.readManyNext(handle);
+              while (batch === undefined);
+            } catch (e) {
+              close();
+              throw e;
+            }
+            if (batch === null) {
+              close();
+              return { done: true, value: undefined };
+            }
+            return { done: false, value: batch };
+          },
+          async return(value) {
+            close();
+            return { done: true, value };
+          },
+          [asyncIterator]() {
+            return this;
+          },
+        };
+      },
+    });
+  };
   return freeze({ start, describe });
 });

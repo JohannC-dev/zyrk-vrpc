@@ -60,7 +60,11 @@ and remember that history before `coverage.retentionHorizonMs` is gone
 - **Read many tokens fast.** `tokenTrades(mint, {sinceMs, untilMs, columns: [...]})`
   with only the columns you use ([Only some columns](data-trades.md)): about
   2.5x less service time, and about 4x more trades under the same read
-  limit. To aggregate over every token at once, `ctx.compute` ([Computing over history (ctx.compute)](compute.md)).
+  limit. For a backtest over many tokens, read them all at once with
+  `ctx.data.tokenTradesMany({tokens: [...], sinceMs, untilMs, columns})`
+  ([Many tokens at once](data-trades.md)): the same batches, hour by hour, up
+  to 5x faster on a cold disk. To aggregate over every token at once,
+  `ctx.compute` ([Computing over history (ctx.compute)](compute.md)).
 - **Tokens traded against a given quote** (e.g. tokens priced in USDC):
   `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
   mint itself does not return them.

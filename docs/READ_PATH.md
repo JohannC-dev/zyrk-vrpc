@@ -22,6 +22,7 @@ Chacune a un interrupteur.
 | `TOKEN_HISTORY_WALLET_DAYS` | on | `off` : un wallet ouvre chaque heure de la fenêtre, comme avant (l'index par jour n'est pas lu). |
 | `TOKEN_HISTORY_DERIVED_READS` | on | `off` : les lectures `ctx.data` avec `columns` rapides, `volumeSearch` et `tokenTotals` n'utilisent ni les colonnes pré-décodées (`derived/<heure>/cols.t2`) ni les résumés d'heure (`summary.t2`) : index et blocs seulement, comme avant (mêmes résultats). Lu aussi par token-api. |
 | `TOKEN_HISTORY_DERIVED_AHEAD` | on | `off` : après une heure d'un token lue depuis `cols.t2`, plus de demande de lecture anticipée (`WILLNEED`) des morceaux du token de son heure suivante (seulement quand le fichier de cette heure a déjà été ouvert, rien n'est lu pour la préparer). Mêmes résultats. |
+| `TOKEN_HISTORY_COMPUTE_BLOCKS` | on | `off` : un `ctx.compute` dont les plans ne comptent que les trades de quelques mints connus (`tokens`, `created`) relit les fichiers `cols.t2` des heures parcourues en entier, au lieu des seuls morceaux des blocs que nomment les postings de ces mints. Mêmes résultats. |
 | `TOKEN_HISTORY_BUILD_WALLET_DAYS` | on | Collecteur (`history2 materialize`) : `off` : il ne construit plus les index par jour (ceux déjà là restent lus tant qu'ils sont à jour). |
 | `FUNRUN_BATCH_READS` | off | `on` (ou `1`, `true`) : lectures en lot dans le sandbox (section 5) ; aussi `SandboxConfig::batch_reads`. Lu aussi par le lanceur local du SDK. |
 

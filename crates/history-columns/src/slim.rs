@@ -582,6 +582,185 @@ pub(crate) fn token_hour(
     }))
 }
 
+/// A token's trades of an hour for `tokenTradesMany` (`crate::many`),
+/// gathered chunk by chunk (in the order of its blocks) from the base
+/// columns of the decoded chunks of its derived file: the reads it takes
+/// ([`ReadRequest::fast_v3`] with no `with*` flag) only, the trades as
+/// [`token_hour`] keeps them for those reads.
+///
+/// [`ReadRequest::fast_v3`]: funrun_proto::columns::ReadRequest::fast_v3
+#[derive(Default)]
+pub(crate) struct Acc {
+    trades: Vec<Trade>,
+    skipped_times: Vec<Option<i64>>,
+    /// The token's id in the hour's keys, once found.
+    mine: Option<u32>,
+    /// Some trade of the token in a chunk added is outside the window.
+    cut: bool,
+}
+
+impl Acc {
+    /// The trades of `piece` of token `mine` (its id in the hour's keys;
+    /// `None`: not in the hour) in the window and side of `t`.
+    pub(crate) fn add(&mut self, piece: &Piece, mine: Option<u32>, t: &Target) {
+        debug_assert!(!(t.events || t.order || t.tx || t.wallet));
+        if mine.is_some() {
+            self.mine = mine;
+        }
+        let mut at = 0usize;
+        for r in &piece.runs {
+            let range = at..at + r.n as usize;
+            at = range.end;
+            if Some(r.mint) != mine {
+                continue;
+            }
+            for s in &r.skipped {
+                if s.is_none_or(|ts| t.in_window(ts)) {
+                    self.skipped_times.push(*s);
+                }
+            }
+            for j in range {
+                let time = piece.time[j];
+                if !t.in_window(time) {
+                    self.cut = true;
+                    continue;
+                }
+                let side = piece.side[j];
+                if !t.accepts(side) {
+                    continue;
+                }
+                self.trades.push(Trade {
+                    line: piece.line[j],
+                    op: piece.op[j],
+                    slot: piece.slot[j],
+                    time,
+                    side,
+                    protocol: piece.protocol[j],
+                    pool: NONE,
+                    trader: piece.trader[j],
+                    quote: piece.quote[j],
+                    token_raw: piece.token_raw[j],
+                    token_decimals: piece.token_decimals[j],
+                    quote_raw: piece.quote_raw[j],
+                    quote_decimals: piece.quote_decimals[j],
+                    flags: piece.market_flags[j],
+                    event: mf::EVENT_NONE,
+                    tok_res: 0,
+                    quo_res: 0,
+                    vt_signed: 0,
+                    vq_signed: 0,
+                    pool_fee: f64::NAN.to_bits(),
+                    route_fee: f64::NAN.to_bits(),
+                    row_start: 0,
+                    pos: piece.pos[j],
+                    order: NO_ORDER,
+                    tx: NO_TX,
+                });
+            }
+        }
+    }
+
+    /// The token's hour for a read of columns `mask` (within
+    /// [`column::FAST`]) but the addresses: the trades kept, and the ids
+    /// ([`Ready::ids`]) whose addresses [`Ready::finish`] takes. `None`:
+    /// the base columns cannot answer it exactly (`market.flags` of a cut
+    /// hour: the token's own read answers it).
+    pub(crate) fn prepare(self, t: &Target, mask: u64) -> Option<Ready> {
+        debug_assert!(mask & !column::FAST == 0);
+        let Acc {
+            mut trades,
+            skipped_times,
+            mine,
+            cut,
+        } = self;
+        if mask & column::M_FLAGS != 0 {
+            if t.side == SideFilter::Any {
+                // The chain bits of the file are over the token's whole hour:
+                // a batch holding only part of it checks other pairs of trades.
+                if cut {
+                    return None;
+                }
+            } else {
+                // A read of one side checks no chain (`batch::compute_chain`).
+                let chain = mf::CHAIN_BREAK
+                    | mf::CHAIN_UNCHECKED
+                    | mf::QUOTE_CHAIN_BREAK
+                    | mf::QUOTE_CHAIN_UNCHECKED;
+                for x in &mut trades {
+                    x.flags = (x.flags & !chain) | mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
+                }
+            }
+        }
+        // Provider order; a repeated `(line, op)` keeps the last one (as
+        // `Scan::finish`; the file holds none).
+        trades.sort_by_key(|x| (x.line, x.op));
+        let mut kept: Vec<Trade> = Vec::with_capacity(trades.len());
+        for x in trades {
+            if kept
+                .last()
+                .is_some_and(|l| (l.line, l.op) == (x.line, x.op))
+            {
+                kept.pop();
+            }
+            kept.push(x);
+        }
+        let (traders, quotes) = (mask & column::TRADER != 0, mask & column::QUOTE_MINT != 0);
+        let mut ids: Vec<u32> = kept
+            .iter()
+            .flat_map(|x| {
+                [
+                    if traders { x.trader } else { NONE },
+                    if quotes { x.quote } else { NONE },
+                ]
+            })
+            .filter(|&i| i != NONE)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(Ready {
+            mint: t.key.to_owned(),
+            mint_id: mine,
+            trades: kept,
+            ids,
+            skipped_times,
+            mask,
+        })
+    }
+}
+
+/// A token's hour but the addresses of its traders and quotes.
+pub(crate) struct Ready {
+    mint: String,
+    mint_id: Option<u32>,
+    trades: Vec<Trade>,
+    /// The ids (sorted, unique) whose addresses [`Ready::finish`] takes.
+    pub ids: Vec<u32>,
+    skipped_times: Vec<Option<i64>>,
+    mask: u64,
+}
+
+impl Ready {
+    /// With `names`, the addresses of [`Ready::ids`] in order.
+    pub(crate) fn finish(self, names: Vec<Key>) -> Slim {
+        let names = self
+            .ids
+            .iter()
+            .zip(names)
+            .map(|(&i, k)| (i, k.text()))
+            .collect();
+        Slim {
+            mint: self.mint,
+            mint_id: self.mint_id,
+            trades: self.trades,
+            names,
+            skipped_times: self.skipped_times,
+            with_order: false,
+            with_tx: false,
+            mask: self.mask,
+        }
+    }
+}
+
 impl Slim {
     /// The batch with the columns asked for (the caller then applies
     /// [`HourBatch::select`], which leaves the others empty and rebuilds the

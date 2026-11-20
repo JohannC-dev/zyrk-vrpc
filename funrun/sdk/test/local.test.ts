@@ -442,3 +442,73 @@ test("zyrk dev on the command line", () => {
 });
 
 void SOL;
+
+test("tokenTradesMany: each token's batches are those of its own read, hour by hour", async () => {
+  const other = "So11111111111111111111111111111111111111112";
+  const data = dataset(threeHours());
+  const b2 = [
+    makeBatch(H0 + 1, [{ ...row(7, T0 + H + 9, "sell", 3), mint: other }]),
+    makeBatch(H0 + 2, [{ ...row(8, T0 + 2 * H + 1, "buy", 5), mint: other }]),
+  ];
+  dataset(b2, { dir: data, spec: { scope: "token", key: other } });
+  const fns = `
+    own: async (ctx, a) => {
+      const out = [];
+      for (const [i, m] of a.mints.entries())
+        for await (const b of ctx.data.tokenTrades(m, { sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+          out.push([i, b.hour, Array.from(b.line), Array.from(b.quoteAmount)]);
+      return out;
+    },
+    many: async (ctx, a) => {
+      const out = [];
+      for await (const b of ctx.data.tokenTradesMany({ tokens: a.mints, sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+        out.push([b.tokenIndex, b.hour, Array.from(b.line), Array.from(b.quoteAmount), b.token]);
+      return out;
+    },
+    manyFirst: async (ctx, a) => {
+      for await (const b of ctx.data.tokenTradesMany({ tokens: a.mints, sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+        return b.tokenIndex;
+    },
+    ownFirst: async (ctx, a) => {
+      for await (const b of ctx.data.tokenTrades(a.mints[0], { sinceMs: a.since, untilMs: a.until, columns: ["line", "quoteAmount"] }))
+        return 0;
+    },`;
+  const args = { mints: [MINT, other], since: T0, until: T0 + 3 * H };
+  const own = await runLocal(bundle(fns), "own", args, { data });
+  const many = await runLocal(bundle(fns), "many", args, { data });
+  assert.equal(many.status, "succeeded", JSON.stringify(many.error));
+  const rows = many.result as [number, number, number[], number[], string][];
+  // Increasing hour, then token order; each tagged with its mint.
+  assert.deepEqual(
+    rows.map((r) => [r[1], r[0], r[4]]),
+    [
+      [H0, 0, MINT],
+      [H0 + 1, 1, other],
+      [H0 + 2, 0, MINT],
+      [H0 + 2, 1, other],
+    ],
+  );
+  const sorted = (v: unknown[][]) =>
+    [...v].sort(
+      (x, y) =>
+        (x[0] as number) - (y[0] as number) ||
+        (x[1] as number) - (y[1] as number),
+    );
+  assert.deepEqual(
+    sorted(rows.map((r) => r.slice(0, 4))),
+    sorted(own.result as unknown[][]),
+  );
+  assert.equal(
+    many.executions[0]!.usage.readBytes,
+    own.executions[0]!.usage.readBytes,
+  );
+  // Only the batches delivered are counted (not the other token's, read ahead).
+  const manyFirst = await runLocal(bundle(fns), "manyFirst", args, { data });
+  const ownFirst = await runLocal(bundle(fns), "ownFirst", args, { data });
+  assert.equal(manyFirst.result, 0);
+  assert.equal(
+    manyFirst.executions[0]!.usage.readBytes,
+    ownFirst.executions[0]!.usage.readBytes,
+  );
+  rmSync(data, { recursive: true });
+});
