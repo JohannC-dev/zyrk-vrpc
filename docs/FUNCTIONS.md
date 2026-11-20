@@ -2551,16 +2551,10 @@ Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
 `history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`,
 `safe_mode_limit` (infrastructure).
 
-`safe_mode_limit` : le service fait tourner certaines fonctions dans un mode
-du moteur JavaScript plus économe quand il les a mesurées plus rapides ainsi ;
-si une exécution y manque de temps CPU, de temps ou de pile, la fonction
-repasse pour de bon au mode normal et l'exécution est relancée aussitôt, une
-fois par exécution, sans compter comme une tentative (une deuxième fois suit
-la règle habituelle). Le CPU et les lectures de la tentative échouée sont
-facturés comme toujours (la facturation est toujours le CPU utilisé ; trouver
-le mode le plus rapide peut coûter un peu plus, une fois par fonction). Comme
-toute nouvelle tentative, elle recommence la fonction depuis le début : ses
-effets déjà faits (écritures, travaux lancés, webhooks) peuvent se refaire.
+`safe_mode_limit` : une exécution relancée aussitôt par le service, une fois,
+sans compter comme une tentative (le CPU utilisé reste facturé). Comme toute
+nouvelle tentative, ses effets déjà faits (écritures, webhooks) peuvent se
+refaire.
 
 Deux codes pour la mémoire :
 
