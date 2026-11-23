@@ -145,6 +145,7 @@ pub fn route(
             query::wallet_operations_live(store, &cfg.open, w, p)
         }
         ["internal", "v1", "volume", "search"] => query::volume_search_live(store, &cfg.open, p),
+        ["internal", "v1", "quotes", mint] => return quotes_route(cfg, mint, p),
         ["internal", "v1", "price-signals", "events"] => {
             let (status, body) = readiness(cfg, draining);
             if status != 200 {
@@ -327,6 +328,65 @@ fn api_response(result: Result<Value>) -> (u16, Value) {
     }
 }
 
+fn is_valid_mint(s: &str) -> bool {
+    (32..=44).contains(&s.len()) && bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
+}
+
+fn quotes_route(cfg: &HttpConfig, mint: &str, p: &Params) -> (u16, Value) {
+    if !is_valid_mint(mint) {
+        return (
+            400,
+            json!({"error":"invalid_parameter","detail":{"parameter":"mint","message":"mint must be a valid 32-byte base58 address"}}),
+        );
+    }
+    let since = match p.get("since_ms").and_then(|v| v.parse::<i64>().ok()) {
+        Some(s) if s >= 0 => s,
+        _ => {
+            return (
+                400,
+                json!({"error":"invalid_parameter","detail":{"parameter":"since_ms","message":"since_ms integer >= 0 is required"}}),
+            );
+        }
+    };
+    let until = match p.get("until_ms").and_then(|v| v.parse::<i64>().ok()) {
+        Some(u) if u >= since => u,
+        _ => {
+            return (
+                400,
+                json!({"error":"invalid_parameter","detail":{"parameter":"until_ms","message":"until_ms integer >= since_ms is required"}}),
+            );
+        }
+    };
+    let limit = match p.get("limit") {
+        None => 5_000usize,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=crate::quotes::MAX_QUOTE_LIMIT).contains(&n) => n,
+            _ => {
+                return (
+                    400,
+                    json!({"error":"invalid_parameter","detail":{"parameter":"limit","message":"limit must be an integer between 1 and 50000"}}),
+                );
+            }
+        },
+    };
+    match crate::quotes::read_quotes(&cfg.thp2_path, mint, since, until, limit) {
+        Ok(page) => (
+            200,
+            json!({
+                "mint": mint,
+                "sinceMs": since,
+                "untilMs": until,
+                "truncated": page.truncated,
+                "items": page.items,
+            }),
+        ),
+        Err(e) => {
+            eprintln!("internal error on /internal/v1/quotes/{mint}: {e:#}");
+            (500, json!({"error": "internal"}))
+        }
+    }
+}
+
 fn readiness(cfg: &HttpConfig, draining: bool) -> (u16, Value) {
     let stream = cfg.stream.lock().unwrap();
     let rx = std::fs::read_to_string(cfg.thp2_path.join("live/last_rx"))
@@ -413,6 +473,19 @@ pub fn serve(
                     respond(req, 200, &json!({"status":"alive"}));
                     continue;
                 }
+                if let Some(mint) = path.strip_prefix("/internal/v1/quotes/")
+                    && !mint.contains('/')
+                {
+                    let (status, mut body) = quotes_route(&cfg, mint, &parse_query(q));
+                    if let Some(o) = body.as_object_mut() {
+                        o.insert(
+                            "serverMs".into(),
+                            json!(t0.elapsed().as_secs_f64() * 1000.0),
+                        );
+                    }
+                    respond(req, status, &body);
+                    continue;
+                }
                 let mut store = if path == "/internal/v1/events" || path == "/internal/v1/price-signals/events" || path.starts_with("/health/") {
                     Store::open(&cfg.thp2_path)
                 } else {
@@ -459,5 +532,50 @@ mod market_tests {
         assert!(v["items"][0].get("market").is_none());
         assert_eq!(v["items"][1]["market"]["tokenReserveRaw"], "2");
         assert_eq!(v["items"][0]["id"], "t");
+    }
+
+    #[test]
+    fn quotes_route_validates_params_and_returns_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HttpConfig {
+            thp2_path: dir.path().to_path_buf(),
+            stream: Arc::new(Mutex::new(Stream::new(0))),
+            open: Arc::new(OpenHours::new()),
+            token: "tok".into(),
+            threads: 1,
+            heartbeat_max_ms: 30_000,
+        };
+        let valid_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        // Invalid mint -> 400
+        let (st, _) = quotes_route(&cfg, "not-a-mint", &parse_query("since_ms=0&until_ms=1000"));
+        assert_eq!(st, 400);
+        // Negative since_ms -> 400
+        let (st, _) = quotes_route(&cfg, valid_mint, &parse_query("since_ms=-1&until_ms=1000"));
+        assert_eq!(st, 400);
+        // since_ms > until_ms -> 400
+        let (st, _) = quotes_route(
+            &cfg,
+            valid_mint,
+            &parse_query("since_ms=2000&until_ms=1000"),
+        );
+        assert_eq!(st, 400);
+        // Invalid limit (0, >50000, non-numeric) -> 400
+        for bad in ["limit=0", "limit=50001", "limit=abc"] {
+            let (st, _) = quotes_route(
+                &cfg,
+                valid_mint,
+                &parse_query(&format!("since_ms=0&until_ms=1000&{bad}")),
+            );
+            assert_eq!(st, 400, "expected 400 for {bad}");
+        }
+        // Valid empty store -> 200 with truncated: false
+        let (st, body) = quotes_route(
+            &cfg,
+            valid_mint,
+            &parse_query("since_ms=0&until_ms=1000&limit=10"),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["items"].as_array().unwrap().len(), 0);
     }
 }

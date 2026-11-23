@@ -294,6 +294,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
 | `signalFlags?`                                      | `Uint8Array`                 | seulement si `columns` nomme `"signalFlags"` : signaux de manipulation (`SignalFlag`, voir « Signaux de manipulation ») |
+| `quotePriceSol?`                                    | `Float64Array`               | seulement si `columns` nomme `"quotePriceSol"` : prix fournisseur d'une unité de quote en SOL (jambe SOL d'un multihop `SOL -> quote -> token`, `NaN` si absent) |
 
 ### Couverture et rétention
 

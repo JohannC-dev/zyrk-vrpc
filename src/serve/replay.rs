@@ -1423,6 +1423,7 @@ fn op_of(item: &Value) -> Option<Op> {
         price_sol: None,
         price_usd: None,
         quote_price_usd: None,
+        quote_price_sol: None,
         usd_micro: None,
         market: None,
     })

@@ -125,6 +125,12 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
     {
         w.column("signalFlags", &b.signal_flags);
     }
+    // Same: `quotePriceSol` only when named.
+    if b.columns
+        .is_some_and(|m| m & funrun_proto::columns::column::QUOTE_PRICE_SOL != 0)
+    {
+        w.column("quotePriceSol", &b.quote_price_sol);
+    }
     if let Some(m) = &b.market {
         market(&mut w, m);
     }

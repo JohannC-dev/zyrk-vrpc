@@ -167,7 +167,8 @@ Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux ligne
           "txIndex":12|null,"eventIndex":0|null,"blockTimeMs":…|null,"flags":["known"]},
  "provenance":{"source":"pumpapi","collection":"live|catchup","providerOpIndex":0,"providerOpsInRow":2},
  "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
- "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}|null, "...":"…"},
+ "prices":{"price":{"value":"…","kind":"provider_reported_unvalidated"}|null,
+           "priceSol":…|null, "priceUsd":…|null, "quotePriceUsd":…|null, "quotePriceSol":…|null},
  "usdValue":{"amount":"…","method":"quoteAmount*quotePriceUsd","validated":false}|null}
 ```
 

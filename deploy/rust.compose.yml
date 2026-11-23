@@ -99,6 +99,37 @@ services:
     stop_grace_period: 30s
     restart: unless-stopped
 
+  # Live SOL-leg quotes for active non-SOL Pump quoteMints (quotes/<hour>/quotes.t2):
+  # DFlow WebSocket PUSH with Jupiter Free /price/v3 fallback (<= 0.2 RPS).
+  thp2-quotes:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "10", "thp2-quotes", "/data/thp2"]
+    environment:
+      DFLOW_WS_URL: ${DFLOW_WS_URL:-wss://dev-quote-api.dflow.net}
+      DFLOW_API_KEY: ${DFLOW_API_KEY:-}
+      JUPITER_API_URL: ${JUPITER_API_URL:-https://api.jup.ag}
+      JUPITER_API_KEY: ${JUPITER_API_KEY:-}
+      QUOTES_MIN_INTERVAL_MS: ${QUOTES_MIN_INTERVAL_MS:-1000}
+      QUOTES_MIN_BPS: ${QUOTES_MIN_BPS:-15}
+      QUOTES_TTL_SECS: ${QUOTES_TTL_SECS:-3600}
+      QUOTES_RETENTION_DAYS: ${QUOTES_RETENTION_DAYS:-30}
+    depends_on: [thp2-live]
+    volumes:
+      - type: volume
+        source: thp2-data
+        target: /data
+        read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/quotes
+        volume:
+          subpath: thp2/quotes
+    read_only: true
+    mem_limit: 256m
+    cpus: 0.5
+    stop_grace_period: 15s
+    restart: unless-stopped
+
   token-api:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]

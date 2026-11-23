@@ -134,9 +134,9 @@ struct FastCtx {
     ts: i64,
     slot: i64,
     received: Option<i64>,
-    /// `price_sol`, `price_usd`, `quote_price_usd`, `price`: computed for
-    /// the first operation pushed.
-    prices: Option<[f64; 4]>,
+    /// `price_sol`, `price_usd`, `quote_price_usd`, `price`,
+    /// `quote_price_sol`: computed for the first operation pushed.
+    prices: Option<[f64; 5]>,
     signature: Option<u32>,
     signer: Option<u32>,
     ops_in_row: usize,
@@ -338,7 +338,13 @@ impl Scan {
         } else {
             None
         };
-        let [price_sol, price_usd, quote_price_usd, price] = match ctx.prices {
+        let [
+            price_sol,
+            price_usd,
+            quote_price_usd,
+            price,
+            quote_price_sol,
+        ] = match ctx.prices {
             Some(p) => p,
             None => {
                 let j = ctx.j;
@@ -352,6 +358,11 @@ impl Scan {
                     f.price(f.get(row::PRICE_USD, j), w)?,
                     f.price(f.get(row::QUOTE_PRICE_USD, j), w)?,
                     price,
+                    if self.quote_price_sol {
+                        f.price(f.get(row::QUOTE_PRICE_SOL, j), w)?
+                    } else {
+                        f64::NAN
+                    },
                 ])
             }
         };
@@ -390,6 +401,7 @@ impl Scan {
             price_sol,
             price_usd,
             quote_price_usd,
+            quote_price_sol,
             price,
             usd_micro: op.usd_micro,
             signature,

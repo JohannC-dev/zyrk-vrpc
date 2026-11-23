@@ -47,7 +47,10 @@ pub(crate) const QUOTE_PRICE_USD: usize = 18;
 pub(crate) const SIGNATURE: usize = 19;
 /// Raw provider price (quote per token).
 pub(crate) const PRICE: usize = 20;
-pub(crate) const FIELDS: usize = 21;
+/// Provider price of the quote mint in SOL (`quotePriceSol`): the SOL leg
+/// of a non-SOL-quoted trade (multihop `SOL -> quote -> token`).
+pub(crate) const QUOTE_PRICE_SOL: usize = 21;
+pub(crate) const FIELDS: usize = 22;
 
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
@@ -85,6 +88,7 @@ pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
     ("quotePriceUsd", Spec::Value),
     ("signature", Spec::Value),
     ("price", Spec::Value),
+    ("quotePriceSol", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
 ]);
 /// Fields of a stored row read only for `with_market` (after `breakdown` in
@@ -154,6 +158,7 @@ pub(crate) static ROW_SPEC_MARKET: Spec = Spec::Fields(&[
     ("quotePriceUsd", Spec::Value),
     ("signature", Spec::Value),
     ("price", Spec::Value),
+    ("quotePriceSol", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
     ("tokensInPool", Spec::Value),
     ("quoteInPool", Spec::Value),
@@ -371,6 +376,8 @@ pub(crate) struct RowCtx<'r> {
     pub price_sol: f64,
     pub price_usd: f64,
     pub quote_price_usd: f64,
+    /// `quotePriceSol`: provider price of one quote unit in SOL.
+    pub quote_price_sol: f64,
     pub price: f64,
     pub signature: Option<&'r str>,
     /// `txSigner`.
@@ -505,6 +512,7 @@ impl<'a> Row<'a> {
             price_sol: price(self.get(PRICE_SOL)),
             price_usd: price(self.get(PRICE_USD)),
             quote_price_usd: price(self.get(QUOTE_PRICE_USD)),
+            quote_price_sol: price(self.get(QUOTE_PRICE_SOL)),
             price: price(self.get(PRICE)),
             signature: as_str(self.get(SIGNATURE)),
             signer: as_str(self.get(TX_SIGNER)),
@@ -563,6 +571,7 @@ impl<'a> Row<'a> {
             price_sol: f64::NAN,
             price_usd: f64::NAN,
             quote_price_usd: f64::NAN,
+            quote_price_sol: f64::NAN,
             price: f64::NAN,
             signature: as_str(self.get(SIGNATURE)),
             signer: as_str(self.get(TX_SIGNER)),
@@ -870,6 +879,8 @@ struct JsonRow<'a> {
     price_usd: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "quotePriceUsd")]
     quote_price_usd: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quotePriceSol")]
+    quote_price_sol: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw")]
     signature: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw")]
@@ -998,6 +1009,7 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
     row.f[PRICE_SOL] = s(j.price_sol)?;
     row.f[PRICE_USD] = s(j.price_usd)?;
     row.f[QUOTE_PRICE_USD] = s(j.quote_price_usd)?;
+    row.f[QUOTE_PRICE_SOL] = s(j.quote_price_sol)?;
     row.f[SIGNATURE] = s(j.signature)?;
     row.f[PRICE] = s(j.price)?;
     row.f[TX_SIGNER] = s(j.tx_signer)?;

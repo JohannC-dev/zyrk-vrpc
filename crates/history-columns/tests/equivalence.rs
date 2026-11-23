@@ -1629,3 +1629,50 @@ fn a_day_index_is_used_once_the_read_queue_served_its_hints() -> Result<()> {
     history_columns::testing::inline_day_hints(true);
     Ok(())
 }
+
+#[test]
+fn quote_price_sol_only_when_named() -> Result<()> {
+    use funrun_proto::columns::{ReadRequest, column};
+    let m = mint(7);
+    let w = alice();
+    let mut r0 = trade(&m, H0 * H + MIN, 1, &[("buy", &w, "100", "2")]);
+    r0["quoteMint"] = USDC_MINT.into();
+    r0["quoteDecimals"] = 6.into();
+    r0["quotePriceSol"] = 0.00675.into();
+    let r1 = trade(&m, H0 * H + 2 * MIN, 2, &[("sell", &w, "50", "1")]);
+    let built = build(&BTreeMap::from([(H0, vec![r0, r1])]), 64, 64)?;
+
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let base_req = ReadRequest {
+        scope: Scope::Token(m),
+        since_ms: H0 * H,
+        until_ms: (H0 + 1) * H,
+        side: SideFilter::Any,
+        with_signatures: false,
+        allow_partial: true,
+        after_hour: None,
+        with_market: false,
+        with_events: false,
+        with_order: false,
+        with_tx: false,
+        columns: None,
+        market_columns_listed: false,
+    };
+
+    // Default `columns: None` must NOT allocate or populate `quote_price_sol`.
+    let b_default = reader.read_hour(&base_req).unwrap().unwrap();
+    assert!(b_default.consistent());
+    assert_eq!(b_default.len, 2);
+    assert!(b_default.quote_price_sol.is_empty());
+
+    // Explicitly naming `QUOTE_PRICE_SOL` populates the column with provider values / NaN.
+    let mut named_req = base_req.clone();
+    named_req.columns = Some(column::LINE | column::QUOTE_PRICE_SOL);
+    let b_named = reader.read_hour(&named_req).unwrap().unwrap();
+    assert!(b_named.consistent());
+    assert_eq!(b_named.len, 2);
+    assert_eq!(b_named.quote_price_sol.len(), 2);
+    assert!((b_named.quote_price_sol[0] - 0.00675).abs() < 1e-12);
+    assert!(b_named.quote_price_sol[1].is_nan());
+    Ok(())
+}

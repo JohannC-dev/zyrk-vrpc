@@ -2322,9 +2322,11 @@ impl Journals {
 /// Live ingestion from the PumpAPI WebSocket into the THP2 store, with a
 /// one-time catch-up from archives up to a handoff hour. Single writer.
 fn live(dir: &Path, a: &Args) -> Result<()> {
-    // First thing: thp2-order mounts this sub-directory (Docker subpath),
-    // which must exist before it starts.
+    // First thing: sidecar services mount these sub-directories (Docker subpath),
+    // which must exist before they start.
     fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
+    fs::create_dir_all(dir.join(token_history::thp2::DERIVED_DIR))?;
+    fs::create_dir_all(dir.join(token_history::quotes::QUOTES_DIR))?;
     let url = a
         .opt("--url")
         .unwrap_or("wss://stream.pumpapi.io/")

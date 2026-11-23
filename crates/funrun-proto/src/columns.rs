@@ -168,6 +168,7 @@ pub mod column {
             8,
         ),
         ("signalFlags", SIGNAL_FLAGS, 1),
+        ("quotePriceSol", QUOTE_PRICE_SOL, 8),
     ];
     pub const LINE: u64 = 1 << 0;
     pub const OP: u64 = 1 << 1;
@@ -210,6 +211,11 @@ pub mod column {
     /// Manipulation signals of each trade ([`super::signal_flags`],
     /// `HourBatch::signal_flags`): only sent when named in `columns`.
     pub const SIGNAL_FLAGS: u64 = 1 << 36;
+    /// Provider price of one quote unit in SOL (`quotePriceSol`,
+    /// `HourBatch::quote_price_sol`): the SOL leg of a trade quoted in
+    /// another token (multihop `SOL -> quote -> token`). `NaN` for SOL-quoted
+    /// trades and hours sealed without it. Only sent when named in `columns`.
+    pub const QUOTE_PRICE_SOL: u64 = 1 << 37;
     /// Every top-level column.
     pub const BASE: u64 = (1 << 22) - 1;
     /// Every column of `market` a read without `columns` gets (`with_market`).
@@ -219,7 +225,7 @@ pub mod column {
     /// Every column a read without `columns` gets.
     pub const EVERY: u64 = BASE | MARKET;
     /// Every column a read can name.
-    pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS;
+    pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS | QUOTE_PRICE_SOL;
     /// The columns pre-decoded files (v3 and v4) hold (the price is not one
     /// of them: `quoteAmount / tokenAmount` is the execution price).
     pub const FAST: u64 = LINE
@@ -378,6 +384,12 @@ pub struct HourBatch {
     /// otherwise.
     #[serde(default)]
     pub signal_flags: Vec<u8>,
+    /// `quotePriceSol` of each trade (provider-reported, unvalidated; `NaN`
+    /// when absent): only when the read names it in `columns`
+    /// ([`column::QUOTE_PRICE_SOL`]); readers may fill it for every read,
+    /// [`HourBatch::select`] drops it when not named.
+    #[serde(default)]
+    pub quote_price_sol: Vec<f64>,
     /// The columns this batch holds ([`column`] bits): `None`, every one; a
     /// column not in the set is empty (and not sent to the guest). Set by
     /// [`HourBatch::select`].
@@ -810,8 +822,11 @@ impl HourBatch {
         };
         let signals = self.signal_flags.len() == want(column::SIGNAL_FLAGS)
             || (self.columns.is_none() && self.signal_flags.len() == n);
+        let quote_sol = self.quote_price_sol.len() == want(column::QUOTE_PRICE_SOL)
+            || (self.columns.is_none() && self.quote_price_sol.len() == n);
         base && market
             && signals
+            && quote_sol
             && self.signatures.as_ref().is_none_or(|s| s.len() == n)
             && self
                 .order
@@ -903,7 +918,7 @@ impl HourBatch {
             QUOTE_DECIMALS => quote_decimals, TOKEN_AMOUNT => token_amount,
             QUOTE_AMOUNT => quote_amount, PRICE => price, PRICE_SOL => price_sol,
             PRICE_USD => price_usd, QUOTE_PRICE_USD => quote_price_usd, USD_VALUE => usd_value,
-            SIGNAL_FLAGS => signal_flags);
+            SIGNAL_FLAGS => signal_flags, QUOTE_PRICE_SOL => quote_price_sol);
         let mut mask = mask;
         if market_cols {
             let m = self.market.as_mut().unwrap();
@@ -953,7 +968,8 @@ impl HourBatch {
             price_usd,
             quote_price_usd,
             usd_value,
-            signal_flags
+            signal_flags,
+            quote_price_sol
         );
         if let Some(s) = &mut self.signatures {
             s.shrink_to_fit();

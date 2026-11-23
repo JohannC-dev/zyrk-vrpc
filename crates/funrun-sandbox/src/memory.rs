@@ -73,6 +73,7 @@ fn map_floats(history: &mut MemoryHistory, f: impl Fn(f64) -> f64) {
             &mut batch.price_usd,
             &mut batch.quote_price_usd,
             &mut batch.usd_value,
+            &mut batch.quote_price_sol,
         ] {
             column.iter_mut().for_each(|v| *v = f(*v));
         }
@@ -239,6 +240,15 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
                     .copied()
                     .unwrap_or(funrun_proto::columns::signal_flags::UNCHECKED)
             })
+            .collect();
+    }
+    if request
+        .columns
+        .is_some_and(|c| c & funrun_proto::columns::column::QUOTE_PRICE_SOL != 0)
+    {
+        out.quote_price_sol = keep
+            .iter()
+            .map(|&i| batch.quote_price_sol.get(i).copied().unwrap_or(f64::NAN))
             .collect();
     }
     if let (true, Some(m)) = (request.reads_market(), &batch.market) {
@@ -433,6 +443,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .collect(),
         }),
         signal_flags: Vec::new(),
+        quote_price_sol: Vec::new(),
         columns: None,
     }
 }

@@ -156,6 +156,11 @@ export type Column =
    * still served from the pre-decoded columns.
    */
   | "signalFlags"
+  /**
+   * Provider price of one quote unit in SOL (the SOL leg of a multihop
+   * `SOL -> quote -> token` trade), only sent when named.
+   */
+  | "quotePriceSol"
   | "receivedMs"
   | "price"
   | "priceSol"
@@ -415,6 +420,12 @@ export interface HourBatch {
    * each trade (`unchecked` for a trade of an hour without signals yet).
    */
   readonly signalFlags?: Uint8Array;
+  /**
+   * Only when `columns` names `"quotePriceSol"`: provider price of one quote
+   * unit in SOL (`NaN` when absent, e.g. hours sealed before it was kept).
+   * With `quoteAmount`, the SOL value of a trade quoted in another token.
+   */
+  readonly quotePriceSol?: Float64Array;
 }
 
 /** `MarketColumns.event` values. */
