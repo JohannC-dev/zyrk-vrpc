@@ -276,6 +276,7 @@ fn target<'k>(g: &mut Rng, w: &'k World, key: &'k str) -> Target<'k> {
         order: g.chance(25),
         tx: g.chance(25),
         signed_virtual: g.chance(25),
+        quote_price_sol: g.chance(25),
     }
 }
 

@@ -416,7 +416,7 @@ pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrd
         "provenance":{"source":"pumpapi","collection":source,"providerOpIndex":op.op_index,"providerOpsInRow":op.ops_in_row,"providerLine":line},
         "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
         "prices":{"note":"provider fields kept verbatim; spot/reference semantics not validated, not an execution price",
-            "price":price(&op.price),"priceSol":price(&op.price_sol),"priceUsd":price(&op.price_usd),"quotePriceUsd":price(&op.quote_price_usd)},
+            "price":price(&op.price),"priceSol":price(&op.price_sol),"priceUsd":price(&op.price_usd),"quotePriceUsd":price(&op.quote_price_usd),"quotePriceSol":price(&op.quote_price_sol)},
         "usdValue":op.usd_micro.map(|u|json!({"amount":dec_text(u as i128,6),"method":"quoteAmount*quotePriceUsd","validated":false})),
         "publishSeq":null,"cumulativeQuoteRawAfter":null,
         "market":op.market.as_deref()})

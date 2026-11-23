@@ -87,7 +87,7 @@ const PART_LIMIT: usize = 64 << 20;
 /// (`ROW_SPEC` and the pool state / fee fields of `with_market` reads),
 /// which are also the fields of an HTTP item (`ops::row_ops`, `row_trades`).
 /// Any field added here needs `upgrade-hours --force` on sealed hours.
-pub const KEEP: [&str; 35] = [
+pub const KEEP: [&str; 36] = [
     "mint",
     "pool",
     "poolId",
@@ -109,6 +109,7 @@ pub const KEEP: [&str; 35] = [
     "quotePriceUsd",
     "signature",
     "price",
+    "quotePriceSol",
     "breakdown",
     "tokensInPool",
     "quoteInPool",

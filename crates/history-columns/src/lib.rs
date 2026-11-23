@@ -908,6 +908,9 @@ impl ColumnsReader {
             signed_virtual: r
                 .columns
                 .is_some_and(|m| m & funrun_proto::columns::column::MARKET_SIGNED != 0),
+            quote_price_sol: r
+                .columns
+                .is_some_and(|m| m & funrun_proto::columns::column::QUOTE_PRICE_SOL != 0),
         };
         let mut c = self.conn(Some(key)).map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r, stop, ahead);
@@ -1343,6 +1346,9 @@ pub(crate) struct Target<'a> {
     /// `ReadRequest::columns` names a `column::MARKET_SIGNED` column: the
     /// batch's market holds the signed virtual reserves.
     pub signed_virtual: bool,
+    /// `ReadRequest::columns` names `column::QUOTE_PRICE_SOL`: the batch
+    /// holds `quote_price_sol`.
+    pub quote_price_sol: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

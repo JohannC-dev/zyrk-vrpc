@@ -1831,7 +1831,8 @@ pub fn batch_difference(
             price_sol,
             price_usd,
             quote_price_usd,
-            usd_value
+            usd_value,
+            quote_price_sol
         ]
     );
     same!(a.signatures, b.signatures, "signatures");
@@ -2000,6 +2001,7 @@ mod tests {
         "quotePriceUsd",
         "signature",
         "price",
+        "quotePriceSol",
         "tokensInPool",
         "virtualTokensInPool",
         "poolFeeRate",
@@ -2554,6 +2556,7 @@ mod tests {
             order: false,
             tx: false,
             signed_virtual: false,
+            quote_price_sol: false,
         };
         let mut scan = Scan::new(&t);
         let ext = HashMap::new();

@@ -498,6 +498,43 @@ fn signed_virtual_reserves_only_when_named() {
 }
 
 #[test]
+fn quote_price_sol_only_when_named() {
+    let mut h = history();
+    let mut b = sample_batch(H0, 2, WALLET, MINT);
+    b.quote_price_sol = vec![0.00675, f64::NAN];
+    h.add_token(MINT, b);
+    let mut fake = Fake::in_process(h, 2);
+    fake.load(
+        "p",
+        &program(&format!(
+            r#"read: async (ctx) => {{
+                const w = {w};
+                const out = [];
+                for await (const b of ctx.data.tokenTrades("{MINT}", w))
+                    out.push({{ absent: b.quotePriceSol === undefined }});
+                for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, columns: ["line", "quotePriceSol"] }}))
+                    out.push({{
+                        kind: b.quotePriceSol.constructor.name,
+                        len: b.quotePriceSol.length === b.length,
+                        first: b.quotePriceSol[0],
+                        secondIsNaN: Number.isNaN(b.quotePriceSol[1]),
+                    }});
+                return out;
+            }}"#,
+            w = window(1)
+        )),
+    )
+    .unwrap();
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert_eq!(out[0]["absent"], true);
+    assert_eq!(out[1]["kind"], "Float64Array");
+    assert_eq!(out[1]["len"], true);
+    assert!((out[1]["first"].as_f64().unwrap() - 0.00675).abs() < 1e-12);
+    assert_eq!(out[1]["secondIsNaN"], true);
+}
+
+#[test]
 fn partial_hours_need_allow_partial() {
     let since = H0 * 3_600_000;
     let mut fake = sandbox(&format!(

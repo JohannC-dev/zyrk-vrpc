@@ -830,5 +830,6 @@ fn target(r: &ReadRequest) -> Target<'_> {
         order: r.with_order,
         tx: r.with_tx,
         signed_virtual: r.columns.is_some_and(|m| m & column::MARKET_SIGNED != 0),
+        quote_price_sol: r.columns.is_some_and(|m| m & column::QUOTE_PRICE_SOL != 0),
     }
 }

@@ -35,6 +35,7 @@ struct Entry {
     price_sol: f64,
     price_usd: f64,
     quote_price_usd: f64,
+    quote_price_sol: f64,
     price: f64,
     usd_micro: Option<i64>,
     signature: Option<String>,
@@ -126,6 +127,8 @@ pub(crate) struct Scan {
     with_tx: bool,
     /// `Target::signed_virtual`.
     signed_virtual: bool,
+    /// `Target::quote_price_sol`.
+    quote_price_sol: bool,
     /// `allhours`: emit both the event row and any trade ops of an event row
     /// (e.g. a `migrate` carrying a buy), and compute trade chain bits without
     /// events so `Piece::market_flags` matches a plain (`events: false`) read.
@@ -152,6 +155,7 @@ impl Scan {
             tx: None,
             with_tx: t.tx,
             signed_virtual: t.signed_virtual,
+            quote_price_sol: t.quote_price_sol,
             keep_event_trades: false,
             live_tx: None,
         }
@@ -441,6 +445,11 @@ impl Scan {
             price_sol: ctx.price_sol,
             price_usd: ctx.price_usd,
             quote_price_usd: ctx.quote_price_usd,
+            quote_price_sol: if self.quote_price_sol {
+                ctx.quote_price_sol
+            } else {
+                f64::NAN
+            },
             price: ctx.price,
             usd_micro: op.usd_micro,
             signature,
@@ -578,6 +587,9 @@ impl Scan {
             quote_price_usd,
             usd_value
         );
+        if self.quote_price_sol {
+            b.quote_price_sol.reserve_exact(n);
+        }
         let mut signatures = self.with_signatures.then(|| Vec::with_capacity(n));
         let mut order = with_order.then(|| OrderColumns::with_capacity(n));
         let mut tx = self.with_tx.then(|| TxColumns::with_capacity(n));
@@ -681,6 +693,9 @@ impl Scan {
             b.price_sol.push(e.price_sol);
             b.price_usd.push(e.price_usd);
             b.quote_price_usd.push(e.quote_price_usd);
+            if self.quote_price_sol {
+                b.quote_price_sol.push(e.quote_price_sol);
+            }
             b.usd_value.push(
                 e.usd_micro
                     .map_or(f64::NAN, |u| row::decimal_f64(u.into(), 6)),
@@ -1100,7 +1115,8 @@ pub fn batch_bytes(b: &HourBatch) -> usize {
                 + 8 * (m.virtual_token_reserve_signed.len() + m.virtual_quote_reserve_signed.len())
         })
         + b.order.as_ref().map_or(0, |_| n * OrderColumns::ROW_BYTES)
-        + b.tx.as_ref().map_or(0, |_| n * TxColumns::ROW_BYTES);
+        + b.tx.as_ref().map_or(0, |_| n * TxColumns::ROW_BYTES)
+        + 8 * b.quote_price_sol.len();
     let text: usize = b.addresses.iter().map(String::len).sum::<usize>()
         + b.signatures
             .as_ref()

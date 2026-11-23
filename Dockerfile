@@ -9,9 +9,9 @@ COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p token-history -p history-columns \
-      --bin token-api --bin history2 --bin thp2-derived --bin thp2-snapshots \
+      --bin token-api --bin history2 --bin thp2-derived --bin thp2-snapshots --bin thp2-quotes \
     && mkdir -p /out \
-    && cp target/release/token-api target/release/history2 target/release/thp2-derived target/release/thp2-snapshots /out/ \
+    && cp target/release/token-api target/release/history2 target/release/thp2-derived target/release/thp2-snapshots target/release/thp2-quotes /out/ \
     && strip /out/*
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc

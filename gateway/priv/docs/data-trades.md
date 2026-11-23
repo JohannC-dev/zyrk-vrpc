@@ -48,6 +48,10 @@ field: `line`, `op`, `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell,
 id as trades delivered by subscriptions. Without `allowPartial`, an
 incomplete hour fails with `partial_coverage`.
 
+- `quotePriceSol` (`Float64Array`, only when `columns` names it): the
+  provider's price of one quote unit in SOL (the SOL leg of a multihop
+  `SOL -> quote -> token`; `NaN` when absent).
+  Not a fast column: it reads from blocks.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
 - On pump.fun `quoteRaw`/`quoteAmount` excludes fees. On PumpSwap it may or

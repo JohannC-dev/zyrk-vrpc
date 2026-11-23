@@ -42,6 +42,9 @@ pub struct Op {
     pub price_sol: Option<String>,
     pub price_usd: Option<String>,
     pub quote_price_usd: Option<String>,
+    /// `quotePriceSol` : prix fournisseur d'une unité de quote en SOL (jambe
+    /// SOL d'un multihop `SOL -> quote -> token`), texte exact.
+    pub quote_price_sol: Option<String>,
     /// Valorisation USD de l'opération = quoteAmount * quotePriceUsd (micro-USD),
     /// uniquement si quotePriceUsd est fourni. Jamais déduite d'un ratio.
     pub usd_micro: Option<i64>,
@@ -341,6 +344,7 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
             price_sol: num_text(row.get("priceSol")),
             price_usd: num_text(row.get("priceUsd")),
             quote_price_usd: num_text(row.get("quotePriceUsd")),
+            quote_price_sol: num_text(row.get("quotePriceSol")),
             usd_micro: qpu.and_then(|p| mul_micro(op.get("quoteAmount")?, p)),
             market: Some(market.clone()),
         });
@@ -493,10 +497,12 @@ mod tests {
         );
         assert_eq!(v[0].price_usd.as_deref(), Some("0.0002"));
         r["quotePriceUsd"] = serde_json::from_str("150.5").unwrap();
+        r["quotePriceSol"] = serde_json::from_str("0.00675").unwrap();
         v.clear();
         row_ops(&r, &mut v);
         // 5.677595567 * 150.5 = 854.478132833...
         assert_eq!(v[0].usd_micro, Some(854_478_133));
+        assert_eq!(v[0].quote_price_sol.as_deref(), Some("0.00675"));
     }
 
     #[test]
