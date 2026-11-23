@@ -154,15 +154,14 @@ impl ActiveQuoteMints {
         }
         let is_new = !self.seen.contains_key(mint);
         self.seen.insert(mint.to_owned(), now_ms);
-        if self.seen.len() > self.max_mints {
-            if let Some(oldest) = self
+        if self.seen.len() > self.max_mints
+            && let Some(oldest) = self
                 .seen
                 .iter()
                 .min_by_key(|(_, ts)| **ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.seen.remove(&oldest);
-            }
+        {
+            self.seen.remove(&oldest);
         }
         is_new
     }
@@ -200,6 +199,25 @@ pub struct QuoteWriter {
     pending_count: usize,
     pending_bytes: usize,
     max_pending_bytes: usize,
+    /// Hours whose file was cut back to its last complete frame (once per run).
+    repaired: HashSet<i64>,
+}
+
+/// Length of the leading run of complete zstd frames of `path` (0 if missing).
+fn complete_frames_len(path: &Path) -> Result<u64> {
+    let data = match fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut off = 0usize;
+    while off < data.len() {
+        match zstd::zstd_safe::find_frame_compressed_size(&data[off..]) {
+            Ok(n) if n > 0 && off + n <= data.len() => off += n,
+            _ => break,
+        }
+    }
+    Ok(off as u64)
 }
 
 impl QuoteWriter {
@@ -211,6 +229,7 @@ impl QuoteWriter {
             pending_count: 0,
             pending_bytes: 0,
             max_pending_bytes: MAX_PENDING_BYTES,
+            repaired: HashSet::new(),
         }
     }
 
@@ -270,8 +289,20 @@ impl QuoteWriter {
                 .append(true)
                 .open(&path)
                 .with_context(|| format!("open {}", path.display()))?;
-            file.write_all(&frame)?;
-            file.flush()?;
+            // A frame cut by a crash would hide every later frame from readers:
+            // drop it before the first append of this run.
+            if self.repaired.insert(hour) {
+                let good = complete_frames_len(&path)?;
+                if good < file.metadata()?.len() {
+                    file.set_len(good)?;
+                }
+            }
+            let start = file.metadata()?.len();
+            if let Err(e) = file.write_all(&frame).and_then(|()| file.flush()) {
+                // Undo the partial frame; the samples stay pending for a retry.
+                let _ = file.set_len(start);
+                return Err(e.into());
+            }
             let written_bytes = raw.len();
             let written_count = *count;
             self.pending.remove(&hour);
@@ -585,13 +616,12 @@ struct RowPeek<'a> {
 fn find_first_zstd_frame(buf: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while pos + 4 <= buf.len() {
-        if buf[pos..pos + 4] == ZSTD_MAGIC {
-            if let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[pos..])
-                && n > 0
-                && pos + n <= buf.len()
-            {
-                return Some(pos);
-            }
+        if buf[pos..pos + 4] == ZSTD_MAGIC
+            && let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[pos..])
+            && n > 0
+            && pos + n <= buf.len()
+        {
+            return Some(pos);
         }
         pos += 1;
     }
@@ -687,10 +717,10 @@ pub fn scan_live_journals(
                             if !matches!(peek.pool, Some("pump" | "pump-amm")) {
                                 continue;
                             }
-                            if let Some(qm) = peek.quote_mint {
-                                if active.observe(qm, now_ms) {
-                                    changed = true;
-                                }
+                            if let Some(qm) = peek.quote_mint
+                                && active.observe(qm, now_ms)
+                            {
+                                changed = true;
                             }
                         }
                         Err(_) => break,
@@ -748,6 +778,28 @@ mod tests {
         assert_eq!(got.items.len(), 2);
         assert_eq!(got.items[0].ts_ms, h0 + 1000);
         assert_eq!(got.items[1].ts_ms, h0 + HOUR_MS + 500);
+        Ok(())
+    }
+
+    #[test]
+    fn writer_cuts_partial_frame_before_appending() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let h0 = 490_000 * HOUR_MS;
+        let mut w = QuoteWriter::new(dir.path().to_path_buf());
+        w.push(&sample(h0 + 1000, 10, "MINT_A", 0.01, 0.0101))?;
+        w.flush()?;
+        // Crash mid-frame, then a new run appends to the same hour.
+        let p0 = hour_path(dir.path(), 490_000);
+        let mut f = OpenOptions::new().append(true).open(&p0)?;
+        f.write_all(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01])?;
+        let mut w = QuoteWriter::new(dir.path().to_path_buf());
+        w.push(&sample(h0 + 2000, 11, "MINT_A", 0.02, 0.0202))?;
+        w.flush()?;
+        let got = read_quotes(dir.path(), "MINT_A", h0, h0 + HOUR_MS, 100)?;
+        assert_eq!(
+            got.items.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            [h0 + 1000, h0 + 2000]
+        );
         Ok(())
     }
 

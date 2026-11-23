@@ -37,6 +37,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const JUP_BASE_INTERVAL_SECS: u64 = 5;
 const JUP_MAX_BACKOFF_SECS: u64 = 120;
+const WS_PING_SECS: u64 = 15;
+const WS_SILENCE_SECS: u64 = 45;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -246,7 +248,7 @@ fn main() -> Result<()> {
     let min_interval_ms = env_u64("QUOTES_MIN_INTERVAL_MS", 1000) as i64;
     let min_bps = env_u64("QUOTES_MIN_BPS", 15) as f64;
     let ttl_ms = (env_u64("QUOTES_TTL_SECS", 3600) * 1000) as i64;
-    let retention_days = env_u64("QUOTES_RETENTION_DAYS", 30);
+    let retention_days = env_u64("QUOTES_RETENTION_DAYS", 60);
 
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
@@ -274,6 +276,9 @@ fn main() -> Result<()> {
     let mut last_jup: Option<Instant> = None;
     let mut last_prune: Option<Instant> = None;
     let mut last_ws_tick: Option<Instant> = None;
+    // Any frame from DFlow (pongs included): a half-open connection only times out reads.
+    let mut last_ws_msg = Instant::now();
+    let mut last_ping = Instant::now();
 
     eprintln!(
         "[thp2-quotes] starting dir={} dflow={} jup={} min_interval_ms={} min_bps={}",
@@ -310,6 +315,8 @@ fn main() -> Result<()> {
                 match connect_dflow(&dflow_url, dflow_key.as_deref()) {
                     Ok(sock) => {
                         ws = Some(sock);
+                        last_ws_msg = Instant::now();
+                        last_ping = Instant::now();
                         sync_dflow_subscriptions(&mut ws, &mut subscribed, &active.mints());
                         if ws.is_some() {
                             eprintln!(
@@ -331,38 +338,58 @@ fn main() -> Result<()> {
             }
 
             if let Some(sock) = ws.as_mut() {
-                match sock.read() {
-                    Ok(Message::Text(txt)) => {
-                        let samples = parse_dflow_frame(&txt, now_ms());
-                        if !samples.is_empty() {
-                            last_ws_tick = Some(Instant::now());
-                            for sample in samples {
-                                if downsampler.accept(&sample) {
-                                    let _ = writer.push(&sample);
+                let read = sock.read();
+                if read.is_ok() {
+                    last_ws_msg = Instant::now();
+                }
+                let mut dead = false;
+                if last_ws_msg.elapsed() >= Duration::from_secs(WS_SILENCE_SECS) {
+                    eprintln!("[thp2-quotes] dflow silent {WS_SILENCE_SECS}s, reconnecting");
+                    dead = true;
+                } else if last_ping.elapsed() >= Duration::from_secs(WS_PING_SECS) {
+                    last_ping = Instant::now();
+                    if let Err(e) = sock.send(Message::Ping(Vec::new().into())) {
+                        eprintln!("[thp2-quotes] dflow ping error: {e}");
+                        dead = true;
+                    }
+                }
+                if dead {
+                    ws = None;
+                    subscribed.clear();
+                } else {
+                    match read {
+                        Ok(Message::Text(txt)) => {
+                            let samples = parse_dflow_frame(&txt, now_ms());
+                            if !samples.is_empty() {
+                                last_ws_tick = Some(Instant::now());
+                                for sample in samples {
+                                    if downsampler.accept(&sample) {
+                                        let _ = writer.push(&sample);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(Message::Ping(p)) => {
-                        if let Err(e) = sock.send(Message::Pong(p)) {
-                            eprintln!("[thp2-quotes] dflow pong error: {e}");
+                        Ok(Message::Ping(p)) => {
+                            if let Err(e) = sock.send(Message::Pong(p)) {
+                                eprintln!("[thp2-quotes] dflow pong error: {e}");
+                                ws = None;
+                                subscribed.clear();
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            eprintln!("[thp2-quotes] dflow closed by server");
                             ws = None;
                             subscribed.clear();
                         }
-                    }
-                    Ok(Message::Close(_)) => {
-                        eprintln!("[thp2-quotes] dflow closed by server");
-                        ws = None;
-                        subscribed.clear();
-                    }
-                    Ok(_) => {}
-                    Err(tungstenite::Error::Io(ref e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(e) => {
-                        eprintln!("[thp2-quotes] dflow read error: {e}");
-                        ws = None;
-                        subscribed.clear();
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(ref e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(e) => {
+                            eprintln!("[thp2-quotes] dflow read error: {e}");
+                            ws = None;
+                            subscribed.clear();
+                        }
                     }
                 }
             } else {

@@ -1135,6 +1135,31 @@ réordonnée.
 `thp2-snapshots`), et recoller `deploy/rust.compose.yml` dans Coolify (la CI
 ne le met pas à jour).
 
+### Cotations SOL des quotes non-SOL (`thp2-quotes`)
+
+Service `thp2-quotes` du compose `rust` : `nice -n 10 thp2-quotes /data/thp2`.
+Il suit les `quoteMint` non-SOL actifs (lus dans les journaux live) et écrit
+`quotes/<heure>/quotes.t2` (prix d'une unité de quote en SOL), lu par
+`/internal/v1/quotes/{mint}`. Source : WebSocket DFlow (push), repli sur
+Jupiter `/price/v3` (au plus 0,2 requête/s) quand DFlow se tait 10 s. Magasin
+en lecture seule, seul le sous-dossier `thp2/quotes` en écriture,
+`cpus: 0.5`, `mem_limit: 256m`.
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `DFLOW_WS_URL` | `wss://dev-quote-api.dflow.net` | WebSocket DFlow (mettre l'URL de prod) |
+| `DFLOW_API_KEY` | vide | clé DFlow (secret) |
+| `JUPITER_API_URL` | `https://api.jup.ag` | API Jupiter du repli |
+| `JUPITER_API_KEY` | vide | clé Jupiter (secret, optionnelle) |
+| `QUOTES_MIN_INTERVAL_MS` | 1000 | écart minimal entre deux cotations gardées d'un même mint |
+| `QUOTES_MIN_BPS` | 15 | variation minimale (points de base) pour garder une cotation plus tôt |
+| `QUOTES_TTL_SECS` | 3600 | un mint sans trade depuis ce délai n'est plus suivi |
+| `QUOTES_RETENTION_DAYS` | 60 | heures de cotations gardées (au moins la rétention des trades) |
+
+**Avant le premier déploiement qui contient ce service** : réinstaller
+`scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
+`thp2-quotes`), et recoller `deploy/rust.compose.yml` dans Coolify.
+
 ### Ordre des déploiements
 
 **funrun avant rust**, à chaque déploiement qui change le format du magasin
