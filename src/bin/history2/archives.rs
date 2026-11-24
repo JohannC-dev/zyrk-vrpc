@@ -52,6 +52,27 @@ impl Prepared {
                 fs::remove_dir_all(&target)?;
             }
             token_history::thp2::rename_durable(&self.stage.join("hours").join(name), &target)?;
+            let staged_transfers = self
+                .stage
+                .join(token_history::transfers::TRANSFERS_DIR)
+                .join(name);
+            let target_transfers = dir.join(token_history::transfers::TRANSFERS_DIR).join(name);
+            // Transfers of an earlier seal of this hour are never kept, nor
+            // its burns (one left by an interrupted retention or repair:
+            // `thp2-burns` fetches them again for this seal).
+            if target_transfers.exists() {
+                fs::remove_dir_all(&target_transfers)?;
+            }
+            let target_burns = dir.join(token_history::transfers::BURNS_DIR).join(name);
+            if target_burns.exists() {
+                fs::remove_dir_all(&target_burns)?;
+            }
+            if staged_transfers.exists() {
+                if let Some(p) = target_transfers.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                token_history::thp2::rename_durable(&staged_transfers, &target_transfers)?;
+            }
             self.files_published = true;
         }
         let t = Instant::now();
@@ -514,7 +535,7 @@ mod tests {
     fn as_live(rows: &[(u64, Value)]) -> Vec<Value> {
         let mut line = 0u64;
         rows.iter()
-            .filter(|(_, r)| matches!(r["pool"].as_str(), Some("pump" | "pump-amm")))
+            .filter(|(_, r)| token_history::pumpapi::accept_row(r))
             .map(|(_, r)| {
                 let mut r = r.clone();
                 let o = r.as_object_mut().unwrap();

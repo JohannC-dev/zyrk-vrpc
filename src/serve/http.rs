@@ -138,6 +138,9 @@ pub fn route(
         ["internal", "v1", "tokens", mint, "info"] => {
             query::token_info_live(store, &cfg.open, mint)
         }
+        ["internal", "v1", "tokens", mint, "transfers"] => {
+            query::token_transfers(store, &cfg.open, &cfg.thp2_path, mint, p)
+        }
         ["internal", "v1", "replay", "events"] => super::replay::events(store, p),
         ["internal", "v1", "replay", "price-signals"] => super::replay::price_signals(store, p),
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys_live(store, &cfg.open, w, p),
@@ -328,7 +331,7 @@ fn api_response(result: Result<Value>) -> (u16, Value) {
     }
 }
 
-fn is_valid_mint(s: &str) -> bool {
+pub(crate) fn is_valid_mint(s: &str) -> bool {
     (32..=44).contains(&s.len()) && bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
 }
 

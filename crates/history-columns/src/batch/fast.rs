@@ -32,6 +32,8 @@ const SOL: u16 = 1 << 8;
 const USDC: u16 = 1 << 9;
 /// `ops::pool_event_op`: an operation never counted as rejected.
 const POOL_EVENT_OP: u16 = 1 << 10;
+const METEORA_DBC: u16 = 1 << 11;
+const METEORA_DAMM_V2: u16 = 1 << 12;
 const NONE: u32 = u32::MAX;
 
 /// What the rows of one frame need of its words: what each text is, and its
@@ -50,6 +52,8 @@ impl Memo {
             let mut c = match s {
                 "pump" => PUMP,
                 "pump-amm" => PUMP_AMM,
+                "meteora-launchpad" => METEORA_DBC,
+                "meteora-damm-v2" => METEORA_DAMM_V2,
                 "buy" => BUY,
                 "sell" => SELL,
                 "create" => CREATE,
@@ -569,11 +573,14 @@ fn ctx(f: &Flat, w: &Words, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> O
         Val::Word(id) => Some(id),
         _ => None,
     };
-    let protocol = match m.class(f.get(row::POOL, j)) & (PUMP | PUMP_AMM) {
-        PUMP => 0u8,
-        PUMP_AMM => 1,
-        _ => return None,
-    };
+    let protocol =
+        match m.class(f.get(row::POOL, j)) & (PUMP | PUMP_AMM | METEORA_DBC | METEORA_DAMM_V2) {
+            PUMP => 0u8,
+            PUMP_AMM => 1,
+            METEORA_DBC => 2,
+            METEORA_DAMM_V2 => 3,
+            _ => return None,
+        };
     let (Some(mint), Some(slot), Some(quote)) = (
         word(row::MINT),
         f.as_i64(f.get(row::BLOCK, j)),
@@ -605,7 +612,7 @@ fn ctx(f: &Flat, w: &Words, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> O
         mint,
         pool_id: match word(row::POOL_ID) {
             Some(id) => PoolId::Word(id),
-            None => PoolId::Name(if protocol == 0 { "pump" } else { "pump-amm" }),
+            None => PoolId::Name(token_history::pumpapi::protocol_provider_name(protocol)),
         },
         protocol,
         quote,

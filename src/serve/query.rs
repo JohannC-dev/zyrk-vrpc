@@ -406,7 +406,7 @@ pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrd
         v.as_ref()
             .map(|v| json!({"value":v,"source":"pumpapi","kind":"provider_reported_unvalidated"}))
     };
-    json!({"id":id,"mint":op.mint,"pool":op.pool_id,"protocol":if op.protocol=="pump" {"pumpfun"}else{"pumpswap"},
+    json!({"id":id,"mint":op.mint,"pool":op.pool_id,"protocol":crate::pumpapi::protocol_public_name(&op.protocol),
         "trader":op.trader,"signature":op.signature,"side":if op.side==Side::Buy{"buy"}else{"sell"},
         "token":{"raw":op.token_raw.to_string(),"amount":dec_text(op.token_raw as i128,op.decimals as u32),"decimals":op.decimals},
         "quote":{"mint":op.quote_mint,"raw":op.quote_raw.to_string(),"amount":dec_text(op.quote_raw as i128,op.quote_decimals as u32),"decimals":op.quote_decimals},
@@ -445,7 +445,7 @@ pub fn pool_event_in_order(
     let action = row.get("action")?.as_str()?;
     let code = funrun_proto::columns::market_flags::event_kind(action)?;
     let protocol = match row.get("pool")?.as_str()? {
-        p @ ("pump" | "pump-amm") => p,
+        p if crate::pumpapi::is_supported_pool(Some(p)) => p,
         _ => return None,
     };
     let mint = row.get("mint")?.as_str()?;
@@ -471,7 +471,7 @@ pub fn pool_event_in_order(
     Some(
         json!({"type":"poolEvent","kind":action,"code":code,"id":id,"mint":mint,
         "pool":row.get("poolId").and_then(Value::as_str).unwrap_or(protocol),
-        "protocol":if protocol=="pump" {"pumpfun"} else {"pumpswap"},
+        "protocol":crate::pumpapi::protocol_public_name(protocol),
         "trader":op.and_then(|o| o.get("trader")).and_then(Value::as_str),
         "signature":row.get("signature").and_then(Value::as_str),
         "token":{"raw":token_raw.to_string(),"amount":dec_text(token_raw as i128,dec_t as u32),"decimals":dec_t},
@@ -1911,7 +1911,9 @@ fn creation_of(row: &Value) -> Value {
     let decimals = row["decimals"].as_u64().and_then(|d| u8::try_from(d).ok());
     json!({"timeMs": row["timestamp"].as_i64(), "slot": row["block"].as_i64(),
         "signature": row["signature"].as_str(),
-        "signer": row["txSigner"].as_str(), "creator": row["creatorFeeAddress"].as_str(),
+        "signer": row["txSigner"].as_str(),
+        // Meteora creates carry no fee address: the signer created it.
+        "creator": row["creatorFeeAddress"].as_str().or_else(|| row["txSigner"].as_str()),
         "pool": row["poolId"].as_str(),
         "initialBuyRaw": decimals.and_then(|d| ops::raw_units(row.get("initialBuy")?, d)).map(|n| n.to_string())})
 }
@@ -2313,4 +2315,256 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
         "creation":creation,"metadata":metadata}),
     )
+}
+
+/// `GET /internal/v1/tokens/{mint}/transfers?since_ms&until_ms&limit` :
+/// wallet-to-wallet SPL transfers (PumpAPI) and SPL / Token-2022 burns (SQD)
+/// for `mint` across sealed hours (`transfers.t2` + `burns.t2`) and open live
+/// transfer journals (`live/transfers/<hour>.jsonl.zst`), in `(slot, time)`
+/// order. Hours are read in ascending order and the walk stops at the first
+/// hour boundary past `limit` rows (`truncated`). A corrupt sidecar skips
+/// its hour (`corruptHours`, `complete: false`) instead of failing the window.
+/// `transfersCoverage`: hours whose transfers are known (sealed with
+/// `transfers.t2` or a live journal, or open); `burnsCoverage`: sealed hours
+/// with `burns.t2` (open hours have no finalized burns). `complete` when no
+/// hour is corrupt and every hour's transfers are known. A mint the store
+/// does not know with no live transfer answers without reading any sidecar.
+/// Bounded by the work time of [`check_work`] (429 `query_work_limit`).
+pub fn token_transfers(
+    s: &mut Store,
+    open: &dyn LiveCurves,
+    dir: &std::path::Path,
+    mint: &str,
+    p: &Params,
+) -> Result<Value> {
+    if !super::http::is_valid_mint(mint) {
+        return Err(api_err(
+            400,
+            "invalid_parameter",
+            json!({"parameter": "mint", "message": "mint must be a valid 32-byte base58 address"}),
+        ));
+    }
+    let now = now_ms();
+    let until = match p.get("until_ms") {
+        Some(v) => v
+            .parse::<i64>()
+            .map_err(|_| api_err(400, "invalid_parameter", json!({"parameter": "until_ms"})))?,
+        None => now,
+    };
+    let since = match p.get("since_ms") {
+        Some(v) => v
+            .parse::<i64>()
+            .map_err(|_| api_err(400, "invalid_parameter", json!({"parameter": "since_ms"})))?,
+        None => until.saturating_sub(7 * 86_400_000),
+    };
+    if since < 0 || until <= since || until - since > 31 * 86_400_000 {
+        return Err(api_err(
+            400,
+            "invalid_window",
+            json!({"sinceMs": since, "untilMs": until}),
+        ));
+    }
+    let limit = match p.get("limit") {
+        Some(v) => {
+            let n = v
+                .parse::<usize>()
+                .map_err(|_| api_err(400, "invalid_parameter", json!({"parameter": "limit"})))?;
+            if !(1..=1000).contains(&n) {
+                return Err(api_err(
+                    400,
+                    "invalid_parameter",
+                    json!({"parameter": "limit"}),
+                ));
+            }
+            n
+        }
+        None => 100,
+    };
+    let start = Instant::now();
+    let h_start = since.div_euclid(crate::quotes::HOUR_MS);
+    let h_end = (until - 1).div_euclid(crate::quotes::HOUR_MS);
+    let live_path = |h: i64| crate::transfers::live_transfers_path(dir, h);
+
+    // A mint the store does not know: only open hours can have its
+    // transfers (sealed hours keep the store's mints only).
+    if s.id(mint)?.is_none() {
+        let mut live = false;
+        for h in (h_start..=h_end).filter(|h| !s.hours.contains_key(h)) {
+            check_work(start, 0)?;
+            if live_path(h).exists()
+                && !crate::transfers::read_live_transfers(dir, h, Some(mint))
+                    .unwrap_or_default()
+                    .is_empty()
+            {
+                live = true;
+                break;
+            }
+        }
+        if !live {
+            let (mut sealed, mut known) = (0u64, 0u64);
+            for h in h_start..=h_end {
+                if !s.hours.contains_key(&h) {
+                    known += 1;
+                } else {
+                    sealed += 1;
+                    known += (crate::transfers::transfers_path(dir, h).exists()
+                        || live_path(h).exists()) as u64;
+                }
+            }
+            let total = (h_end - h_start + 1) as u64;
+            return Ok(json!({
+                "mint": mint,
+                "decimals": null,
+                "items": [],
+                "truncated": false,
+                "complete": known == total,
+                "corruptHours": [],
+                "window": {"sinceMs": since, "untilMs": until},
+                "transfersCoverage": {"coveredHours": known, "totalHours": total},
+                "burnsCoverage": {"coveredHours": 0, "totalHours": sealed}
+            }));
+        }
+    }
+
+    // Decimals from the latest metadata, the open hours included (a token
+    // created this hour has them too).
+    let decimals: Option<u8> = token_info_live(s, open, mint)
+        .ok()
+        .and_then(|v| v["metadata"]["decimals"].as_u64())
+        .and_then(|d| u8::try_from(d).ok());
+
+    let mut rows: Vec<(u64, i64, u8, Value)> = Vec::new();
+    let mut hour_rows: Vec<(u64, i64, u8, Value)> = Vec::new();
+    let (mut burns_hours, mut sealed_hours) = (0u64, 0u64);
+    let (mut transfers_hours, mut total_hours) = (0u64, 0u64);
+    let mut corrupt: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    for hour in h_start..=h_end {
+        if rows.len() > limit {
+            truncated = true;
+            break;
+        }
+        check_work(start, 0)?;
+        total_hours += 1;
+        let sealed = s.hours.contains_key(&hour);
+        sealed_hours += sealed as u64;
+        let name = crate::thp2::hour_name(hour * crate::quotes::HOUR_MS);
+        hour_rows.clear();
+        // Sealed: `transfers.t2`, or the live journal while the seal has not
+        // written it; open: the live journal.
+        let trs = if sealed {
+            match crate::transfers::read_transfers_for_mint_opt(dir, hour, mint) {
+                Ok(Some(t)) => {
+                    transfers_hours += 1;
+                    Ok(t)
+                }
+                Ok(None) => {
+                    if live_path(hour).exists() {
+                        transfers_hours += 1;
+                    }
+                    crate::transfers::read_live_transfers(dir, hour, Some(mint))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            transfers_hours += 1;
+            crate::transfers::read_live_transfers(dir, hour, Some(mint))
+        };
+        let trs = match trs {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"transfers_read_error": name, "error": format!("{e:#}")})
+                );
+                corrupt.push(name.clone());
+                Vec::new()
+            }
+        };
+        for t in trs {
+            if t.time_ms < since || t.time_ms >= until {
+                continue;
+            }
+            let amount_raw = decimals
+                .and_then(|d| ops::raw_units(&Value::String(t.amount.clone()), d))
+                .map(|n| n.to_string());
+            hour_rows.push((
+                t.slot,
+                t.time_ms,
+                0,
+                json!({
+                    "kind": "transfer",
+                    "mint": t.mint,
+                    "from": t.from,
+                    "to": t.to,
+                    "amount": t.amount,
+                    "amountRaw": amount_raw,
+                    "decimals": decimals,
+                    "slot": t.slot,
+                    "timeMs": t.time_ms,
+                    "signer": t.signer,
+                    "signature": t.signature,
+                }),
+            ));
+        }
+        if sealed {
+            match crate::transfers::read_burns_for_mint_opt(dir, hour, mint) {
+                Ok(None) => {}
+                Ok(Some(burns)) => {
+                    burns_hours += 1;
+                    for b in burns {
+                        if b.block_time_ms < since || b.block_time_ms >= until {
+                            continue;
+                        }
+                        let amount = decimals.map(|d| dec_text(b.amount_raw as i128, d as u32));
+                        hour_rows.push((
+                            b.slot,
+                            b.block_time_ms,
+                            1,
+                            json!({
+                                "kind": "burn",
+                                "mint": b.mint,
+                                "from": b.owner,
+                                "to": null,
+                                "amount": amount,
+                                "amountRaw": b.amount_raw.to_string(),
+                                "decimals": decimals,
+                                "slot": b.slot,
+                                "timeMs": b.block_time_ms,
+                                "txIndex": b.tx_index,
+                            }),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        json!({"burns_read_error": name, "error": format!("{e:#}")})
+                    );
+                    if corrupt.last() != Some(&name) {
+                        corrupt.push(name.clone());
+                    }
+                }
+            }
+        }
+        hour_rows.sort_by_key(|(slot, ts, kind, _)| (*slot, *ts, *kind));
+        rows.append(&mut hour_rows);
+    }
+    if rows.len() > limit {
+        truncated = true;
+        rows.truncate(limit);
+    }
+    let items: Vec<Value> = rows.into_iter().map(|(_, _, _, v)| v).collect();
+    Ok(json!({
+        "mint": mint,
+        "decimals": decimals,
+        "items": items,
+        "truncated": truncated,
+        "complete": corrupt.is_empty() && transfers_hours == total_hours,
+        "corruptHours": corrupt,
+        "window": {"sinceMs": since, "untilMs": until},
+        "transfersCoverage": {"coveredHours": transfers_hours, "totalHours": total_hours},
+        "burnsCoverage": {"coveredHours": burns_hours, "totalHours": sealed_hours}
+    }))
 }

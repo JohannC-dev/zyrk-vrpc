@@ -1066,3 +1066,194 @@ fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> 
     assert_eq!(u["coverage"]["normalizationSkipped"], 1);
     Ok(())
 }
+
+/// `GET /internal/v1/tokens/{mint}/transfers`: sealed hours from their
+/// sidecars (a sealed hour without `transfers.t2` from its live journal),
+/// open hours from theirs, in slot order; burns with their coverage;
+/// `limit` stops the walk at an hour boundary; a damaged file skips its
+/// hour (reported) instead of failing the window; parameters checked.
+#[test]
+fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
+    use token_history::transfers::*;
+    let dir = fixture(&[row(1, true)])?;
+    let d = dir.path();
+    let t = |slot: u64, ms: i64, amount: &str| TransferRow {
+        slot,
+        time_ms: ms,
+        mint: MINT.into(),
+        from: WALLET.into(),
+        to: QUOTE.into(),
+        amount: amount.into(),
+        signer: None,
+        signature: Some(format!("s{slot}")),
+    };
+    write_transfers_file(
+        &transfers_path(d, HOUR),
+        vec![t(12, START + 2_000, "2"), t(10, START + 1_000, "1.5")],
+        3,
+    )?;
+    // Ignored: the sealed hour has its file.
+    append_live_transfers(d, HOUR, &[t(11, START + 1_500, "9")])?;
+    let burn = BurnRow {
+        slot: 11,
+        block_time_ms: START + 1_500,
+        tx_index: 3,
+        mint: MINT.into(),
+        owner: WALLET.into(),
+        amount_raw: 250_000,
+    };
+    write_burns_file(&burns_path(d, HOUR), 10, 12, vec![burn], 3)?;
+    // The next hour is open: its live journal.
+    append_live_transfers(d, HOUR + 1, &[t(20, START + query::HOUR + 5, "3")])?;
+    let open = token_history::serve::open::OpenHours::new();
+    let mut s = Store::snapshot(d)?;
+    let window = format!("since_ms={}&until_ms={}", START, START + 2 * query::HOUR);
+    let all = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
+    let kinds: Vec<(&str, u64)> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["kind"].as_str().unwrap(), i["slot"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("transfer", 10),
+            ("burn", 11),
+            ("transfer", 12),
+            ("transfer", 20)
+        ]
+    );
+    assert_eq!(all["decimals"], 6);
+    assert_eq!(all["items"][0]["amountRaw"], "1500000");
+    assert_eq!(all["items"][1]["amount"], "0.25");
+    assert_eq!(all["truncated"], false);
+    assert_eq!(all["complete"], true);
+    // Burns: sealed hours only (an open hour has no finalized burns).
+    assert_eq!(
+        all["burnsCoverage"],
+        json!({"coveredHours": 1, "totalHours": 1})
+    );
+    assert_eq!(
+        all["transfersCoverage"],
+        json!({"coveredHours": 2, "totalHours": 2})
+    );
+
+    // `limit`: the walk stops after the hour that passes it.
+    let page = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&limit=2")),
+    )?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["burnsCoverage"]["totalHours"], 1);
+    assert_eq!(
+        page["transfersCoverage"],
+        json!({"coveredHours": 1, "totalHours": 1})
+    );
+
+    // A sealed hour without `transfers.t2` yet: its live journal.
+    std::fs::remove_file(transfers_path(d, HOUR))?;
+    let live = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
+    assert_eq!(live["items"][0]["amount"], "9");
+
+    // A damaged burns file: the hour's burns are skipped, reported.
+    let bp = burns_path(d, HOUR);
+    let mut b = std::fs::read(&bp)?;
+    let n = b.len();
+    b[n - 22] ^= 0xFF;
+    std::fs::write(&bp, b)?;
+    let bad = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
+    assert_eq!(bad["complete"], false);
+    assert_eq!(
+        bad["corruptHours"],
+        json!([token_history::thp2::hour_name(START)])
+    );
+    assert_eq!(bad["items"].as_array().unwrap().len(), 2);
+
+    // A mint the store does not know: no sealed sidecar read (the damaged
+    // burns file is not seen), only open hours' journals.
+    let unknown = bs58::encode([9u8; 32]).into_string();
+    let u = query::token_transfers(&mut s, &open, d, &unknown, &parse_query(&window))?;
+    assert_eq!(u["items"], json!([]));
+    assert_eq!(u["corruptHours"], json!([]));
+    assert_eq!(u["burnsCoverage"]["totalHours"], 1);
+    assert_eq!(
+        u["transfersCoverage"],
+        json!({"coveredHours": 2, "totalHours": 2})
+    );
+    let mut ut = t(21, START + query::HOUR + 6, "4");
+    ut.mint = unknown.clone();
+    append_live_transfers(d, HOUR + 1, &[ut])?;
+    let u = query::token_transfers(&mut s, &open, d, &unknown, &parse_query(&window))?;
+    assert_eq!(u["items"].as_array().unwrap().len(), 1);
+    assert_eq!(u["items"][0]["amount"], "4");
+
+    // The sealed hour's transfers unknown (no file, no journal): not
+    // covered, not complete.
+    std::fs::remove_file(live_transfers_path(d, HOUR))?;
+    std::fs::remove_file(&bp)?;
+    let gap = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
+    assert_eq!(
+        gap["transfersCoverage"],
+        json!({"coveredHours": 1, "totalHours": 2})
+    );
+    assert_eq!(gap["complete"], false);
+    assert_eq!(gap["corruptHours"], json!([]));
+
+    // Parameters.
+    let code = |mint: &str, q: &str| {
+        query::token_transfers(
+            &mut Store::snapshot(d).unwrap(),
+            &open,
+            d,
+            mint,
+            &parse_query(q),
+        )
+        .unwrap_err()
+        .downcast::<query::ApiError>()
+        .map(|e| (e.status, e.code))
+        .unwrap()
+    };
+    assert_eq!(code("not-a-mint", ""), (400, "invalid_parameter"));
+    assert_eq!(code(MINT, "limit=0"), (400, "invalid_parameter"));
+    assert_eq!(code(MINT, "limit=1001"), (400, "invalid_parameter"));
+    assert_eq!(code(MINT, "since_ms=x"), (400, "invalid_parameter"));
+    assert_eq!(
+        code(MINT, "since_ms=10&until_ms=10"),
+        (400, "invalid_window")
+    );
+    assert_eq!(
+        code(MINT, &format!("since_ms=0&until_ms={}", 32 * 86_400_000i64)),
+        (400, "invalid_window")
+    );
+    Ok(())
+}
+
+/// A create without `creatorFeeAddress` (Meteora launchpad): the signer is
+/// its creator.
+#[test]
+fn a_create_without_a_fee_address_has_its_signer_as_creator() -> Result<()> {
+    let mut create = archive_row(4383);
+    let mint = create["mint"].as_str().unwrap().to_owned();
+    let signer = create["txSigner"].as_str().unwrap().to_owned();
+    let with_fee = {
+        let dir = fixture(std::slice::from_ref(&create))?;
+        let mut s = Store::snapshot(dir.path())?;
+        query::token_info(&mut s, &mint)?["creation"].clone()
+    };
+    assert_eq!(with_fee["signer"], signer.as_str());
+    if let Some(fee) = create["creatorFeeAddress"].as_str() {
+        assert_eq!(with_fee["creator"], fee);
+    }
+    create.as_object_mut().unwrap().remove("creatorFeeAddress");
+    let dir = fixture(&[create])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let c = &query::token_info(&mut s, &mint)?["creation"];
+    assert_eq!(c["creator"], signer.as_str());
+    assert_eq!(c["signer"], signer.as_str());
+    Ok(())
+}

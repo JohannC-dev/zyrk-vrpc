@@ -372,11 +372,9 @@ impl RowKeys {
     /// Keys of a stored row (expanded: `signature` present when kept).
     pub fn of(row_number: u32, row: &Value) -> RowKeys {
         let s = |k: &str| row.get(k).and_then(Value::as_str);
-        let proto = match s("pool") {
-            Some("pump") => Some(0),
-            Some("pump-amm") => Some(1),
-            _ => None,
-        };
+        // Meteora rows (2, 3) keep their own code: no Pump event is ever
+        // matched to them.
+        let proto = s("pool").and_then(crate::pumpapi::protocol_code);
         let action = s("action");
         let kind = match action {
             Some("buy" | "sell") => Some(Kind::Trade),
@@ -422,8 +420,14 @@ impl RowKeys {
         // when it has buy/sell operations, otherwise its action's.
         let proto = match kind {
             _ if !ops.is_empty() => proto,
-            Some(Kind::Create | Kind::Migrate | Kind::Fees) if proto.is_some() => Some(0),
-            Some(Kind::CreatePool | Kind::Deposit | Kind::Withdraw) if proto.is_some() => Some(1),
+            Some(Kind::Create | Kind::Migrate | Kind::Fees) if matches!(proto, Some(0 | 1)) => {
+                Some(0)
+            }
+            Some(Kind::CreatePool | Kind::Deposit | Kind::Withdraw)
+                if matches!(proto, Some(0 | 1)) =>
+            {
+                Some(1)
+            }
             _ => proto,
         };
         let proto = if creator_fee.is_some() {

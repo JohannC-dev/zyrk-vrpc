@@ -5,6 +5,7 @@
 //! ```text
 //! thp2-snapshots fill DIR [--max-hours N] [--loop SECS] [--idle-hours H]
 //!                         [--order-wait-min M] [--cols-wait-min M]
+//!                         [--burns-wait-min M]
 //! thp2-snapshots status DIR
 //! ```
 //!
@@ -14,7 +15,9 @@
 //!   its own service beside `thp2-derived` (store read-only, only
 //!   `derived/` written): sealing never waits for it. An hour waits for its
 //!   `order.t2` (at most `--order-wait-min`, 180) and its `cols.t2` (at
-//!   most `--cols-wait-min`, 20; read from its blocks after). Low CPU and
+//!   most `--cols-wait-min`, 20; read from its blocks after) and its
+//!   `burns/<name>/burns.t2` (at most `--burns-wait-min`, 20; built
+//!   without after, rebuilt when it arrives). Low CPU and
 //!   I/O priority, one thread; one fill at a time (`derived/snap.lock`).
 //!   A token idle for `--idle-hours` (6) leaves memory; its state comes
 //!   back from its token reads when it trades again (and after a restart).
@@ -83,6 +86,7 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
     b.idle_hours = num(args, "--idle-hours", 6)? as i64;
     b.order_wait_ms = num(args, "--order-wait-min", 180)? as i64 * 60_000;
     b.cols_wait_ms = num(args, "--cols-wait-min", 20)? as i64 * 60_000;
+    b.burns_wait_ms = num(args, "--burns-wait-min", 20)? as i64 * 60_000;
     loop {
         let t = Instant::now();
         let r = b.pass(now_ms(), max, &mut |mut line| {

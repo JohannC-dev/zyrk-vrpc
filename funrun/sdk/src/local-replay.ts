@@ -114,7 +114,14 @@ export function operationOf(b: HourBatch, i: number): Record<string, unknown> {
     id: ord,
     mint: addressAt(b, b.mint[i]) ?? "",
     pool: addressAt(b, b.pool[i]),
-    protocol: b.protocol[i] === 1 ? "pumpswap" : "pumpfun",
+    protocol:
+      b.protocol[i] === 1
+        ? "pumpswap"
+        : b.protocol[i] === 2
+          ? "meteora-dbc"
+          : b.protocol[i] === 3
+            ? "meteora-damm-v2"
+            : "pumpfun",
     trader: addressAt(b, b.trader[i]),
     signature: b.signatures?.[i] ?? null,
     side: b.side[i] === 1 ? "sell" : "buy",

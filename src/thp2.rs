@@ -127,6 +127,15 @@ pub const SIGNALS_BUILDING: &str = "signals.build.t2";
 pub fn remove_derived(dir: &Path, name: &str) {
     std::fs::remove_dir_all(dir.join(DERIVED_DIR).join(name)).ok();
 }
+/// Removes the hour's SPL transfers (`transfers/<name>`) and burns
+/// (`burns/<name>`): only where the hour itself is removed or sealed again
+/// (retention, `remove-hours`, seal, archive publish), never when only its
+/// block files move (the transfers come from no other source). The seal
+/// writes the new transfers, `thp2-burns` refetches the burns.
+pub fn remove_hour_sidecars(dir: &Path, name: &str) {
+    std::fs::remove_dir_all(dir.join(crate::transfers::TRANSFERS_DIR).join(name)).ok();
+    std::fs::remove_dir_all(dir.join(crate::transfers::BURNS_DIR).join(name)).ok();
+}
 /// `derived/<name>/snap.t2` being written (`thp2-snapshots`,
 /// `history_columns::token_snap`): swept as [`DERIVED_BUILDING`].
 pub const SNAP_BUILDING: &str = "snap.build.t2";

@@ -37,9 +37,17 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 4] = b"THSN";
 const MANIFEST_MAGIC: &[u8; 4] = b"THSM";
 pub const VERSION: u32 = 1;
-/// Of the manifest (2: entries hold the `order.t2` metadata seen).
-const MANIFEST_VERSION: u32 = 2;
-const ENTRY: usize = 8 + 8 + 32 + 32 + 32;
+/// Of the manifest (2: entries hold the `order.t2` metadata seen; 3: and
+/// the hour's transfers and burns files, [`sidecars_digest`]).
+const MANIFEST_VERSION: u32 = 3;
+const ENTRY: usize = 8 + 8 + 32 + 32 + 32 + 32;
+/// A version 2 entry (no `sidecars`): read, migrated with [`LEGACY_SIDECARS`].
+const ENTRY_V2: usize = 8 + 8 + 32 + 32 + 32;
+/// `Entry::sidecars` of an entry built before the manifest recorded them
+/// (version 2): valid as long as the hour has neither file
+/// ([`sidecars_match`]), so an upgrade rebuilds no hour until its transfers
+/// or burns appear.
+pub const LEGACY_SIDECARS: [u8; 32] = [0; 32];
 const LEVEL: i32 = 9;
 /// Rows of a chunk (whole tokens: a chunk can be longer).
 pub const CHUNK_ROWS: usize = 2048;
@@ -595,6 +603,42 @@ pub struct Entry {
     pub order: [u8; 32],
     /// Its metadata when it had that content (`build::order_stat`).
     pub order_stat: [u8; 32],
+    /// The hour's transfers and burns files when built ([`sidecars_digest`]):
+    /// one written or replaced since (a late `burns.t2`) rebuilds the hour.
+    pub sidecars: [u8; 32],
+}
+
+/// Digest of the footers of an hour's `transfers.t2` and `burns.t2`
+/// (absent ones included as such): 2 reads of 20 bytes.
+pub fn sidecars_digest(dir: &Path, hour: i64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in [
+        token_history::transfers::transfers_path(dir, hour),
+        token_history::transfers::burns_path(dir, hour),
+    ] {
+        match token_history::transfers::sidecar_fingerprint(&p) {
+            Some(f) => {
+                h.update([1]);
+                h.update(f);
+            }
+            None => h.update([0]),
+        }
+    }
+    h.finalize().into()
+}
+
+/// Whether the hour's transfers and burns files are those `recorded` when
+/// it was built (a [`LEGACY_SIDECARS`] entry: when it has neither).
+pub fn sidecars_match(dir: &Path, hour: i64, recorded: &[u8; 32]) -> bool {
+    if *recorded == LEGACY_SIDECARS {
+        return [
+            token_history::transfers::transfers_path(dir, hour),
+            token_history::transfers::burns_path(dir, hour),
+        ]
+        .iter()
+        .all(|p| token_history::transfers::sidecar_fingerprint(p).is_none());
+    }
+    sidecars_digest(dir, hour) == *recorded
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -616,19 +660,28 @@ impl Manifest {
         let crc = u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap());
         ensure!(crc32fast::hash(&b[..b.len() - 4]) == crc, "manifest crc");
         let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        ensure!(version == MANIFEST_VERSION, "manifest version {version}");
+        let size = match version {
+            MANIFEST_VERSION => ENTRY,
+            2 => ENTRY_V2,
+            _ => anyhow::bail!("manifest version {version}"),
+        };
         let next_gen = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let n = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
-        ensure!(b.len() == 20 + n * ENTRY + 4, "manifest length");
+        ensure!(b.len() == 20 + n * size + 4, "manifest length");
         let entries = (0..n)
             .map(|i| {
-                let e = &b[20 + i * ENTRY..20 + (i + 1) * ENTRY];
+                let e = &b[20 + i * size..20 + (i + 1) * size];
                 Entry {
                     hour: i64::from_le_bytes(e[..8].try_into().unwrap()),
                     generation: u64::from_le_bytes(e[8..16].try_into().unwrap()),
                     seal: e[16..48].try_into().unwrap(),
                     order: e[48..80].try_into().unwrap(),
                     order_stat: e[80..112].try_into().unwrap(),
+                    sidecars: if size == ENTRY {
+                        e[112..144].try_into().unwrap()
+                    } else {
+                        LEGACY_SIDECARS
+                    },
                 }
             })
             .collect();
@@ -647,6 +700,7 @@ impl Manifest {
             b.extend_from_slice(&e.seal);
             b.extend_from_slice(&e.order);
             b.extend_from_slice(&e.order_stat);
+            b.extend_from_slice(&e.sidecars);
         }
         let crc = crc32fast::hash(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -731,10 +785,71 @@ mod tests {
                 seal: [5; 32],
                 order: [6; 32],
                 order_stat: [7; 32],
+                sidecars: [8; 32],
             }],
         };
         m.write(d.path())?;
         assert_eq!(Manifest::read(d.path())?, m);
+        Ok(())
+    }
+
+    /// A version 2 manifest (no sidecars) reads as legacy entries, valid
+    /// while the hour has neither transfers nor burns.
+    #[test]
+    fn a_version_2_manifest_is_read_as_legacy() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut b = Vec::new();
+        b.extend_from_slice(MANIFEST_MAGIC);
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&9i64.to_le_bytes());
+        b.extend_from_slice(&2u64.to_le_bytes());
+        b.extend_from_slice(&[5; 32]);
+        b.extend_from_slice(&[6; 32]);
+        b.extend_from_slice(&[7; 32]);
+        let crc = crc32fast::hash(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        let p = manifest_path(d.path());
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(&p, &b)?;
+        let m = Manifest::read(d.path())?;
+        assert_eq!(
+            m.entries,
+            vec![Entry {
+                hour: 9,
+                generation: 2,
+                seal: [5; 32],
+                order: [6; 32],
+                order_stat: [7; 32],
+                sidecars: LEGACY_SIDECARS,
+            }]
+        );
+        assert_eq!(m.next_gen, 4);
+        // Legacy: valid without files, not once a burns file appears.
+        assert!(sidecars_match(d.path(), 9, &LEGACY_SIDECARS));
+        token_history::transfers::write_burns_file(
+            &token_history::transfers::burns_path(d.path(), 9),
+            0,
+            0,
+            Vec::new(),
+            1,
+        )?;
+        assert!(!sidecars_match(d.path(), 9, &LEGACY_SIDECARS));
+        let now = sidecars_digest(d.path(), 9);
+        assert!(sidecars_match(d.path(), 9, &now));
+        // Written back as version 3.
+        m.write(d.path())?;
+        assert_eq!(Manifest::read(d.path())?, m);
+        assert_eq!(&std::fs::read(&p)?[4..8], &MANIFEST_VERSION.to_le_bytes());
+        // Unknown versions are refused.
+        let mut bad = b.clone();
+        bad[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let n = bad.len();
+        let crc = crc32fast::hash(&bad[..n - 4]);
+        bad[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&p, &bad)?;
+        assert!(Manifest::read(d.path()).is_err());
         Ok(())
     }
 }

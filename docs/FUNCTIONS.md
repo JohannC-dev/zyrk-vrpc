@@ -1327,7 +1327,7 @@ La lecture du wallet d'une requête `creator` est bornée comme dans une
 fonction (256 MiB, `read_limit`) et comptée dans les octets exportés.
 
 **Construction** (exploitation). `thp2-snapshots fill DIR [--loop 60]
-[--idle-hours 6] [--order-wait-min 180] [--cols-wait-min 20]`, `thp2-snapshots
+[--idle-hours 6] [--order-wait-min 180] [--cols-wait-min 20] [--burns-wait-min 20]`, `thp2-snapshots
 status DIR`. Fichier `derived/<heure>/snap.t2` (effacé avec l'heure par les
 écrivains, comme `cols.t2`), plus `derived/snap-manifest.t2` (la chaîne des
 heures construites). L'état de chaque token (compteurs et une position par

@@ -665,7 +665,12 @@ fn lit(subject: Subject, scope: &Scope, v: &Value, path: &str) -> R<Lit> {
             Field::Protocol => match v.as_str() {
                 Some("pumpfun") => Ok(Lit::Code(0)),
                 Some("pumpswap") => Ok(Lit::Code(1)),
-                _ => Err(bad(path, "protocol is \"pumpfun\" or \"pumpswap\"")),
+                Some("meteora-dbc") => Ok(Lit::Code(2)),
+                Some("meteora-damm-v2") => Ok(Lit::Code(3)),
+                _ => Err(bad(
+                    path,
+                    "protocol is \"pumpfun\", \"pumpswap\", \"meteora-dbc\" or \"meteora-damm-v2\"",
+                )),
             },
             // `"SOL"` names the SOL mint, as `quote` does.
             Field::QuoteMint if v.as_str() == Some("SOL") => Ok(Lit::Text(SOL_MINT.into())),
@@ -2316,6 +2321,36 @@ mod tests {
         );
         assert_eq!(p.measures[0].agg.kind(), Kind::Int);
         assert_eq!(p.measures[1].agg, Agg::Ratio(3, 2));
+    }
+
+    /// `protocol` names the four pools; anything else is refused.
+    #[test]
+    fn protocol_filters_name_meteora_pools() {
+        for (name, code) in [
+            ("pumpfun", 0),
+            ("pumpswap", 1),
+            ("meteora-dbc", 2),
+            ("meteora-damm-v2", 3),
+        ] {
+            let p = parse(
+                &json!({"range": {"last": "1h"}, "where": {"protocol": name}, "measures": {"n": {"count": true}}}),
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(
+                p[0].filter,
+                Some(Filter::Cmp(
+                    Subject::Trade(Field::Protocol),
+                    Cmp::Eq,
+                    Lit::Code(code)
+                )),
+                "{name}"
+            );
+        }
+        let e = err(
+            json!({"range": {"last": "1h"}, "where": {"protocol": "raydium"}, "measures": {"n": {"count": true}}}),
+        );
+        assert!(e.contains("meteora-damm-v2"), "{e}");
     }
 
     #[test]

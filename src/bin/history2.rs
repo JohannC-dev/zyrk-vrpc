@@ -278,6 +278,9 @@ fn seal_hour(
     // The pre-decoded columns of the rows being replaced (`thp2-derived`
     // writes the new ones; readers refuse these anyway: another content hash).
     token_history::thp2::remove_derived(out, name);
+    // The transfers and burns of the rows being replaced (the caller writes
+    // the new transfers once sealed).
+    token_history::thp2::remove_hour_sidecars(out, name);
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -1341,9 +1344,9 @@ const ARCHIVE_LINE_LIMIT: usize = 16 << 20;
 const ARCHIVE_MAX_BYTES: u64 = 4 << 30;
 
 /// Archive projection, identical to the THP1 import: every input line counts
-/// for `_archiveLine` (1-based), only pump/pump-amm events are kept.
+/// for `_archiveLine` (1-based), supported pools (Pump.fun, PumpSwap, Meteora DBC / DAMM v2) are kept.
 fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
-    if !matches!(row["pool"].as_str(), Some("pump" | "pump-amm")) {
+    if !token_history::pumpapi::accept_row(&row) {
         return Ok(None);
     }
     let o = row.as_object_mut().context("event object")?;
@@ -1717,9 +1720,10 @@ fn fetch_archive_hour(
     let url = format!("{ARCHIVE_ORIGIN}{key}");
     let sha = download_archive(&part, &url, size)?;
     let receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
-        "provider_order_only": true, "projection": "pumpapi-economic-v1"})
+        "provider_order_only": true, "projection": "pumpapi-economic-v2"})
     .to_string();
     let mut lines = 0u64;
+    let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
     let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
         let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
         d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
@@ -1731,12 +1735,21 @@ fn fetch_archive_hour(
             }
             let v: Value =
                 serde_json::from_slice(&line).with_context(|| format!("archive line {lines}"))?;
-            if let Some(row) = project_archive(lines, v)? {
-                emit(row)?;
+            if token_history::pumpapi::accept_row(&v) {
+                if let Some(row) = project_archive(lines, v)? {
+                    emit(row)?;
+                }
+            } else {
+                raw_transfers.extend(token_history::transfers::extract_pumpapi_transfers(&v));
             }
         }
         Ok(())
     })?;
+    retain_tracked_transfers(&mut raw_transfers, &r, dict);
+    // Written even without rows: the hour's transfers are known (readers
+    // count it as covered).
+    let tpath = token_history::transfers::transfers_path(dir, hour);
+    token_history::transfers::write_transfers_file(&tpath, raw_transfers, o.level)?;
     let rows = r.rows;
     fs::write(
         dir.join("hours").join(&name).join("source-report.json"),
@@ -1765,6 +1778,132 @@ fn content_key(row: &Value) -> Result<[u8; 32]> {
         }
     }
     Ok(Sha256::digest(serde_json::to_vec(&v)?).into())
+}
+
+/// Keeps the transfers of mints the store knows: a mint of the hour being
+/// sealed (`r`) or one already in the dictionary.
+fn retain_tracked_transfers(
+    rows: &mut Vec<token_history::transfers::TransferRow>,
+    r: &HourResult,
+    dict: &Dict,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let hour_mints: std::collections::HashSet<&str> =
+        r.mints.iter().map(|(m, _)| m.as_str()).collect();
+    let dict_guard = dict.lock().unwrap();
+    rows.retain(|t| {
+        hour_mints.contains(t.mint.as_str())
+            || bs58::decode(&t.mint)
+                .into_vec()
+                .ok()
+                .is_some_and(|k| dict_guard.get_id(&k).is_some())
+    });
+}
+
+/// Writes `transfers/<h>/transfers.t2` from `live/transfers/<h>.jsonl.zst`
+/// and removes the journal once written (never on an error: the next pass
+/// retries). The handoff hour `b` drops the transfers already in archive
+/// hour `b - 1`. `r`: the hour being sealed (its mints count as tracked).
+fn seal_live_transfers(
+    dir: &Path,
+    h: i64,
+    b: i64,
+    r: Option<&HourResult>,
+    dict: &Dict,
+    level: i32,
+) -> Result<()> {
+    if write_live_transfers(dir, h, b, r, dict, level)? {
+        fs::remove_file(token_history::transfers::live_transfers_path(dir, h))?;
+    }
+    Ok(())
+}
+
+/// [`seal_live_transfers`] without the journal's removal: `false` when there
+/// is no journal. The writer removes the journal only once the hour is
+/// published, so a seal interrupted before that seals it again from it.
+fn write_live_transfers(
+    dir: &Path,
+    h: i64,
+    b: i64,
+    r: Option<&HourResult>,
+    dict: &Dict,
+    level: i32,
+) -> Result<bool> {
+    use token_history::transfers as tr;
+    let live = tr::live_transfers_path(dir, h);
+    if !live.exists() {
+        return Ok(false);
+    }
+    let mut rows = tr::read_live_transfers(dir, h, None)?;
+    if h == b && !rows.is_empty() {
+        let known: std::collections::HashSet<_> = tr::read_all_transfers(dir, b - 1)?
+            .iter()
+            .map(tr::TransferRow::dedup_key)
+            .collect();
+        if !known.is_empty() {
+            rows.retain(|t| !known.contains(&t.dedup_key()));
+        }
+    }
+    match r {
+        Some(r) => retain_tracked_transfers(&mut rows, r, dict),
+        None => {
+            let d = dict.lock().unwrap();
+            rows.retain(|t| {
+                bs58::decode(&t.mint)
+                    .into_vec()
+                    .ok()
+                    .is_some_and(|k| d.get_id(&k).is_some())
+            });
+        }
+    }
+    // Even without rows: the hour's transfers are known.
+    tr::write_transfers_file(&tr::transfers_path(dir, h), rows, level)?;
+    Ok(true)
+}
+
+/// Live transfer journals left behind: of a published hour whose seal could
+/// not write (or remove) them, retried; of an hour that will never be sealed
+/// from the live journal (no trade journal, closed long ago), removed.
+fn sweep_live_transfers(
+    dir: &Path,
+    db: &Connection,
+    dict: &Dict,
+    open: &[i64],
+    b: i64,
+    level: i32,
+) -> Result<()> {
+    let tdir = dir
+        .join("live")
+        .join(token_history::transfers::TRANSFERS_DIR);
+    let Ok(rd) = fs::read_dir(&tdir) else {
+        return Ok(());
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(Ok(h)) = n.strip_suffix(".jsonl.zst").map(hour_id) else {
+            continue;
+        };
+        if open.contains(&h) || now_ms() < (h + 1) * HOUR_MS + GRACE_MS + 30_000 {
+            continue;
+        }
+        if hour_present(db, h)? {
+            // Written, the journal's removal interrupted: only the removal.
+            if token_history::transfers::transfers_valid(dir, h) {
+                fs::remove_file(e.path()).ok();
+            } else if let Err(e) = seal_live_transfers(dir, h, b, None, dict, level) {
+                eprintln!(
+                    "{}",
+                    json!({"seal_transfers_error": n, "error": format!("{e:#}")})
+                );
+            }
+        } else if !dir.join("live").join(&n).exists() && now_ms() >= (h + 1) * HOUR_MS + 6 * HOUR_MS
+        {
+            fs::remove_file(e.path()).ok();
+        }
+    }
+    Ok(())
 }
 
 fn hour_present(db: &Connection, hour: i64) -> Result<bool> {
@@ -1827,6 +1966,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         let _ = fs::remove_dir_all(dir.join("hours").join(name));
         token_history::order::remove_order(dir, name);
         token_history::thp2::remove_derived(dir, name);
+        token_history::thp2::remove_hour_sidecars(dir, name);
     }
     // Whole days of an index version 0 (outside the window by now).
     while delete_token_rows(db, "day < ?1", [first_day], TOKEN_ROWS_PER_COMMIT)? > 0 {}
@@ -2015,6 +2155,22 @@ fn writer_pass(
                 serde_json::to_vec(&json!({"rows": rows, "source": "live journal",
                     "handoff_window_rows": window, "handoff_already_in_archive": dropped}))?,
             )?;
+            // The hour's transfers are on disk before the hour is published
+            // (readers of a published hour find them); the live transfer
+            // journal goes only once the hour is published (an interrupted
+            // publication seals the hour again, from the journal).
+            let transfers =
+                write_live_transfers(dir, h, b, Some(&r), dict, o.level).and_then(|journal| {
+                    // No transfer in the hour: an empty file (known, none).
+                    if !journal {
+                        token_history::transfers::write_transfers_file(
+                            &token_history::transfers::transfers_path(dir, h),
+                            Vec::new(),
+                            o.level,
+                        )?;
+                    }
+                    Ok(journal)
+                });
             // A long reader can hold the lock past busy_timeout; the prepared
             // hour is retried, never dropped.
             let t1 = Instant::now();
@@ -2026,6 +2182,24 @@ fn writer_pass(
                     }
                     other => break other?,
                 }
+            }
+            match transfers {
+                Ok(true) => {
+                    let live = token_history::transfers::live_transfers_path(dir, h);
+                    if let Err(e) = fs::remove_file(&live) {
+                        // The sweep removes it (the hour's file is valid).
+                        eprintln!(
+                            "{}",
+                            json!({"seal_transfers_error": name, "error": format!("{e:#}")})
+                        );
+                    }
+                }
+                Ok(false) => {}
+                // The journal stays: the sweep writes the file again.
+                Err(e) => eprintln!(
+                    "{}",
+                    json!({"seal_transfers_error": name, "error": format!("{e:#}")})
+                ),
             }
             eprintln!(
                 "{}",
@@ -2050,6 +2224,7 @@ fn writer_pass(
         break;
     }
     prune_sealed_journals(&jdir.join("sealed"), SEALED_KEEP_MS)?;
+    sweep_live_transfers(dir, db, dict, open, b, o.level)?;
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
     let lv = dir.join("live");
@@ -2327,6 +2502,16 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
     fs::create_dir_all(dir.join(token_history::thp2::DERIVED_DIR))?;
     fs::create_dir_all(dir.join(token_history::quotes::QUOTES_DIR))?;
+    fs::create_dir_all(dir.join(token_history::transfers::TRANSFERS_DIR))?;
+    fs::create_dir_all(dir.join(token_history::transfers::BURNS_DIR))?;
+    // A transfer journal frame cut by a crash hides the frames appended
+    // after it: cut back to the complete frames before any append.
+    for p in token_history::transfers::repair_live_transfers(dir)? {
+        eprintln!(
+            "{}",
+            json!({"live_transfers_repaired": p.display().to_string()})
+        );
+    }
     let url = a
         .opt("--url")
         .unwrap_or("wss://stream.pumpapi.io/")
@@ -2500,9 +2685,39 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 Value::Array(a) => a,
                 v => vec![v],
             };
+            let mut live_transfers: BTreeMap<i64, Vec<token_history::transfers::TransferRow>> =
+                BTreeMap::new();
             for mut row in events {
                 received += 1;
-                if !matches!(row["pool"].as_str(), Some("pump" | "pump-amm")) {
+                if !token_history::pumpapi::accept_row(&row) {
+                    let ts_rows = token_history::transfers::extract_pumpapi_transfers(&row);
+                    if ts_rows.is_empty() {
+                        continue;
+                    }
+                    let ts = row["timestamp"].as_i64().unwrap_or(rx);
+                    if ts < handoff - HANDOFF_WINDOW_MS {
+                        continue;
+                    }
+                    // A reconnect replays events: the same 2-minute window
+                    // as trades drops the repeats.
+                    let k: [u8; 32] = Sha256::digest(serde_json::to_vec(&row)?).into();
+                    if recent.insert(k, rx).is_some_and(|t| rx - t < 120_000) {
+                        duplicates += 1;
+                        continue;
+                    }
+                    // Hour as trades: a transfer too late for its hour goes to
+                    // the oldest open hour, never to an hour being sealed.
+                    let mut h = ts.max(handoff).div_euclid(HOUR_MS);
+                    if !js.open.contains_key(&h) && rx >= (h + 1) * HOUR_MS + GRACE_MS {
+                        late += 1;
+                        h = js
+                            .open
+                            .keys()
+                            .next()
+                            .copied()
+                            .unwrap_or(rx.div_euclid(HOUR_MS));
+                    }
+                    live_transfers.entry(h).or_default().extend(ts_rows);
                     continue;
                 }
                 let ts = row["timestamp"].as_i64().unwrap_or(rx);
@@ -2552,6 +2767,11 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 serde_json::to_writer(&mut j.buf, &row)?;
                 j.buf.push(b'\n');
                 kept += 1;
+            }
+            for (h, rows) in live_transfers {
+                if let Err(e) = token_history::transfers::append_live_transfers(dir, h, &rows) {
+                    eprintln!("{}", json!({"live_transfer_write_error": format!("{e:#}")}));
+                }
             }
             if recent.len() > 400_000 {
                 recent.retain(|_, t| rx - *t < 120_000);
@@ -2678,6 +2898,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
         token_history::thp2::remove_derived(dir, name);
+        token_history::thp2::remove_hour_sidecars(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
     Ok(())
@@ -2819,6 +3040,53 @@ mod addr_dict_tests {
         e.sort();
         assert_eq!(e.len(), 10_003);
         assert!(e.contains(&(a.to_vec(), 10_003)) && !e.contains(&(a.to_vec(), 0)));
+    }
+
+    /// The live transfers of a sealed hour: the handoff hour drops those of
+    /// archive hour `b - 1`, untracked mints are dropped, the journal goes
+    /// once the file is written and stays when it could not be.
+    #[test]
+    fn live_transfers_seal_dedups_the_handoff_and_keeps_the_journal_on_error() -> Result<()> {
+        use token_history::transfers::*;
+        let tmp = tempfile::tempdir()?;
+        let d = tmp.path();
+        let (a, b_mint) = (
+            "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E",
+            "Ffhmu4ax9KhXoRqLEh4D754XwbpbGtuzCrwZssegrtHe",
+        );
+        let dict: Dict = Mutex::new(AddrDict::default());
+        dict.lock()
+            .unwrap()
+            .id_or_insert(&bs58::decode(a).into_vec()?);
+        let t = |sig: &str, mint: &str| TransferRow {
+            slot: 1,
+            time_ms: 1,
+            mint: mint.into(),
+            from: "W1".into(),
+            to: "W2".into(),
+            amount: "1".into(),
+            signer: None,
+            signature: Some(sig.into()),
+        };
+        let hb = 500_000i64;
+        write_transfers_file(&transfers_path(d, hb - 1), vec![t("s1", a)], 3)?;
+        append_live_transfers(d, hb, &[t("s1", a), t("s2", a), t("s3", b_mint)])?;
+        // The hour's directory cannot be made: the journal stays.
+        let tdir = transfers_path(d, hb).parent().unwrap().to_owned();
+        fs::create_dir_all(tdir.parent().unwrap())?;
+        fs::write(&tdir, b"x")?;
+        assert!(seal_live_transfers(d, hb, hb, None, &dict, 3).is_err());
+        assert!(live_transfers_path(d, hb).exists());
+        fs::remove_file(&tdir)?;
+        seal_live_transfers(d, hb, hb, None, &dict, 3)?;
+        assert!(!live_transfers_path(d, hb).exists());
+        let got = read_all_transfers(d, hb)?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].signature.as_deref(), Some("s2"));
+        // Nothing left to do: no journal.
+        seal_live_transfers(d, hb, hb, None, &dict, 3)?;
+        assert_eq!(read_all_transfers(d, hb)?.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -3043,6 +3311,17 @@ mod storage_v2_tests {
             |r| r.get(0),
         )?;
         fs::copy(h1.join(&file), h1.join("blocks.moved.t2"))?;
+        // The hour's transfers and burns: kept by a relocation (only the
+        // block files move; the transfers have no other source).
+        let sidecar = |h: i64| {
+            (
+                token_history::transfers::transfers_path(d, h),
+                token_history::transfers::burns_path(d, h),
+            )
+        };
+        let (tp, bp) = sidecar(base + 1);
+        token_history::transfers::write_transfers_file(&tp, Vec::new(), 3)?;
+        token_history::transfers::write_burns_file(&bp, 1, 2, Vec::new(), 3)?;
         assert!(maintenance::relocate_blocks(
             d,
             &db,
@@ -3050,10 +3329,13 @@ mod storage_v2_tests {
             "blocks.moved.t2"
         )?);
         assert!(!derived(base + 1).exists());
+        assert!(tp.exists() && bp.exists());
         put(base + 1)?;
-        // Retention drops the first day, its derived files with it.
+        // Retention drops the first day, its derived files with it, and its
+        // transfers and burns.
         prune_days(d, &db, &dict, base / 24 + 1)?;
         assert!(!derived(base).exists() && !derived(base + 1).exists());
+        assert!(!tp.exists() && !bp.exists());
         assert!(derived(base + 24).join("cols.t2").exists());
         // The start sweep: an orphan and a stale build (only once stale).
         let orphan = derived(base + 48);

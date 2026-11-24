@@ -44,6 +44,7 @@ defmodule GatewayWeb.Router do
     get("/tokens/:mint/operations", HistoryController, :token_operations)
     get("/tokens/:mint/totals", HistoryController, :token_totals)
     get("/tokens/:mint/info", HistoryController, :token_info)
+    get("/tokens/:mint/transfers", HistoryController, :token_transfers)
     get("/wallets/:wallet/buys", HistoryController, :wallet_buys)
     get("/volume/search", HistoryController, :volume_search)
     match(:*, "/functions/*path", FunctionsController, :proxy)
