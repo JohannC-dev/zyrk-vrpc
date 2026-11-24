@@ -1285,6 +1285,20 @@ déjà stockés sont refaits ainsi, **rien à faire à la main** :
   achats/ventes étaient comptés), les segments ouverts de
   `funrun-live-index` (recalculés).
 
+Signaux de prix : une ligne `add`/`remove` reçue en direct ne remet plus à
+zéro les signaux de prix de son token (avant : `invalidate_row`, motif
+`source_gap`). Choix assumé : un dépôt ou un retrait proportionnel ne change
+pas le prix du pool et aucun trade n'est perdu (≈ 130 remises à zéro inutiles
+de moins par heure).
+
+Ordre : arrêter l'ancien `thp2-live` avant de démarrer le nouveau, et ne
+lancer **aucune** commande `history2` du nouveau binaire (ex.
+`fill-hour-bounds`) tant que l'ancien collecteur tourne : il recompterait les
+heures remises à NULL avec l'ancienne règle, que la clé `meta` empêche ensuite
+de refaire (heures marquées incomplètes à tort jusqu'au `DELETE` ci-dessous).
+Vérifier que `HISTORY2_FILL_HOUR_BOUNDS` n'est pas à `0`, sinon les heures
+remises à NULL ne sont jamais recomptées.
+
 Retour arrière : un ancien binaire recompte les heures NULL avec l'ancienne
 règle, et la clé `meta` empêche le nouveau de les refaire. Après un retour
 arrière puis un nouveau déploiement :
