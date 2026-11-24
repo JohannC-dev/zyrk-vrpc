@@ -225,7 +225,12 @@ impl Curves {
             return;
         };
         let Some(ts) = row.get("timestamp").and_then(Value::as_u64) else {
-            self.skipped_ops += ops.len() as u64;
+            self.skipped_ops += ops
+                .iter()
+                .filter(|op| {
+                    !crate::serve::ops::pool_event_op(op.get("action").and_then(Value::as_str))
+                })
+                .count() as u64;
             return;
         };
         let pool = row

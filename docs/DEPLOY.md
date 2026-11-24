@@ -1276,6 +1276,67 @@ Interrupteurs :
 | `TOKEN_API_REPLAY_HOUR_BOUNDS=0` | token-api | lit toutes les voisines, sans regarder les bornes |
 | `HISTORY2_FILL_HOUR_BOUNDS=0` | thp2-live (hérité par le matérialiseur) | pas de remplissage en fond (les scellements écrivent toujours les bornes) |
 
+### Opérations de liquidité qui ne sont plus des rejets
+
+Les opérations `add` et `remove` (dépôts et retraits de liquidité PumpSwap,
+gardés comme événements de pool, lus avec `withEvents`) étaient comptées
+comme opérations rejetées (`normalizationSkipped`, `skipped`) : toute heure
+où un token en avait une le marquait incomplet. Elles ne le sont plus, ni
+`migrate` et `createPool` (`ops::pool_event_op`, une seule règle pour tous
+les chemins). Une opération d'action inconnue reste rejetée. Les comptes
+déjà stockés sont refaits ainsi, **rien à faire à la main** :
+
+- **`hours.norm_skips`** (index) : au démarrage du nouveau `thp2-live`,
+  `migrate_index` remet à NULL, une fois (clé `meta.norm_skips_rules` = 2),
+  les heures dont le compte est > 0 (un 0 reste juste : la règle rejette
+  moins) ; `ts_min`/`ts_max` sont gardés. Une seule `UPDATE` courte (≈ 1 440
+  lignes pour 60 jours). Le fil de fond du collecteur (`BoundsFill`) les
+  recompte, les plus récentes d'abord, en relisant tous les blocs de chaque
+  heure : ≈ 20 à 43 s par heure mesurées sur la machine de test chargée
+  (1 worker, priorité basse), soit **≈ 8 à 17 h pour 60 jours**, ≈ 2 Go de
+  blocs lus par jour d'heures (≈ 120 Go en tout). Plus vite à la main,
+  collecteur en marche : `history2 fill-hour-bounds /data/thp2 --workers 4`.
+  Pendant ce temps, un replay lit les heures voisines encore NULL (comme une
+  heure jamais remplie) : plus lent, **résultat juste**.
+- **`derived/*/cols.t2`** : `derived::RULES` passe à 4, tous les fichiers
+  sont périmés et `thp2-derived` les refait, les plus récents d'abord
+  (≈ 45 min de CPU par 30 jours, ≈ 1 h 30 pour 60 jours, ≈ 120 Go de blocs
+  lus). En attendant, chaque heure se lit depuis ses blocs : **même
+  résultat, lectures froides plus lentes** (`ctx.compute`, `ctx.data`).
+- **`derived/*/signals.t2`** : liés à `derived::RULES`, refaits aussi, 8 par
+  passe (≈ 1 h de CPU pour 60 jours, étalée sur ≈ 3 h).
+- **`derived/*/snap.t2`** (`thp2-snapshots`) : liés à `derived::RULES`
+  (leur champ `skipped` change), tous refaits dans l'ordre depuis la plus
+  vieille heure (≈ 40 min d'un cœur pour 60 jours, plus si les `cols.t2` ne
+  sont pas encore refaits). **Pendant ce temps `tokenSnapshots` /
+  `creatorHistory` répondent `complete: false`** (lectures arrêtées avant la
+  première heure à refaire), comme à un premier démarrage.
+- Non concernés : les courbes de l'index et `summary.t2` (`Curves` ignorait
+  déjà ces opérations), `wallets.t2` (côté portefeuille, seuls les
+  achats/ventes étaient comptés), les segments ouverts de
+  `funrun-live-index` (recalculés).
+
+Signaux de prix : une ligne `add`/`remove` reçue en direct ne remet plus à
+zéro les signaux de prix de son token (avant : `invalidate_row`, motif
+`source_gap`). Choix assumé : un dépôt ou un retrait proportionnel ne change
+pas le prix du pool et aucun trade n'est perdu (≈ 130 remises à zéro inutiles
+de moins par heure).
+
+Ordre : arrêter l'ancien `thp2-live` avant de démarrer le nouveau, et ne
+lancer **aucune** commande `history2` du nouveau binaire (ex.
+`fill-hour-bounds`) tant que l'ancien collecteur tourne : il recompterait les
+heures remises à NULL avec l'ancienne règle, que la clé `meta` empêche ensuite
+de refaire (heures marquées incomplètes à tort jusqu'au `DELETE` ci-dessous).
+Vérifier que `HISTORY2_FILL_HOUR_BOUNDS` n'est pas à `0`, sinon les heures
+remises à NULL ne sont jamais recomptées.
+
+Retour arrière : un ancien binaire recompte les heures NULL avec l'ancienne
+règle, et la clé `meta` empêche le nouveau de les refaire. Après un retour
+arrière puis un nouveau déploiement :
+`sqlite3 /data/thp2/index.sqlite "DELETE FROM meta WHERE key='norm_skips_rules'"`
+(collecteur arrêté) pour relancer la remise à NULL. Les fichiers dérivés se
+refont seuls (règles dans leur pied).
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de

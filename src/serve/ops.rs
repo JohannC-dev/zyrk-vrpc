@@ -222,7 +222,11 @@ struct RowHead<'a> {
 /// lue (pool inconnu, champ manquant).
 fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
     let ops = row.get("breakdown").and_then(Value::as_array);
-    let n = ops.map_or(0, |v| v.len()) as u64;
+    let n = ops.map_or(0, |v| {
+        v.iter()
+            .filter(|op| !pool_event_op(op.get("action").and_then(Value::as_str)))
+            .count()
+    }) as u64;
     let mut skipped = 0;
     if row["action"] == "create"
         && n == 0
@@ -266,6 +270,18 @@ fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
     })
 }
 
+/// An operation of a pool event, not a trade: a liquidity deposit or
+/// withdrawal (`add`, `remove`; kept as pool events, `order::Kind::Deposit`
+/// and `Withdraw`, read `withEvents`) or a migration or pool creation. Never
+/// counted as rejected: a token's hours stay complete through them. Every
+/// other operation that is not a readable buy/sell is rejected (an unknown
+/// action may be a trade). The one rule of every rejection count: `row_ops`,
+/// `rejected_ops` (`hours.norm_skips`), `Row::ops` and its fast path in the
+/// columns crate, `Curves::add_row`.
+pub fn pool_event_op(action: Option<&str>) -> bool {
+    matches!(action, Some("add" | "remove" | "migrate" | "createPool"))
+}
+
 /// Sens et montants bruts d'une opération, `None` si elle est rejetée.
 fn op_parts(op: &Value, dec_t: u8, dec_q: u8) -> Option<(Side, i64, i64)> {
     let side = match op.get("action").and_then(Value::as_str) {
@@ -287,7 +303,10 @@ pub fn rejected_ops(row: &Value) -> u64 {
             h.skipped
                 + h.ops
                     .iter()
-                    .filter(|op| op_parts(op, h.dec_t, h.dec_q).is_none())
+                    .filter(|op| {
+                        !pool_event_op(op.get("action").and_then(Value::as_str))
+                            && op_parts(op, h.dec_t, h.dec_q).is_none()
+                    })
                     .count() as u64
         }
     }
@@ -316,7 +335,9 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
     let market = std::sync::Arc::new(row_market(row, protocol, dec_t, dec_q));
     for (i, op) in ops.iter().enumerate() {
         let Some((side, t, q)) = op_parts(op, dec_t, dec_q) else {
-            o.skipped_ops += 1;
+            if !pool_event_op(op.get("action").and_then(Value::as_str)) {
+                o.skipped_ops += 1;
+            }
             continue;
         };
         let trader = op.get("trader").and_then(Value::as_str).map(str::to_owned);
@@ -447,6 +468,36 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(row_ops(&base, &mut out).skipped_ops, 4);
         assert_eq!(out.len(), 1);
+    }
+
+    /// Liquidity operations (PumpSwap deposits and withdrawals) are pool
+    /// events, never rejected: alone in their row, beside a trade, or in a
+    /// row that cannot be read at all. A garbled buy still is.
+    #[test]
+    fn liquidity_operations_are_not_rejected() {
+        use serde_json::json;
+        let row = |action: &str, ops: Value| {
+            json!({"pool":"pump-amm","mint":"M","timestamp":5,"block":1,
+                "quoteMint":SOL_MINT,"decimals":6,"action":action,"breakdown":ops})
+        };
+        let add = json!({"action":"add","tokenAmount":"1000","quoteAmount":"2.5"});
+        let remove = json!({"action":"remove","tokenAmount":"900","quoteAmount":"2"});
+        let buy = json!({"action":"buy","tokenAmount":"3","quoteAmount":"0.25"});
+        let garbled = json!({"action":"buy","tokenAmount":"1.0000001","quoteAmount":"0.1"});
+        let mut unknown_pool = row("remove", json!([remove, garbled]));
+        unknown_pool["pool"] = "raydium".into();
+        for (r, rejected, kept) in [
+            (row("add", json!([add])), 0, 0),
+            (row("remove", json!([remove])), 0, 0),
+            (row("buy", json!([buy, add])), 0, 1),
+            (row("buy", json!([garbled, remove])), 1, 0),
+            (unknown_pool, 1, 0),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(row_ops(&r, &mut out).skipped_ops, rejected, "{r}");
+            assert_eq!(rejected_ops(&r), rejected, "{r}");
+            assert_eq!(out.len(), kept, "{r}");
+        }
     }
 
     #[test]

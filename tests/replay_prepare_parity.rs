@@ -57,6 +57,12 @@ fn rows() -> Vec<(i64, Value)> {
             row["_archiveLine"] = line.into();
             row["timestamp"] = ts.into();
             row["block"] = (400_000_000 + i as u64 / 3).into();
+            // A few buys not exact at the token's decimals: rejected
+            // operations (the archive's other ones, `add` and `remove`, are
+            // pool events, never rejected).
+            if i % 37 == 5 && row["breakdown"][0]["action"] == "buy" {
+                row["breakdown"][0]["tokenAmount"] = "0.0000001".into();
+            }
             let mut hour = ts.div_euclid(H);
             if i % 4 == 0 {
                 hour -= 1;
