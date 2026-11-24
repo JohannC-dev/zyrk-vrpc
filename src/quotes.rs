@@ -714,7 +714,7 @@ pub fn scan_live_journals(
                             let Ok(peek) = serde_json::from_str::<RowPeek<'_>>(&line) else {
                                 continue;
                             };
-                            if !matches!(peek.pool, Some("pump" | "pump-amm")) {
+                            if !crate::pumpapi::is_supported_pool(peek.pool) {
                                 continue;
                             }
                             if let Some(qm) = peek.quote_mint

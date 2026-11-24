@@ -217,7 +217,18 @@ export type FastMarketColumn =
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;
 /** `HourBatch.protocol` values. */
-export const Protocol = { pumpfun: 0, pumpswap: 1 } as const;
+export const Protocol = {
+  pumpfun: 0,
+  pumpswap: 1,
+  meteoraDbc: 2,
+  meteoraDammV2: 3,
+} as const;
+/** Public protocol name. */
+export type ProtocolName =
+  | "pumpfun"
+  | "pumpswap"
+  | "meteora-dbc"
+  | "meteora-damm-v2";
 /** Bits of `HourBatch.order.flags`. A trade has `known` or one `unknown*` reason. */
 export const OrderFlag = {
   /** `txIndex` and `eventIndex` are set. */
@@ -382,7 +393,7 @@ export interface HourBatch {
   // What and who.
   /** `0` buy, `1` sell (see {@link Side}). */
   readonly side: Uint8Array;
-  /** `0` pumpfun (bonding curve), `1` pumpswap (AMM) (see {@link Protocol}). */
+  /** `0` pumpfun (bonding curve), `1` pumpswap (AMM), `2` meteora-dbc (bonding curve), `3` meteora-damm-v2 (AMM) (see {@link Protocol}). */
   readonly protocol: Uint8Array;
   readonly mint: Uint32Array;
   /** `-1` when absent. */
@@ -809,7 +820,7 @@ export interface MarketOperation {
   readonly trader: Address | null;
   readonly pool: Address | null;
   readonly side: "buy" | "sell";
-  readonly protocol: "pumpfun" | "pumpswap";
+  readonly protocol: ProtocolName;
   readonly token: {
     readonly raw: string;
     readonly amount: string;
@@ -845,7 +856,7 @@ export interface PoolEvent {
   readonly mint: Address;
   /** For a migration, the new pumpswap pool. */
   readonly pool: Address;
-  readonly protocol: "pumpfun" | "pumpswap";
+  readonly protocol: ProtocolName;
   /** The liquidity provider of `add` / `remove`; `null` otherwise. */
   readonly trader: Address | null;
   readonly signature: string | null;
@@ -1972,11 +1983,17 @@ export function sideOf(batch: HourBatch, i: number): "buy" | "sell" {
     throw new RangeError(`Row ${i} is a pool event (withEvents), not a trade`);
   return batch.side[i] === Side.sell ? "sell" : "buy";
 }
-export function protocolOf(
-  batch: HourBatch,
-  i: number,
-): "pumpfun" | "pumpswap" {
-  return batch.protocol[i] === Protocol.pumpswap ? "pumpswap" : "pumpfun";
+export function protocolOf(batch: HourBatch, i: number): ProtocolName {
+  switch (batch.protocol[i]) {
+    case Protocol.pumpswap:
+      return "pumpswap";
+    case Protocol.meteoraDbc:
+      return "meteora-dbc";
+    case Protocol.meteoraDammV2:
+      return "meteora-damm-v2";
+    default:
+      return "pumpfun";
+  }
 }
 
 /**
@@ -2023,7 +2040,7 @@ export interface Trade {
   readonly timeMs: number;
   readonly receivedMs: number | null;
   readonly side: "buy" | "sell";
-  readonly protocol: "pumpfun" | "pumpswap";
+  readonly protocol: ProtocolName;
   readonly mint: Address;
   readonly pool: Address | null;
   readonly trader: Address | null;

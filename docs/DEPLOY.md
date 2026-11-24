@@ -1160,6 +1160,29 @@ en lecture seule, seul le sous-dossier `thp2/quotes` en écriture,
 `scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
 `thp2-quotes`), et recoller `deploy/rust.compose.yml` dans Coolify.
 
+### Burns SPL / Token-2022 (`thp2-burns`)
+
+Service `thp2-burns` du compose `rust` : `nice -n 10 thp2-burns /data/thp2 --loop 60`.
+Pour chaque heure scellée (la plus récente d'abord), une fois ses slots
+finalisés, il lit les instructions `Burn` (0x08) et `BurnChecked` (0x0f) sur
+SQD Portal `/finalized-stream`, ne garde que les mints de tokens du magasin et
+écrit `burns/<heure>/burns.t2`, lu par `/internal/v1/tokens/{mint}/transfers`
+et par `thp2-snapshots` (détenteurs). Une heure en échec est réessayée avec
+un délai croissant (1 min à 1 h) sans bloquer les autres. Magasin en lecture
+seule, seul le sous-dossier `thp2/burns` en écriture, `cpus: 0.5`,
+`mem_limit: 256m`. `thp2-snapshots` attend le `burns.t2` d'une heure au plus
+`--burns-wait-min` (20) ; arrivé plus tard, il reconstruit l'heure et les
+suivantes.
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `BURNS_SQD_URL` | `https://portal.sqd.dev/datasets/solana-mainnet` | dataset SQD Portal |
+| `BURNS_MIN_INTERVAL_MS` | 2000 | écart minimal entre deux requêtes SQD (usage poli du portail public) |
+
+**Avant le premier déploiement qui contient ce service** :
+réinstaller `scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
+`thp2-burns`), et recoller `deploy/rust.compose.yml` dans Coolify.
+
 ### Ordre des déploiements
 
 **funrun avant rust**, à chaque déploiement qui change le format du magasin

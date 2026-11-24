@@ -130,6 +130,31 @@ services:
     stop_grace_period: 15s
     restart: unless-stopped
 
+  # SPL Token / Token-2022 burns per sealed hour (burns/<hour>/burns.t2),
+  # fetched politely from SQD Portal /finalized-stream (Burn 0x08 + BurnChecked 0x0f).
+  thp2-burns:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "10", "thp2-burns", "/data/thp2", "--loop", "60"]
+    environment:
+      BURNS_SQD_URL: ${BURNS_SQD_URL:-https://portal.sqd.dev/datasets/solana-mainnet}
+      BURNS_MIN_INTERVAL_MS: ${BURNS_MIN_INTERVAL_MS:-2000}
+    depends_on: [thp2-live]
+    volumes:
+      - type: volume
+        source: thp2-data
+        target: /data
+        read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/burns
+        volume:
+          subpath: thp2/burns
+    read_only: true
+    mem_limit: 256m
+    cpus: 0.5
+    stop_grace_period: 15s
+    restart: unless-stopped
+
   token-api:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]

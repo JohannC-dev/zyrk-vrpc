@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-derived', 'thp2-live', 'thp2-order', 'thp2-quotes', 'thp2-snapshots', 'token-api']
+assert sorted(services) == ['thp2-burns', 'thp2-derived', 'thp2-live', 'thp2-order', 'thp2-quotes', 'thp2-snapshots', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -72,6 +72,15 @@ assert quotes_mount['source'] == 'thp2-data' and quotes_mount['target'] == '/dat
 assert quotes_rw['target'] == '/data/thp2/quotes' and quotes_rw['volume']['subpath'] == 'thp2/quotes'
 assert not quotes_rw.get('read_only') and quotes['read_only'] and 'thp2-live' in quotes['depends_on']
 assert quotes['mem_limit'] and quotes['cpus'] and 'healthcheck' not in quotes
+# Burns SPL (SQD Portal) : le magasin en lecture seule, seul thp2/burns en écriture.
+burns = services['thp2-burns']
+assert burns['command'] == ['nice', '-n', '10', 'thp2-burns', '/data/thp2', '--loop', '60']
+burns_mount, burns_rw = burns['volumes']
+assert burns_mount['source'] == 'thp2-data' and burns_mount['target'] == '/data' and burns_mount.get('read_only')
+assert burns_rw['target'] == '/data/thp2/burns' and burns_rw['volume']['subpath'] == 'thp2/burns'
+assert not burns_rw.get('read_only') and burns['read_only'] and 'thp2-live' in burns['depends_on']
+assert burns['mem_limit'] and burns['cpus'] and 'healthcheck' not in burns
+assert 'thp2-burns' in (root / 'Dockerfile').read_text()
 assert services['token-api']['read_only']
 mount, cache = services['token-api']['volumes']
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']

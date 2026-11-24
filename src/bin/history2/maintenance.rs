@@ -1558,8 +1558,17 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
         }
     }
     // `order/<hour>/` (written by order-hours, which runs beside: only once
-    // stale): the directories of hours gone, and temporary files.
-    if let Ok(rd) = fs::read_dir(dir.join(token_history::order::ORDER_DIR)) {
+    // stale), `transfers/<hour>/` (the seal) and `burns/<hour>/`
+    // (thp2-burns): the directories of hours gone, and temporary files
+    // (`*.t2.tmp`).
+    for sub in [
+        token_history::order::ORDER_DIR,
+        token_history::transfers::TRANSFERS_DIR,
+        token_history::transfers::BURNS_DIR,
+    ] {
+        let Ok(rd) = fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if hour_id(&n).is_err() || !e.file_type().is_ok_and(|t| t.is_dir()) {

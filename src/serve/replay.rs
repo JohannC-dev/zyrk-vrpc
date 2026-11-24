@@ -1391,11 +1391,7 @@ fn op_of(item: &Value) -> Option<Op> {
     if item.get("type").is_some() {
         return None;
     }
-    let protocol = match item["protocol"].as_str()? {
-        "pumpfun" => "pump",
-        "pumpswap" => "pump-amm",
-        _ => return None,
-    };
+    let protocol = crate::pumpapi::protocol_from_public(item["protocol"].as_str()?)?;
     let raw = |v: &Value| v.as_str().and_then(|s| s.parse::<i64>().ok());
     let ts = item["time"]["ms"].as_i64()?;
     Some(Op {

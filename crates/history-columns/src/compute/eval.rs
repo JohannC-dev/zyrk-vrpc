@@ -1158,7 +1158,7 @@ fn val_order(a: Val, b: Val, desc: bool) -> Ordering {
 }
 
 const SIDES: [&str; 2] = ["buy", "sell"];
-const PROTOCOLS: [&str; 2] = ["pumpfun", "pumpswap"];
+const PROTOCOLS: [&str; 4] = ["pumpfun", "pumpswap", "meteora-dbc", "meteora-damm-v2"];
 
 /// The text of a key part (addresses, side, protocol), for order and output.
 fn part_text(gk: GroupKey, v: u64, keys: &Keys) -> Option<String> {

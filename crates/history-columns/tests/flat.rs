@@ -8,7 +8,7 @@
 //! missing, with full and prefix signatures.
 mod support;
 use anyhow::Result;
-use funrun_proto::columns::Scope;
+use funrun_proto::columns::{HistoryReader, Scope};
 use history_columns::{ColumnsReader, Live};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -344,6 +344,17 @@ fn rows(hour: i64, count: u64, seed: u64) -> Vec<Value> {
             27 => {
                 o.insert("action".into(), 7.into());
             }
+            // Meteora DBC and DAMM v2 trades (protocols 2 and 3), with and
+            // without a `poolId`.
+            28 => {
+                o.insert("pool".into(), "meteora-launchpad".into());
+            }
+            29 => {
+                o.insert("pool".into(), "meteora-damm-v2".into());
+                if g.chance(50) {
+                    o.remove("poolId");
+                }
+            }
             _ => {}
         }
         out.push(r);
@@ -432,5 +443,53 @@ fn flat_decoder_gives_the_tree_decoders_batches() -> Result<()> {
     let (batches, ops, (flat, projected)) = total;
     assert!(batches > 500 && ops > 10_000, "{total:?}");
     assert!(flat > 5 * projected && projected > 0, "{total:?}");
+    Ok(())
+}
+
+/// Meteora DBC and DAMM v2 trades read with their protocol codes (2, 3),
+/// by both decoders, beside PumpSwap's (1).
+#[test]
+fn meteora_trades_read_with_their_protocol_codes() -> Result<()> {
+    let m = mint(0);
+    let mut rows = Vec::new();
+    for (i, pool) in ["pump-amm", "meteora-launchpad", "meteora-damm-v2"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = trade(
+            &m,
+            H0 * H + i as i64 * 1000,
+            i as u64 + 1,
+            &[("buy", &wallet(i as u64), "10.5", "0.25")],
+        );
+        r["pool"] = (*pool).into();
+        rows.push(r);
+    }
+    let built = build(&BTreeMap::from([(H0, rows)]), 8, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    decoders_agree(&reader, &[Scope::Token(m.clone())], H0 * H, (H0 + 1) * H);
+    for flat in [false, true] {
+        history_columns::set_flat(Some(flat));
+        let r = funrun_proto::columns::ReadRequest {
+            scope: Scope::Token(m.clone()),
+            since_ms: H0 * H,
+            until_ms: (H0 + 1) * H,
+            side: funrun_proto::columns::SideFilter::Any,
+            with_signatures: false,
+            allow_partial: false,
+            after_hour: None,
+            with_market: false,
+            with_events: false,
+            with_order: false,
+            with_tx: false,
+            columns: None,
+            market_columns_listed: false,
+        };
+        let b = reader.read_hour(&r).unwrap().unwrap();
+        history_columns::set_flat(None);
+        let mut p = b.protocol.clone();
+        p.sort_unstable();
+        assert_eq!(p, vec![1, 2, 3], "flat {flat}");
+    }
     Ok(())
 }

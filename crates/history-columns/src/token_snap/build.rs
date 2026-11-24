@@ -19,7 +19,7 @@
 //! `order.t2` is current (at most `order_wait_ms` after the hour's end) and
 //! its `cols.t2` too (at most `cols_wait_ms`; read from its blocks after).
 use super::file::{self, Creation, Entry, Manifest, Source, TokRows};
-use super::state::{Interner, Tok, Tr};
+use super::state::{Delta, Interner, Tok, Tr};
 use super::{HOUR, NF};
 use crate::allhours::AllHours;
 use crate::compute::hour::{Create, FxMap, Key, Keys, NONE, Piece, Seq, seq};
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use token_history::thp2::{HourFiles, hour_row, rename_durable};
+use token_history::transfers::{BurnRow, Sidecar, TransferRow};
 
 /// A token's past, as its token reads give it, a part at a time.
 pub(crate) enum Past<'a> {
@@ -48,6 +49,8 @@ pub(crate) enum Past<'a> {
     },
 }
 pub(crate) struct PastTrade {
+    /// Place in the token's sequence (merges the hour's transfers and burns).
+    pub seq: Seq,
     pub time: i64,
     pub side: u8,
     pub protocol: u8,
@@ -57,6 +60,8 @@ pub(crate) struct PastTrade {
     pub quote_decimals: u8,
     pub token_decimals: u8,
     pub trader: Option<Key>,
+    /// Pool of the trade: never a holder.
+    pub pool: Option<Key>,
 }
 
 /// Where a token's state comes back from.
@@ -214,6 +219,7 @@ impl History for TokenReads<'_> {
                         continue;
                     }
                     let tr = b.trader[i];
+                    let pl = b.pool[i];
                     let slot = b.slot[i];
                     let sq = seq(
                         b.hour,
@@ -230,6 +236,7 @@ impl History for TokenReads<'_> {
                     e.1.push((
                         sq,
                         PastTrade {
+                            seq: sq,
                             time: b.time_ms[i] as i64,
                             side: b.side[i],
                             protocol: b.protocol[i],
@@ -239,6 +246,7 @@ impl History for TokenReads<'_> {
                             quote_decimals: b.quote_decimals[i],
                             token_decimals: b.token_decimals[i],
                             trader: (tr >= 0).then(|| Key::of(&b.addresses[tr as usize])),
+                            pool: (pl >= 0).then(|| Key::of(&b.addresses[pl as usize])),
                         },
                     ));
                 }
@@ -248,6 +256,198 @@ impl History for TokenReads<'_> {
         }
         flush(&mut pending, i64::MAX, each);
         Ok(true)
+    }
+}
+
+/// SPL transfers and burns of a token in a file hour
+/// (`transfers/<hour>/transfers.t2`, `burns/<hour>/burns.t2`).
+pub(crate) trait Sidecars {
+    fn of(&mut self, hour: i64, mint: &str) -> Result<(Vec<TransferRow>, Vec<BurnRow>)>;
+}
+
+/// No transfers or burns (tests, trades only).
+pub(crate) struct NoSidecars;
+impl Sidecars for NoSidecars {
+    fn of(&mut self, _: i64, _: &str) -> Result<(Vec<TransferRow>, Vec<BurnRow>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
+}
+
+/// The sidecar files of a store, tables of the hours read last kept (a
+/// wake looks up every hour of a token's life; tokens woken together share
+/// most of them), at most [`SIDECAR_CACHE_BYTES`] and
+/// [`SIDECAR_CACHE_MAX_FILES`] open files (a 60-day store has ~2 900 of
+/// them; the process has 1 024 descriptors).
+pub(crate) struct DirSidecars {
+    dir: PathBuf,
+    open: std::collections::HashMap<i64, (Option<Sidecar>, Option<Sidecar>, u64)>,
+    order: std::collections::VecDeque<i64>,
+    bytes: u64,
+    files: usize,
+}
+
+const SIDECAR_CACHE_BYTES: u64 = 128 << 20;
+pub(crate) const SIDECAR_CACHE_MAX_FILES: usize = 64;
+
+/// Files a cached hour holds open.
+fn files_of(t: &Option<Sidecar>, b: &Option<Sidecar>) -> usize {
+    t.is_some() as usize + b.is_some() as usize
+}
+
+impl DirSidecars {
+    pub fn new(dir: &Path) -> DirSidecars {
+        DirSidecars {
+            dir: dir.to_owned(),
+            open: Default::default(),
+            order: Default::default(),
+            bytes: 0,
+            files: 0,
+        }
+    }
+    /// Forgets the tables read (files may have changed).
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.order.clear();
+        self.bytes = 0;
+        self.files = 0;
+    }
+    /// Files held open.
+    #[cfg(test)]
+    pub fn open_files(&self) -> usize {
+        self.files
+    }
+}
+
+impl Sidecars for DirSidecars {
+    fn of(&mut self, hour: i64, mint: &str) -> Result<(Vec<TransferRow>, Vec<BurnRow>)> {
+        if !self.open.contains_key(&hour) {
+            let t = Sidecar::transfers(&self.dir, hour)?;
+            let b = Sidecar::burns(&self.dir, hour)?;
+            let n = t.as_ref().map_or(0, Sidecar::bytes) + b.as_ref().map_or(0, Sidecar::bytes);
+            let f = files_of(&t, &b);
+            while (self.bytes + n > SIDECAR_CACHE_BYTES || self.files + f > SIDECAR_CACHE_MAX_FILES)
+                && let Some(old) = self.order.pop_front()
+            {
+                if let Some((ot, ob, m)) = self.open.remove(&old) {
+                    self.bytes -= m;
+                    self.files -= files_of(&ot, &ob);
+                }
+            }
+            self.bytes += n;
+            self.files += f;
+            self.order.push_back(hour);
+            self.open.insert(hour, (t, b, n));
+        }
+        let (t, b, _) = &self.open[&hour];
+        Ok((
+            t.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?,
+            b.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?,
+        ))
+    }
+}
+
+/// The balance changes of one token's transfers and burns of file hour
+/// `hour` (rows of that token, in file order), amounts of transfers in
+/// `decimals` (the token's when the hour starts). Transfers sort after
+/// the trades of their slot (no transaction index), burns at theirs.
+fn deltas_of(
+    hour: i64,
+    decimals: u8,
+    transfers: &[&TransferRow],
+    burns: &[&BurnRow],
+    wallets: &mut Interner,
+    out: &mut Vec<Delta>,
+) {
+    for t in transfers {
+        let Some(raw) = token_history::serve::ops::raw_units(
+            &serde_json::Value::String(t.amount.clone()),
+            decimals,
+        )
+        .filter(|&n| n > 0) else {
+            continue;
+        };
+        let seq = seq(hour, t.slot, u32::MAX, u16::MAX, u32::MAX, 0);
+        for (w, delta) in [(&t.from, -raw), (&t.to, raw)] {
+            out.push(Delta {
+                seq,
+                time: t.time_ms,
+                wallet: wallets.id(&Key::of(w)),
+                delta,
+            });
+        }
+    }
+    for b in burns {
+        let Some(raw) = i64::try_from(b.amount_raw).ok().filter(|&n| n > 0) else {
+            continue;
+        };
+        out.push(Delta {
+            seq: seq(hour, b.slot, b.tx_index, u16::MAX, u32::MAX, 1),
+            time: b.block_time_ms,
+            wallet: wallets.id(&Key::of(&b.owner)),
+            delta: -raw,
+        });
+    }
+}
+
+/// The decimals of a token's transfer amounts of an hour given its trades
+/// of that hour: the token's once a trade set them, else those of its first
+/// trade of the hour (a transfer before it: a 9-decimal Meteora token), the
+/// default without one.
+fn transfer_decimals(t: &Tok, trades: &[Tr]) -> u8 {
+    if t.quote != NONE {
+        return t.token_decimals;
+    }
+    trades
+        .iter()
+        .min_by_key(|x| x.seq)
+        .map_or(t.token_decimals, |x| x.token_decimals)
+}
+
+/// The transfers and burns of file hours `[from, to)` of a token being
+/// woken: hours without trades of it.
+fn idle_hours(
+    side: &mut dyn Sidecars,
+    mint: &str,
+    t: &mut Tok,
+    wallets: &mut Interner,
+    from: i64,
+    to: i64,
+    deltas: &mut Vec<Delta>,
+) -> Result<()> {
+    for hour in from..to {
+        let (tr, bu) = side.of(hour, mint)?;
+        if tr.is_empty() && bu.is_empty() {
+            continue;
+        }
+        deltas.clear();
+        let (tr, bu): (Vec<_>, Vec<_>) = (tr.iter().collect(), bu.iter().collect());
+        deltas_of(hour, t.token_decimals, &tr, &bu, wallets, deltas);
+        run_events(t, &[], deltas, |_, _, _| {});
+        t.last_hour = hour;
+    }
+    Ok(())
+}
+
+/// One token's trades (in sequence order) and balance changes of an hour,
+/// merged by sequence (a trade first on a tie, balance changes in the order
+/// given): what both a build and a wake apply, so that they agree.
+fn run_events(
+    tok: &mut Tok,
+    trades: &[Tr],
+    deltas: &[Delta],
+    mut crossed: impl FnMut(&Tok, u32, u32),
+) {
+    let mut order: Vec<&Delta> = deltas.iter().collect();
+    order.sort_by_key(|d| d.seq);
+    let (mut i, mut j) = (0, 0);
+    while i < trades.len() || j < order.len() {
+        if j == order.len() || (i < trades.len() && trades[i].seq <= order[j].seq) {
+            tok.apply(&trades[i], &mut crossed);
+            i += 1;
+        } else {
+            tok.apply_delta(order[j], &mut crossed);
+            j += 1;
+        }
     }
 }
 
@@ -281,6 +481,9 @@ pub(crate) struct Tracker {
     hours_since_count: u32,
     /// [`COMPACT_MIN`] (tests lower it).
     compact_min: usize,
+    /// Protocol custody authorities, never holders
+    /// (`token_history::transfers::EXCLUDED_HOLDER_AUTHORITIES`).
+    authorities: Vec<Key>,
 }
 
 /// Wallet dictionary compacted when it holds this many times the distinct
@@ -306,10 +509,17 @@ impl Tracker {
             live_wallets: 0,
             hours_since_count: 0,
             compact_min: COMPACT_MIN,
+            authorities: token_history::transfers::EXCLUDED_HOLDER_AUTHORITIES
+                .iter()
+                .map(|a| Key::of(a))
+                .collect(),
         }
     }
 
-    fn insert(&mut self, t: Tok) -> usize {
+    fn insert(&mut self, mut t: Tok) -> usize {
+        for a in &self.authorities {
+            t.exclude(self.wallets.id(a));
+        }
         let k = t.mint.clone();
         let i = match self.free.pop() {
             Some(i) => {
@@ -338,50 +548,131 @@ impl Tracker {
     }
 
     /// A token woken from its past (state at the end of hour `before - 1`),
-    /// its trades applied hour by hour as they are read.
-    fn wake(&mut self, h: &mut dyn History, mint: &Key, before: i64) -> Result<Option<usize>> {
+    /// its trades, transfers and burns applied hour by hour as they are
+    /// read, as the hours built applied them.
+    fn wake(
+        &mut self,
+        h: &mut dyn History,
+        side: &mut dyn Sidecars,
+        mint: &Key,
+        before: i64,
+    ) -> Result<Option<usize>> {
         let (wallets, quotes) = (&mut self.wallets, &mut self.quotes);
         let mut tok: Option<Tok> = None;
-        let found = h.past(mint, before, &mut |p| match p {
-            Past::Created {
-                created,
-                hour,
-                creator,
-            } => {
-                let creator = creator.as_ref().map_or(NONE, |c| wallets.id(c));
-                tok = Some(Tok::new(mint.clone(), created, hour, creator));
+        let text = mint.text();
+        // Next file hour whose transfers and burns are not applied yet.
+        let mut next = i64::MAX;
+        let mut err: Option<anyhow::Error> = None;
+        let mut deltas: Vec<Delta> = Vec::new();
+        let found = h.past(mint, before, &mut |p| {
+            if err.is_some() {
+                return;
             }
-            Past::Hour {
-                hour,
-                skipped,
-                trades,
-            } => {
-                let Some(t) = tok.as_mut() else { return };
-                t.skipped += skipped;
-                for x in trades {
-                    let tr = Tr {
-                        seq: (0, 0),
-                        time: x.time,
-                        side: x.side,
-                        protocol: x.protocol,
-                        quote: quotes.id(&x.quote),
-                        quote_raw: x.quote_raw,
-                        token_raw: x.token_raw,
-                        quote_decimals: x.quote_decimals,
-                        token_decimals: x.token_decimals,
-                        trader: x.trader.as_ref().map_or(NONE, |w| wallets.id(w)),
-                    };
-                    t.apply(&tr, |_, _, _| {});
+            match p {
+                Past::Created {
+                    created,
+                    hour,
+                    creator,
+                } => {
+                    let creator = creator.as_ref().map_or(NONE, |c| wallets.id(c));
+                    tok = Some(Tok::new(mint.clone(), created, hour, creator));
+                    next = hour;
                 }
-                if !trades.is_empty() {
-                    t.last_hour = hour;
+                Past::Hour {
+                    hour,
+                    skipped,
+                    trades,
+                } => {
+                    let Some(t) = tok.as_mut() else { return };
+                    if let Err(e) =
+                        idle_hours(&mut *side, &text, t, wallets, next, hour, &mut deltas)
+                    {
+                        err = Some(e);
+                        return;
+                    }
+                    next = hour + 1;
+                    t.skipped += skipped;
+                    let (tr, bu) = match side.of(hour, &text) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    };
+                    let trs: Vec<Tr> = trades
+                        .iter()
+                        .map(|x| {
+                            if let Some(p) = &x.pool {
+                                t.exclude(wallets.id(p));
+                            }
+                            Tr {
+                                seq: x.seq,
+                                time: x.time,
+                                side: x.side,
+                                protocol: x.protocol,
+                                quote: quotes.id(&x.quote),
+                                quote_raw: x.quote_raw,
+                                token_raw: x.token_raw,
+                                quote_decimals: x.quote_decimals,
+                                token_decimals: x.token_decimals,
+                                trader: x.trader.as_ref().map_or(NONE, |w| wallets.id(w)),
+                            }
+                        })
+                        .collect();
+                    deltas.clear();
+                    let (trr, bur): (Vec<_>, Vec<_>) = (tr.iter().collect(), bu.iter().collect());
+                    let dec = transfer_decimals(t, &trs);
+                    deltas_of(hour, dec, &trr, &bur, wallets, &mut deltas);
+                    run_events(t, &trs, &deltas, |_, _, _| {});
+                    if !trs.is_empty() || !deltas.is_empty() {
+                        t.last_hour = hour;
+                    }
                 }
             }
         })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if let Some(t) = tok.as_mut()
+            && found
+        {
+            idle_hours(side, &text, t, wallets, next, before, &mut deltas)?;
+        }
         match tok {
             Some(t) if found => Ok(Some(self.insert(t))),
             _ => Ok(None),
         }
+    }
+
+    /// The tracker index of `mint` in hour `hour`: tracked, woken from its
+    /// past, or [`NONE`] (no creation in the store: remembered as such).
+    fn resolve(
+        &mut self,
+        history: &mut dyn History,
+        side: &mut dyn Sidecars,
+        mint: &Key,
+        hour: i64,
+        out: &mut HourOut,
+    ) -> Result<u32> {
+        if let Some(&i) = self.by_mint.get(mint) {
+            return Ok(i as u32);
+        }
+        if let Some(seen) = self.untracked.get_mut(mint) {
+            *seen = hour;
+            return Ok(NONE);
+        }
+        let t0 = crate::compute::thread_cpu_ns();
+        let w = self.wake(history, side, mint, hour)?;
+        out.woken += 1;
+        out.woken_found += w.is_some() as u64;
+        out.wake_ns += crate::compute::thread_cpu_ns() - t0;
+        Ok(match w {
+            Some(i) => i as u32,
+            None => {
+                self.untracked.insert(mint.clone(), hour);
+                NONE
+            }
+        })
     }
 
     /// Drops the tokens created before `first` (an hour retention removed):
@@ -402,7 +693,8 @@ impl Tracker {
 
     /// Runs file hour `hour`: its creations, then its trades (pieces with
     /// their order columns filled when known). `missing(from, to)`: an
-    /// hour of `[from, to]` is missing or has a gap.
+    /// hour of `[from, to]` is missing or has a gap. Trades only (tests).
+    #[allow(dead_code)]
     pub fn hour(
         &mut self,
         hour: i64,
@@ -410,6 +702,36 @@ impl Tracker {
         creates: &[Create],
         pieces: &[Piece],
         history: &mut dyn History,
+        missing: &dyn Fn(i64, i64) -> bool,
+    ) -> Result<HourOut> {
+        self.hour_with_balances(
+            hour,
+            keys,
+            creates,
+            pieces,
+            &[],
+            &[],
+            history,
+            &mut NoSidecars,
+            missing,
+        )
+    }
+
+    /// [`Tracker::hour`] with the hour's SPL transfers and burns: positions
+    /// (holders, top 1, top 10) follow them. A token with transfers or burns
+    /// but no trade in the hour is woken too; `side` gives the past hours'
+    /// to a wake.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hour_with_balances(
+        &mut self,
+        hour: i64,
+        keys: &Keys,
+        creates: &[Create],
+        pieces: &[Piece],
+        transfers: &[TransferRow],
+        burns: &[BurnRow],
+        history: &mut dyn History,
+        side: &mut dyn Sidecars,
         missing: &dyn Fn(i64, i64) -> bool,
     ) -> Result<HourOut> {
         let mut out = HourOut {
@@ -452,26 +774,8 @@ impl Tracker {
                 let mid = run.mint as usize;
                 if mint_of[mid] == u32::MAX - 1 {
                     out.mints += 1;
-                    let mint = &keys.list[mid];
-                    mint_of[mid] = if let Some(&i) = self.by_mint.get(mint) {
-                        i as u32
-                    } else if let Some(seen) = self.untracked.get_mut(mint) {
-                        *seen = hour;
-                        NONE
-                    } else {
-                        let t0 = crate::compute::thread_cpu_ns();
-                        let w = self.wake(history, mint, hour)?;
-                        out.woken += 1;
-                        out.woken_found += w.is_some() as u64;
-                        out.wake_ns += crate::compute::thread_cpu_ns() - t0;
-                        match w {
-                            Some(i) => i as u32,
-                            None => {
-                                self.untracked.insert(mint.clone(), hour);
-                                NONE
-                            }
-                        }
-                    };
+                    let mint = keys.list[mid].clone();
+                    mint_of[mid] = self.resolve(history, side, &mint, hour, &mut out)?;
                 }
                 let ti = mint_of[mid];
                 if ti == NONE {
@@ -492,6 +796,17 @@ impl Tracker {
                         }
                         wallet_of[w as usize]
                     };
+                    // The pool's accounts are never holders.
+                    if p.extended
+                        && let Some(&pl) = p.pool.get(i)
+                        && pl != NONE
+                    {
+                        if wallet_of[pl as usize] == u32::MAX - 1 {
+                            wallet_of[pl as usize] = self.wallets.id(&keys.list[pl as usize]);
+                        }
+                        let id = wallet_of[pl as usize];
+                        self.toks[ti as usize].as_mut().unwrap().exclude(id);
+                    }
                     items.push((
                         ti,
                         Tr {
@@ -518,22 +833,77 @@ impl Tracker {
             }
         }
         out.trades = items.len() as u64;
+        // 3. The hour's transfers and burns, by token (file order within
+        // one), of tokens tracked or woken now.
+        let mut by_mint: std::collections::BTreeMap<&str, (Vec<&TransferRow>, Vec<&BurnRow>)> =
+            Default::default();
+        for t in transfers {
+            by_mint.entry(t.mint.as_str()).or_default().0.push(t);
+        }
+        for b in burns {
+            by_mint.entry(b.mint.as_str()).or_default().1.push(b);
+        }
+        let mut deltas: Vec<(u32, Delta)> = Vec::new();
+        let mut one: Vec<Delta> = Vec::new();
+        // A token without a trade yet: the decimals of its first trade of
+        // the hour ([`transfer_decimals`]).
+        let mut first_dec: FxMap<u32, (Seq, u8)> = Default::default();
+        for (ti, tr) in &items {
+            let e = first_dec.entry(*ti).or_insert((tr.seq, tr.token_decimals));
+            if tr.seq < e.0 {
+                *e = (tr.seq, tr.token_decimals);
+            }
+        }
+        for (m, (tr, bu)) in &by_mint {
+            let mk = Key::of(m);
+            let ti = match self.by_mint.get(&mk) {
+                Some(&i) => i as u32,
+                None => self.resolve(history, side, &mk, hour, &mut out)?,
+            };
+            if ti == NONE {
+                continue;
+            }
+            one.clear();
+            let tok = self.toks[ti as usize].as_ref().unwrap();
+            let dec = match first_dec.get(&ti) {
+                Some(&(_, d)) if tok.quote == NONE => d,
+                _ => tok.token_decimals,
+            };
+            deltas_of(hour, dec, tr, bu, &mut self.wallets, &mut one);
+            deltas.extend(one.iter().map(|d| (ti, *d)));
+        }
         items.sort_unstable_by_key(|(t, tr)| (*t, tr.seq));
-        // 3. Each token's trades in sequence: rows at the ages crossed,
+        // Stable: balance changes of one sequence key stay in file order.
+        deltas.sort_by_key(|(t, _)| *t);
+        // 4. Each token's events in sequence: rows at the ages crossed,
         // then its end-of-hour row.
-        let mut i = 0;
-        while i < items.len() {
-            let ti = items[i].0;
+        let (mut i, mut j) = (0, 0);
+        let mut trs: Vec<Tr> = Vec::new();
+        let mut ds: Vec<Delta> = Vec::new();
+        while i < items.len() || j < deltas.len() {
+            let ti = match (items.get(i), deltas.get(j)) {
+                (Some(a), Some(b)) => a.0.min(b.0),
+                (Some(a), None) => a.0,
+                (None, Some(b)) => b.0,
+                (None, None) => unreachable!(),
+            };
+            trs.clear();
+            ds.clear();
+            while i < items.len() && items[i].0 == ti {
+                trs.push(items[i].1);
+                i += 1;
+            }
+            while j < deltas.len() && deltas[j].0 == ti {
+                ds.push(deltas[j].1);
+                j += 1;
+            }
             let tok = self.toks[ti as usize].as_mut().unwrap();
             let miss = missing(tok.created_hour, hour);
             let mut rows: Vec<[u64; NF]> = Vec::new();
             let scratch = &mut self.scratch;
-            while i < items.len() && items[i].0 == ti {
-                tok.apply(&items[i].1, |t, first, last| {
-                    rows.push(t.row(first, last, miss, scratch));
-                });
-                i += 1;
-            }
+            run_events(tok, &trs, &ds, |t, first, last| {
+                rows.push(t.row(first, last, miss, scratch));
+            });
             rows.push(tok.row(u32::MAX, 0, miss, scratch));
             tok.last_hour = hour;
             out.toks.push(TokRows {
@@ -545,7 +915,7 @@ impl Tracker {
                 rows,
             });
         }
-        // 4. Idle tokens leave memory.
+        // 5. Idle tokens leave memory.
         let horizon = hour - self.idle_hours;
         for i in 0..self.toks.len() {
             if self.toks[i].as_ref().is_some_and(|t| t.last_hour < horizon) {
@@ -637,6 +1007,10 @@ pub struct Builder {
     pub idle_hours: i64,
     pub order_wait_ms: i64,
     pub cols_wait_ms: i64,
+    /// An hour waits this long after its end for its `burns.t2`
+    /// (`thp2-burns`); built without after (a late one rebuilds it).
+    pub burns_wait_ms: i64,
+    sidecars: DirSidecars,
 }
 
 /// What a pass did.
@@ -796,8 +1170,9 @@ fn load(
             let mut keys = d.keys()?;
             let creates = d.creates(&mut keys)?;
             let mut pieces = Vec::with_capacity(d.chunks());
+            // With the v4 columns: the trades' pools (never holders).
             for i in 0..d.chunks() {
-                pieces.push(d.piece(i, &keys)?);
+                pieces.push(d.piece_full(i, &keys)?);
             }
             (keys, creates, pieces, true)
         }
@@ -825,6 +1200,8 @@ impl Builder {
             idle_hours: 6,
             order_wait_ms: 3 * HOUR,
             cols_wait_ms: HOUR / 3,
+            burns_wait_ms: HOUR / 3,
+            sidecars: DirSidecars::new(dir),
         })
     }
 
@@ -856,6 +1233,8 @@ impl Builder {
     pub fn pass(&mut self, now_ms: i64, max: u64, log: &mut dyn FnMut(Value)) -> Result<PassStats> {
         let hours = store_hours(&self.all.store.db)?;
         let bad = bad_hours(&self.all.store.db, &hours)?;
+        // Transfers and burns files may have been written since.
+        self.sidecars.clear();
         let mut man = Manifest::read(&self.dir).unwrap_or_default();
         let (valid, rewritten) = valid_prefix_deep(&self.dir, &hours, &man);
         let mut st = PassStats {
@@ -925,6 +1304,32 @@ impl Builder {
                 // Resealed since the list: the next pass starts again.
                 break;
             }
+            // Its transfers and burns (their footers first: a file written
+            // after is seen by the next pass). A burns file not fetched yet
+            // is waited for a while; a damaged file stops the pass (never a
+            // snapshot without its rows).
+            let sidecars = file::sidecars_digest(&self.dir, h.hour);
+            let side = token_history::transfers::read_all_transfers_opt(&self.dir, h.hour)
+                .and_then(|t| {
+                    Ok((
+                        t,
+                        token_history::transfers::read_all_burns_opt(&self.dir, h.hour)?,
+                    ))
+                });
+            let (hour_transfers, hour_burns) = match side {
+                Ok((t, b)) => {
+                    if b.is_none() && now_ms < end + self.burns_wait_ms {
+                        st.waiting = Some(format!("{}: burns.t2", h.name));
+                        break;
+                    }
+                    (t.unwrap_or_default(), b.unwrap_or_default())
+                }
+                Err(e) => {
+                    st.waiting = Some(format!("{}: transfers/burns: {e:#}", h.name));
+                    log(json!({"snapshots_sidecar_error": h.name, "error": format!("{e:#}")}));
+                    break;
+                }
+            };
             // What this hour's `order.t2` is now; the file is not used if
             // it changes before the build ends.
             let order_stat0 = order_stat(&self.dir, &h.name);
@@ -948,7 +1353,17 @@ impl Builder {
                 window: READ_WINDOW,
                 reads: Default::default(),
             };
-            let out = tracker.hour(h.hour, &keys, &creates, &pieces, &mut past, &missing)?;
+            let out = tracker.hour_with_balances(
+                h.hour,
+                &keys,
+                &creates,
+                &pieces,
+                &hour_transfers,
+                &hour_burns,
+                &mut past,
+                &mut self.sidecars,
+                &missing,
+            )?;
             drop((keys, creates, pieces));
             let src = Source {
                 hour: h.hour,
@@ -985,6 +1400,7 @@ impl Builder {
                 seal: src.seal_digest(),
                 order,
                 order_stat: order_stat0,
+                sidecars,
             });
             man.write(&self.dir)?;
             if let Some((last, _)) = self.state.as_mut() {
@@ -1051,7 +1467,7 @@ pub(crate) fn valid_prefix_deep(
                     && s.seal == h.seal
                     && s.order == x.order
             });
-        if !ok {
+        if !ok || !file::sidecars_match(dir, h.hour, &x.sidecars) {
             break;
         }
         match order_check(dir, h, x) {
@@ -1152,16 +1568,437 @@ mod tests {
             t.insert(tok);
         }
         t.compact_if_needed();
-        assert_eq!(t.wallets.len(), 100);
+        // The positions' 100 wallets and the authorities every token
+        // excludes from its holders.
+        assert_eq!(t.wallets.len(), 100 + t.authorities.len());
         for tok in t.toks.iter().flatten() {
             let mut held: Vec<Key> = tok
                 .wallet_ids()
                 .map(|i| t.wallets.list[i as usize].clone())
+                .filter(|k| !t.authorities.contains(k))
                 .collect();
             held.sort();
             let mut want = w[300..].to_vec();
             want.sort();
             assert_eq!(held, want);
         }
+    }
+
+    // ---- transfers and burns -------------------------------------------------
+
+    use super::super::F;
+
+    const MINT: &str = "MintTransfersTest";
+    const H0: i64 = 100;
+
+    /// One trade: (hour, slot, line, time, side, token raw, trader).
+    type T = (i64, u64, u32, i64, u8, u64, &'static str);
+
+    fn transfer(slot: u64, time: i64, from: &str, to: &str, amount: &str) -> TransferRow {
+        TransferRow {
+            slot,
+            time_ms: time,
+            mint: MINT.into(),
+            from: from.into(),
+            to: to.into(),
+            amount: amount.into(),
+            signer: None,
+            signature: None,
+        }
+    }
+
+    fn burn(slot: u64, time: i64, owner: &str, raw: u64) -> BurnRow {
+        BurnRow {
+            slot,
+            block_time_ms: time,
+            tx_index: 0,
+            mint: MINT.into(),
+            owner: owner.into(),
+            amount_raw: raw,
+        }
+    }
+
+    /// An hour's keys, creation (when given) and one piece of `trades`.
+    fn hour_input(created: Option<i64>, trades: &[T]) -> (Keys, Vec<Create>, Vec<Piece>) {
+        let mut keys = Keys::default();
+        let mint = keys.text_id(MINT);
+        let quote = keys.text_id("Quote");
+        let creates = created
+            .map(|time| Create {
+                mint,
+                time,
+                line: 0,
+                creator: Some(keys.text_id("w1")),
+            })
+            .into_iter()
+            .collect();
+        let mut p = Piece::new(0);
+        if !trades.is_empty() {
+            p.runs.push(crate::compute::hour::Run {
+                mint,
+                n: trades.len() as u32,
+                skipped: Vec::new(),
+            });
+        }
+        for &(_, slot, line, time, side, token, trader) in trades {
+            p.time.push(time);
+            p.side.push(side);
+            p.protocol.push(0);
+            p.quote.push(quote);
+            p.quote_raw.push(1_000);
+            p.token_raw.push(token);
+            p.token_decimals.push(6);
+            p.quote_decimals.push(9);
+            p.line.push(line);
+            p.op.push(0);
+            p.trader.push(keys.text_id(trader));
+            p.slot.push(slot);
+        }
+        (keys, creates, vec![p])
+    }
+
+    /// A token's past from memory: its creation, then its trades by hour.
+    struct Mem {
+        created: i64,
+        trades: Vec<T>,
+        /// The trades' token decimals.
+        decimals: u8,
+    }
+    impl History for Mem {
+        fn past(
+            &mut self,
+            mint: &Key,
+            before: i64,
+            each: &mut dyn FnMut(Past<'_>),
+        ) -> Result<bool> {
+            if *mint != Key::of(MINT) {
+                return Ok(false);
+            }
+            each(Past::Created {
+                created: self.created,
+                hour: H0,
+                creator: Some(Key::of("w1")),
+            });
+            for hour in H0..before {
+                let trades: Vec<PastTrade> = self
+                    .trades
+                    .iter()
+                    .filter(|t| t.0 == hour)
+                    .map(|&(h, slot, line, time, side, token, trader)| PastTrade {
+                        seq: seq(h, slot, u32::MAX, u16::MAX, line, 0),
+                        time,
+                        side,
+                        protocol: 0,
+                        quote: Key::of("Quote"),
+                        quote_raw: 1_000,
+                        token_raw: token,
+                        quote_decimals: 9,
+                        token_decimals: self.decimals,
+                        trader: Some(Key::of(trader)),
+                        pool: None,
+                    })
+                    .collect();
+                if !trades.is_empty() {
+                    each(Past::Hour {
+                        hour,
+                        skipped: 0,
+                        trades: &trades,
+                    });
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    /// Transfers and burns of past hours from memory.
+    #[derive(Default)]
+    struct MemSide(std::collections::HashMap<i64, (Vec<TransferRow>, Vec<BurnRow>)>);
+    impl Sidecars for MemSide {
+        fn of(&mut self, hour: i64, mint: &str) -> Result<(Vec<TransferRow>, Vec<BurnRow>)> {
+            let (t, b) = self.0.get(&hour).cloned().unwrap_or_default();
+            Ok((
+                t.into_iter().filter(|x| x.mint == mint).collect(),
+                b.into_iter().filter(|x| x.mint == mint).collect(),
+            ))
+        }
+    }
+
+    fn mine(out: &HourOut) -> Vec<TokRows> {
+        out.toks
+            .iter()
+            .filter(|t| t.mint == Key::of(MINT))
+            .cloned()
+            .collect()
+    }
+
+    /// Three hours built one after the other (creation and trades; transfers
+    /// only, among them to a DBC authority; trades and a burn) give the
+    /// rows a tracker started at any of those hours gives, its state woken
+    /// from the past trades, transfers and burns.
+    #[test]
+    fn a_woken_token_has_the_transfers_and_burns_of_its_past() -> Result<()> {
+        let t0 = H0 * HOUR + 1_000;
+        let dbc = token_history::transfers::EXCLUDED_HOLDER_AUTHORITIES[0];
+        let trades: Vec<T> = vec![
+            (H0, 10, 1, t0 + 10_000, 0, 50_000_000, "w1"),
+            (H0, 12, 2, t0 + 70_000, 0, 20_000_000, "w2"),
+            (H0 + 2, 30, 1, (H0 + 2) * HOUR + 5_000, 1, 1_000_000, "w2"),
+        ];
+        let mut side = MemSide::default();
+        // Before the first trade: decimals assumed (6), raw 5 * 10^6.
+        let h0_transfers = vec![transfer(9, t0 + 5_000, "w1", "w3", "5")];
+        let h1_transfers = vec![
+            transfer(20, (H0 + 1) * HOUR + 1, "w1", "w4", "7.5"),
+            transfer(21, (H0 + 1) * HOUR + 2, "w2", dbc, "1"),
+        ];
+        let h2_burns = vec![burn(31, (H0 + 2) * HOUR + 6_000, "w4", 500_000)];
+        side.0.insert(H0, (h0_transfers.clone(), Vec::new()));
+        side.0.insert(H0 + 1, (h1_transfers.clone(), Vec::new()));
+        side.0.insert(H0 + 2, (Vec::new(), h2_burns.clone()));
+        let miss = |_: i64, _: i64| false;
+        let mut mem = Mem {
+            created: t0,
+            trades: trades.clone(),
+            decimals: 6,
+        };
+
+        // Hour after hour.
+        let mut a = Tracker::new(6);
+        let (k, c, p) = hour_input(Some(t0), &trades[..2]);
+        let o0 = a.hour_with_balances(
+            H0,
+            &k,
+            &c,
+            &p,
+            &h0_transfers,
+            &[],
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+        let (k, c, p) = hour_input(None, &[]);
+        let o1 = a.hour_with_balances(
+            H0 + 1,
+            &k,
+            &c,
+            &p,
+            &h1_transfers,
+            &[],
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+        let (k, c, p) = hour_input(None, &trades[2..]);
+        let o2 = a.hour_with_balances(
+            H0 + 2,
+            &k,
+            &c,
+            &p,
+            &[],
+            &h2_burns,
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+
+        let end0 = *mine(&o0)[0].rows.last().unwrap();
+        // w1 50 - 5, w2 20, w3 5 (the transfer before the first buy).
+        assert_eq!(end0[F::HOLDERS], 3);
+        assert_eq!(end0[F::TOP1], 45_000_000);
+        assert_eq!(end0[F::TOP10], 70_000_000);
+        // Age rows: the transfer at +5 s crosses no age, the buy at +70 s
+        // crosses 1 min.
+        assert_eq!(mine(&o0)[0].rows.len(), 2);
+        // Transfers only: the token has its hour's rows; the authority
+        // receiving 1 is no holder, w2's 19 are.
+        let r1 = mine(&o1);
+        assert_eq!(r1.len(), 1);
+        let end1 = *r1[0].rows.last().unwrap();
+        assert_eq!(end1[F::HOLDERS], 4);
+        assert_eq!(end1[F::TOP1], 37_500_000);
+        assert_eq!(end1[F::TOP10], 69_000_000);
+        assert_eq!(end1[F::BUYERS], 2);
+        // The burn of w4's 0.5.
+        let end2 = *mine(&o2)[0].rows.last().unwrap();
+        assert_eq!(end2[F::TOP10], 69_000_000 - 1_000_000 - 500_000);
+
+        // Woken at hour 1 (transfers only) and at hour 2.
+        for (start, want) in [(H0 + 1, &o1), (H0 + 2, &o2)] {
+            let mut b = Tracker::new(6);
+            let out = if start == H0 + 1 {
+                let (k, c, p) = hour_input(None, &[]);
+                b.hour_with_balances(
+                    start,
+                    &k,
+                    &c,
+                    &p,
+                    &h1_transfers,
+                    &[],
+                    &mut mem,
+                    &mut side,
+                    &miss,
+                )?
+            } else {
+                let (k, c, p) = hour_input(None, &trades[2..]);
+                b.hour_with_balances(
+                    start,
+                    &k,
+                    &c,
+                    &p,
+                    &[],
+                    &h2_burns,
+                    &mut mem,
+                    &mut side,
+                    &miss,
+                )?
+            };
+            assert_eq!(out.woken_found, 1);
+            assert_eq!(mine(&out), mine(want), "woken at {start}");
+        }
+        Ok(())
+    }
+
+    /// A 9-decimal token (Meteora) with a transfer before its first trade:
+    /// the transfer's amount is in the decimals of the hour's first trade,
+    /// built hour by hour and woken alike.
+    #[test]
+    fn a_transfer_before_the_first_trade_has_the_trades_decimals() -> Result<()> {
+        let t0 = H0 * HOUR + 1_000;
+        let e9 = 1_000_000_000u64;
+        let trades: Vec<T> = vec![
+            (H0, 10, 1, t0 + 10_000, 0, 50 * e9, "w1"),
+            (H0, 12, 2, t0 + 70_000, 0, 20 * e9, "w2"),
+        ];
+        let input = |created, tr: &[T]| {
+            let (k, c, mut p) = hour_input(created, tr);
+            for x in &mut p {
+                x.token_decimals.iter_mut().for_each(|d| *d = 9);
+            }
+            (k, c, p)
+        };
+        let h0_transfers = vec![transfer(9, t0 + 5_000, "w1", "w3", "5")];
+        let h1_transfers = vec![transfer(20, (H0 + 1) * HOUR + 1, "w1", "w4", "7.5")];
+        let mut side = MemSide::default();
+        side.0.insert(H0, (h0_transfers.clone(), Vec::new()));
+        side.0.insert(H0 + 1, (h1_transfers.clone(), Vec::new()));
+        let miss = |_: i64, _: i64| false;
+        let mut mem = Mem {
+            created: t0,
+            trades: trades.clone(),
+            decimals: 9,
+        };
+        let mut a = Tracker::new(6);
+        let (k, c, p) = input(Some(t0), &trades);
+        let o0 = a.hour_with_balances(
+            H0,
+            &k,
+            &c,
+            &p,
+            &h0_transfers,
+            &[],
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+        let end0 = *mine(&o0)[0].rows.last().unwrap();
+        // w1 50 - 5, w2 20, w3 5: 9 decimals, never 6.
+        assert_eq!(end0[F::HOLDERS], 3);
+        assert_eq!(end0[F::TOP1], 45 * e9);
+        assert_eq!(end0[F::TOP10], 70 * e9);
+        let (k, c, p) = input(None, &[]);
+        let o1 = a.hour_with_balances(
+            H0 + 1,
+            &k,
+            &c,
+            &p,
+            &h1_transfers,
+            &[],
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+        assert_eq!(mine(&o1)[0].rows.last().unwrap()[F::TOP1], 37_500_000_000);
+        // Woken at hour 1: hour 0 replayed with the same decimals.
+        let mut b = Tracker::new(6);
+        let (k, c, p) = input(None, &[]);
+        let w = b.hour_with_balances(
+            H0 + 1,
+            &k,
+            &c,
+            &p,
+            &h1_transfers,
+            &[],
+            &mut mem,
+            &mut side,
+            &miss,
+        )?;
+        assert_eq!(w.woken_found, 1);
+        assert_eq!(mine(&w), mine(&o1));
+        Ok(())
+    }
+
+    /// The sidecar cache holds at most [`SIDECAR_CACHE_MAX_FILES`] files
+    /// open, whatever the hours read.
+    #[test]
+    fn the_sidecar_cache_caps_open_files() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let n = SIDECAR_CACHE_MAX_FILES as i64;
+        for h in 0..n {
+            token_history::transfers::write_transfers_file(
+                &token_history::transfers::transfers_path(d.path(), H0 + h),
+                vec![transfer(1, 1, "w1", "w2", "1")],
+                1,
+            )?;
+            token_history::transfers::write_burns_file(
+                &token_history::transfers::burns_path(d.path(), H0 + h),
+                0,
+                1,
+                Vec::new(),
+                1,
+            )?;
+        }
+        let mut c = DirSidecars::new(d.path());
+        for h in 0..n {
+            let (t, _) = c.of(H0 + h, MINT)?;
+            assert_eq!(t.len(), 1);
+            assert!(c.open_files() <= SIDECAR_CACHE_MAX_FILES);
+        }
+        assert_eq!(c.open_files(), SIDECAR_CACHE_MAX_FILES);
+        // Hours without files hold none.
+        c.of(H0 + 10 * n, MINT)?;
+        assert_eq!(c.open_files(), SIDECAR_CACHE_MAX_FILES);
+        c.clear();
+        assert_eq!(c.open_files(), 0);
+        Ok(())
+    }
+
+    /// A balance change crosses the ages its time passes, as a trade does,
+    /// and changes positions only.
+    #[test]
+    fn a_balance_change_crosses_ages_and_moves_positions_only() {
+        let mut tok = Tok::new(Key::of(MINT), 0, 0, NONE);
+        assert_eq!(
+            tok.token_decimals,
+            super::super::state::DEFAULT_TOKEN_DECIMALS
+        );
+        let mut crossed = Vec::new();
+        let d = |time, wallet, delta| Delta {
+            seq: (0, 0),
+            time,
+            wallet,
+            delta,
+        };
+        tok.apply_delta(&d(30_000, 1, 10), |_, a, b| crossed.push((a, b)));
+        assert!(crossed.is_empty());
+        tok.apply_delta(&d(61_000, 2, 5), |_, a, b| crossed.push((a, b)));
+        assert_eq!(crossed, vec![(0, 0)]);
+        tok.apply_delta(&d(62_000, 1, -4), |_, _, _| {});
+        // Unknown wallet or zero: nothing.
+        tok.apply_delta(&d(63_000, NONE, 9), |_, _, _| {});
+        tok.apply_delta(&d(63_000, 3, 0), |_, _, _| {});
+        tok.exclude(2);
+        let r = tok.row(u32::MAX, 0, false, &mut Vec::new());
+        assert_eq!((r[F::HOLDERS], r[F::TOP1], r[F::TOP10]), (1, 6, 6));
+        assert_eq!((r[F::BUYS], r[F::BUYERS], r[F::LAST_AGE]), (0, 0, 0));
     }
 }

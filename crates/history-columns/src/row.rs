@@ -480,11 +480,7 @@ impl<'a> Row<'a> {
         if as_str(self.get(ACTION)) == Some("distributeFees") {
             return self.fee_ctx();
         }
-        let protocol = match as_str(self.get(POOL)) {
-            Some("pump") => 0u8,
-            Some("pump-amm") => 1,
-            _ => return None,
-        };
+        let protocol = as_str(self.get(POOL)).and_then(token_history::pumpapi::protocol_code)?;
         let (Some(mint), Some(ts), Some(slot), Some(quote)) = (
             as_str(self.get(MINT)),
             as_i64(self.get(TIMESTAMP)),
@@ -504,8 +500,8 @@ impl<'a> Row<'a> {
         ) else {
             return None;
         };
-        let pool_id =
-            as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 { "pump" } else { "pump-amm" });
+        let pool_id = as_str(self.get(POOL_ID))
+            .unwrap_or_else(|| token_history::pumpapi::protocol_provider_name(protocol));
         Some(RowCtx {
             mint,
             pool_id,
@@ -536,11 +532,7 @@ impl<'a> Row<'a> {
     /// (exact, the mint's own decimals being unknown). `mint` is empty when
     /// the row names no token (creator fees collected from a creator vault).
     fn fee_ctx(&self) -> Option<RowCtx<'_>> {
-        let protocol = match as_str(self.get(POOL)) {
-            Some("pump") => 0u8,
-            Some("pump-amm") => 1,
-            _ => return None,
-        };
+        let protocol = as_str(self.get(POOL)).and_then(token_history::pumpapi::protocol_code)?;
         let (Some(ts), Some(slot), Some(quote)) = (
             as_i64(self.get(TIMESTAMP)),
             as_i64(self.get(BLOCK)),
@@ -561,11 +553,8 @@ impl<'a> Row<'a> {
             });
         Some(RowCtx {
             mint: as_str(self.get(MINT)).unwrap_or(""),
-            pool_id: as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 {
-                "pump"
-            } else {
-                "pump-amm"
-            }),
+            pool_id: as_str(self.get(POOL_ID))
+                .unwrap_or_else(|| token_history::pumpapi::protocol_provider_name(protocol)),
             protocol,
             quote,
             decimals: as_u64(self.get(DECIMALS))

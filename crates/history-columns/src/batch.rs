@@ -840,10 +840,13 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
         }
         let pool = entries[i].pool();
         // A fee distribution leaves the pool's reserves as they were: the
-        // next trade is checked against the trade before it.
-        if entries[i..j]
-            .iter()
-            .all(|e| e.has_market() && e.event() >= mf::EVENT_FEE_HOLDERS)
+        // next trade is checked against the trade before it. Protocols outside
+        // pump.fun / PumpSwap (e.g. Meteora) have no verified reserve-chain
+        // equation yet, so they stay unchecked.
+        if entries[i].protocol() > 1
+            || entries[i..j]
+                .iter()
+                .all(|e| e.has_market() && e.event() >= mf::EVENT_FEE_HOLDERS)
         {
             for e in &mut entries[i..j] {
                 e.add_flags(mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED);

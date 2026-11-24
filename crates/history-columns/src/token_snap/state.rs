@@ -22,6 +22,21 @@ pub(crate) struct Tr {
     pub trader: u32,
 }
 
+/// A balance change of one wallet outside the token's trades: an SPL
+/// transfer (`delta` < 0 sender, > 0 receiver) or a burn (< 0), raw units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Delta {
+    pub seq: Seq,
+    pub time: i64,
+    /// Wallet (tracker id).
+    pub wallet: u32,
+    pub delta: i64,
+}
+
+/// Decimals assumed for a token before its first trade gives them (pump.fun
+/// and Meteora DBC mints have 6): its transfers before its first buy.
+pub(crate) const DEFAULT_TOKEN_DECIMALS: u8 = 6;
+
 /// A wallet's net position from its trades in one token: tokens bought
 /// minus sold (raw, every quote) times 4, plus 1 when it bought in the
 /// token's quote and 2 when it sold in it. Two `u32` (not an `i64`): a
@@ -139,6 +154,10 @@ pub(crate) struct Tok {
     /// A position went past 2^61 (never seen; clamped).
     pub overflow: bool,
     holds: FxMap<u32, Hold>,
+    /// Wallets (tracker ids) never counted as holders: protocol authorities
+    /// and the token's pools. Their positions are kept (buyers, sellers and
+    /// creator figures count them), [`Tok::row`] leaves them out.
+    excluded: Vec<u32>,
 }
 
 /// `Some(age)` as a row stores it: 0 none, else zigzag + 1.
@@ -155,7 +174,7 @@ impl Tok {
             creator,
             quote: NONE,
             quote_decimals: 0,
-            token_decimals: 0,
+            token_decimals: DEFAULT_TOKEN_DECIMALS,
             eff: i64::MIN,
             next: 0,
             last_hour: created_hour,
@@ -182,6 +201,14 @@ impl Tok {
             skipped: 0,
             overflow: false,
             holds: FxMap::with_hasher(BuildHasherDefault::<Fx>::default()),
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Never counts wallet `id` as a holder (see `excluded`).
+    pub fn exclude(&mut self, id: u32) {
+        if id != NONE && !self.excluded.contains(&id) {
+            self.excluded.push(id);
         }
     }
 
@@ -192,11 +219,17 @@ impl Tok {
         for (k, v) in old {
             self.holds.insert(f(k), v);
         }
+        for id in &mut self.excluded {
+            *id = f(*id);
+        }
     }
 
-    /// Ids of the wallets with a position.
+    /// Ids of the wallets with a position, then of the wallets excluded.
     pub fn wallet_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.holds.keys().copied()
+        self.holds
+            .keys()
+            .copied()
+            .chain(self.excluded.iter().copied())
     }
 
     /// Wallets with a position (memory).
@@ -205,6 +238,7 @@ impl Tok {
     }
     pub fn bytes(&self) -> u64 {
         crate::compute::eval::table_bytes(self.holds.capacity(), 12)
+            + crate::compute::eval::vec_bytes(&self.excluded)
             + std::mem::size_of::<Tok>() as u64
     }
 
@@ -263,7 +297,9 @@ impl Tok {
                 }
             }
         }
-        if t.protocol == 1 {
+        // Post-curve AMM pools: 1 PumpSwap, 3 Meteora DAMM v2;
+        // bonding curves: 0 Pump.fun, 2 Meteora DBC.
+        if matches!(t.protocol, 1 | 3) {
             if self.migrated.is_none() {
                 self.migrated = Some(eff);
                 self.curve_end = self.last_curve;
@@ -297,12 +333,46 @@ impl Tok {
         }
     }
 
+    /// Applies a balance change outside the trades ([`Delta`]): positions
+    /// only (no trade count, price or buyer). Ages crossed are given to
+    /// `crossed` first, as [`Tok::apply`] does.
+    pub fn apply_delta(&mut self, d: &Delta, mut crossed: impl FnMut(&Tok, u32, u32)) {
+        if d.wallet == NONE || d.delta == 0 {
+            return;
+        }
+        let eff = self.eff.max(d.time);
+        if let Some(last) = ages_crossed(eff - self.created)
+            && last >= self.next
+        {
+            crossed(self, self.next, last);
+            self.next = last + 1;
+        }
+        self.eff = eff;
+        let h = self.holds.entry(d.wallet).or_default();
+        let net = h
+            .net()
+            .checked_add(d.delta)
+            .filter(|n| n.abs() <= NET_MAX)
+            .unwrap_or_else(|| {
+                self.overflow = true;
+                if d.delta >= 0 { NET_MAX } else { -NET_MAX }
+            });
+        h.set(net << 2 | h.seen() as i64);
+    }
+
     /// The row of the current state: `first..=last` ages (`first` =
     /// `u32::MAX`: the end of an hour). `missing`: an hour of the token's
     /// life is not covered.
     pub fn row(&self, first: u32, last: u32, missing: bool, scratch: &mut Vec<i64>) -> [u64; NF] {
         scratch.clear();
-        scratch.extend(self.holds.values().map(|h| h.net()).filter(|&n| n > 0));
+        let excluded = &self.excluded;
+        scratch.extend(
+            self.holds
+                .iter()
+                .filter(|(k, _)| !excluded.contains(k))
+                .map(|(_, h)| h.net())
+                .filter(|&n| n > 0),
+        );
         let holders = scratch.len() as u64;
         let (top1, top10) = top(scratch);
         let mut r = [0u64; NF];
@@ -389,5 +459,31 @@ mod tests {
         assert_eq!(top(&mut []), (0, 0));
         let mut v = vec![3, 1];
         assert_eq!(top(&mut v), (3, 4));
+    }
+
+    /// Meteora DBC (2) trades are curve trades; the first DAMM v2 (3)
+    /// trade migrates the token, its curve ending at the last DBC trade.
+    #[test]
+    fn meteora_damm_v2_trades_migrate() {
+        let mut tok = Tok::new(Key::Text("m".into()), 0, 0, NONE);
+        let tr = |time, protocol| Tr {
+            seq: (0, 0),
+            time,
+            side: 0,
+            protocol,
+            quote: 0,
+            quote_raw: 1,
+            token_raw: 1,
+            quote_decimals: 9,
+            token_decimals: 6,
+            trader: 1,
+        };
+        tok.apply(&tr(10, 2), |_, _, _| {});
+        tok.apply(&tr(20, 2), |_, _, _| {});
+        assert_eq!((tok.migrated, tok.last_curve), (None, Some(20)));
+        tok.apply(&tr(30, 3), |_, _, _| {});
+        tok.apply(&tr(40, 3), |_, _, _| {});
+        assert_eq!((tok.migrated, tok.curve_end), (Some(30), Some(20)));
+        assert_eq!(tok.last_curve, Some(20));
     }
 }

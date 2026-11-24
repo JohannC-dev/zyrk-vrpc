@@ -237,7 +237,7 @@ fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
         skipped = 1;
     }
     let protocol = match row.get("pool").and_then(Value::as_str) {
-        Some(p @ ("pump" | "pump-amm")) => p,
+        Some(p) if crate::pumpapi::is_supported_pool(Some(p)) => p,
         _ => return Err(skipped + n),
     };
     let (Some(ops), Some(mint), Some(ts), Some(slot), Some(quote)) = (
@@ -567,5 +567,67 @@ mod tests {
             raw_units(&serde_json::from_str("2e3").unwrap(), 2),
             Some(200_000)
         );
+    }
+
+    #[test]
+    fn meteora_dbc_and_damm_v2_rows_normalize() {
+        let dbc = serde_json::json!({
+            "action": "buy",
+            "pool": "meteora-launchpad",
+            "poolId": "Hu5EfJ8xs8CDP7mSw8YDT3gk29HxNVYqTBxc2bLFAoYn",
+            "mint": "GtxT5esWhime2CYTw2WsLhAJ2ryuWgARbwew52hKn7Pi",
+            "quoteMint": SOL_MINT,
+            "txSigner": "7uEzQ6hP81BAM1xHP4kGQrkDMXwgdLxNcsNF2xJnctPy",
+            "tokensInPool": 930_948_481.459_125_f64,
+            "quoteInPool": 58.616_288_209_f64,
+            "poolFeeRate": 0.0025,
+            "solRouteFeeRate": 0.0025,
+            "decimals": 6,
+            "block": 472_733_902,
+            "timestamp": 1_795_392_010_552_i64,
+            "breakdown": [{
+                "action": "buy",
+                "trader": "7uEzQ6hP81BAM1xHP4kGQrkDMXwgdLxNcsNF2xJnctPy",
+                "tokenAmount": 673_799.801_589_f64,
+                "quoteAmount": 1.414_285_144_f64
+            }]
+        });
+        let damm = serde_json::json!({
+            "action": "sell",
+            "pool": "meteora-damm-v2",
+            "poolId": "GBL1kRWhBHR9TF6TnRdQ7hV4TQbgUA7Np8BbmZ91HamK",
+            "mint": "GtxT5esWhime2CYTw2WsLhAJ2ryuWgARbwew52hKn7Pi",
+            "quoteMint": SOL_MINT,
+            "txSigner": "5AfCgunPhhDFNktZxAEF9kbFyzqBThKJsWjYmQC9yWp4",
+            "tokensInPool": 26_481_546.274_453_f64,
+            "quoteInPool": 68.852_019_999_f64,
+            "poolFeeRate": 0.001,
+            "solRouteFeeRate": 0.001,
+            "decimals": 6,
+            "block": 472_734_456,
+            "timestamp": 1_795_392_131_168_i64,
+            "breakdown": [{
+                "action": "sell",
+                "trader": "5AfCgunPhhDFNktZxAEF9kbFyzqBThKJsWjYmQC9yWp4",
+                "tokenAmount": 1_000.0,
+                "quoteAmount": 0.5
+            }]
+        });
+        let mut out = Vec::new();
+        assert_eq!(row_ops(&dbc, &mut out).skipped_ops, 0);
+        assert_eq!(row_ops(&damm, &mut out).skipped_ops, 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].protocol, "meteora-launchpad");
+        assert_eq!(out[0].side, Side::Buy);
+        assert_eq!(out[0].token_raw, 673_799_801_589);
+        assert_eq!(out[0].quote_raw, 1_414_285_144);
+        assert_eq!(out[1].protocol, "meteora-damm-v2");
+        assert_eq!(out[1].side, Side::Sell);
+        assert_eq!(out[1].token_raw, 1_000_000_000);
+        assert_eq!(out[1].quote_raw, 500_000_000);
+        let item0 = crate::serve::query::operation(&out[0], 1, 1, "live");
+        let item1 = crate::serve::query::operation(&out[1], 1, 2, "live");
+        assert_eq!(item0["protocol"], "meteora-dbc");
+        assert_eq!(item1["protocol"], "meteora-damm-v2");
     }
 }
