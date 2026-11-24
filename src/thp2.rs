@@ -415,6 +415,13 @@ pub fn delete_token_rows(
 pub fn migrate_index(db: &Connection) -> Result<()> {
     migrate_version(db)?;
     crate::hour_bounds::ensure_columns(db)?;
+    let reset = crate::hour_bounds::reset_stale_norm_skips(db)?;
+    if reset > 0 {
+        eprintln!(
+            "{}",
+            serde_json::json!({"norm_skips_reset": reset, "rules": crate::hour_bounds::NORM_SKIPS_RULES})
+        );
+    }
     ensure_content_hash(db)
 }
 

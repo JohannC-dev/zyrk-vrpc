@@ -30,6 +30,8 @@ const EVENT: u16 = 1 << 6;
 const KEY: u16 = 1 << 7;
 const SOL: u16 = 1 << 8;
 const USDC: u16 = 1 << 9;
+/// `ops::pool_event_op`: an operation never counted as rejected.
+const POOL_EVENT_OP: u16 = 1 << 10;
 const NONE: u32 = u32::MAX;
 
 /// What the rows of one frame need of its words: what each text is, and its
@@ -58,6 +60,9 @@ impl Memo {
             };
             if mf::event_kind(s).is_some() {
                 c |= EVENT;
+            }
+            if token_history::serve::ops::pool_event_op(Some(s)) {
+                c |= POOL_EVENT_OP;
             }
             if s == key {
                 c |= KEY;
@@ -494,7 +499,13 @@ fn normalize(
     ops.clear();
     let n = elements.len();
     let Some(ctx) = ctx(f, w, m, j, ts, n) else {
-        return Ok((None, n));
+        let rejected = elements
+            .filter(|&e| match f.element(e) {
+                Val::Obj(k) => m.class(f.op(k, 0)) & POOL_EVENT_OP == 0,
+                _ => true,
+            })
+            .count();
+        return Ok((None, rejected));
     };
     let qpu = f.get(row::QUOTE_PRICE_USD, j);
     let qpu = f.dec(qpu, w)?.is_some_and(|x| x.0 > 0).then_some(qpu);
@@ -504,11 +515,12 @@ fn normalize(
             skipped += 1;
             continue;
         };
-        let side = match m.class(f.op(k, 0)) & (BUY | SELL) {
+        let class = m.class(f.op(k, 0));
+        let side = match class & (BUY | SELL) {
             BUY => 0,
             SELL => 1,
             _ => {
-                skipped += 1;
+                skipped += usize::from(class & POOL_EVENT_OP == 0);
                 continue;
             }
         };

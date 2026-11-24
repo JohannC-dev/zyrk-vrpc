@@ -88,7 +88,10 @@ const PAGE: usize = 4096;
 /// and `CHAIN_BREAK` no longer flags multi-operation rows of inverted
 /// PumpSwap pools, their sells of either instruction, kept buybacks, nor
 /// reserves the provider rounded as 64-bit floats (`batch::chain`).
-pub const RULES: u32 = 3;
+/// 4: liquidity operations (`add`, `remove`) and the other pool-event
+/// operations are no longer rejected operations (`ops::pool_event_op`):
+/// their times leave the runs' rejected times.
+pub const RULES: u32 = 4;
 const HOUR_MS: i64 = 3_600_000;
 const FOOTER: usize =
     4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4 + 4;

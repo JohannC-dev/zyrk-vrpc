@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use token_history::packed2::{Item, MapKey, Spec};
+use token_history::serve::ops::pool_event_op;
 
 /// A scalar of a row. Numbers keep their spelling: `Dec` for a plain decimal
 /// of a sealed block, `Num` for any other spelling (and every journal number).
@@ -411,7 +412,13 @@ impl<'a> Row<'a> {
     pub fn ops<'r>(&'r self, out: &mut Vec<NormOp<'r>>) -> (Option<RowCtx<'r>>, u64) {
         let mut skipped = 0u64;
         let ops = self.ops.as_ref();
-        let n = ops.map_or(0, |v| v.len()) as u64;
+        let n = ops.map_or(0, |v| {
+            v.iter()
+                .filter(|op| {
+                    !pool_event_op(op.as_ref().and_then(|o| as_str(o[OP_ACTION].as_ref())))
+                })
+                .count()
+        }) as u64;
         if as_str(self.get(ACTION)) == Some("create")
             && n == 0
             && self
@@ -436,8 +443,8 @@ impl<'a> Row<'a> {
             let side = match as_str(field(OP_ACTION)) {
                 Some("buy") => 0,
                 Some("sell") => 1,
-                _ => {
-                    skipped += 1;
+                a => {
+                    skipped += u64::from(!pool_event_op(a));
                     continue;
                 }
             };

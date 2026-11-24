@@ -63,7 +63,8 @@ fn hour_rows(hour: i64, lines: u64) -> Vec<Value> {
                 1 => vec![("sell", &bot, "300", "0.125")],
                 // Not exact at 6 decimals: rejected.
                 2 => vec![("buy", &alice, "1.0000001", "0.1")],
-                // Not a trade: rejected for the token, ignored for the wallet.
+                // Not a trade (a pool event): rejected neither for the token
+                // nor for the wallet.
                 3 => vec![("add", &bot, "1", "1")],
                 _ => vec![("buy", &bob, "5", "0.000000001")],
             }
@@ -422,6 +423,101 @@ fn gaps_and_rejected_operations_mark_their_hour_incomplete() -> Result<()> {
     )
     .unwrap_err();
     assert_eq!(e.code, "partial_coverage");
+    Ok(())
+}
+
+/// Liquidity operations (`add`, `remove`, the rows of PumpSwap deposits and
+/// withdrawals, or an operation of a trade row) are pool events, not
+/// rejected operations: a token with them keeps its hours complete, through
+/// every reader path (`query::page`, the fast scan, `Row::ops` with events),
+/// and the hour's `norm_skips` does not count them. A garbled buy still is.
+#[test]
+fn liquidity_operations_are_not_rejected() -> Result<()> {
+    let (lp, alice) = (bot(), alice());
+    let (clean, garbled) = (mint(7), mint(8));
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + 2 {
+        let ts = |i: i64| h * H + i * MIN + 500;
+        let line = |i: u64| (h - H0) as u64 * 100 + i;
+        let mut rows = vec![
+            trade(&clean, ts(1), line(1), &[("buy", &alice, "10", "0.5")]),
+            trade(&clean, ts(2), line(2), &[("add", &lp, "1000", "2.5")]),
+            trade(&clean, ts(3), line(3), &[("remove", &lp, "900", "2")]),
+            // A buy and a deposit in one transaction, one row.
+            trade(
+                &clean,
+                ts(4),
+                line(4),
+                &[("buy", &alice, "3", "0.25"), ("add", &lp, "5", "1")],
+            ),
+            trade(&clean, ts(5), line(5), &[("sell", &alice, "4", "0.125")]),
+            trade(&garbled, ts(6), line(6), &[("buy", &alice, "2", "0.1")]),
+            // Not exact at 6 decimals: rejected.
+            trade(
+                &garbled,
+                ts(7),
+                line(7),
+                &[("buy", &alice, "1.0000001", "0.1")],
+            ),
+        ];
+        // A pool row on an unknown pool: its trades rejected, its liquidity
+        // operation not.
+        let mut r = trade(&garbled, ts(8), line(8), &[("remove", &lp, "1", "1")]);
+        r["pool"] = "raydium".into();
+        rows.push(r);
+        hours.insert(h, rows);
+    }
+    let built = build(&hours, 3, 64)?;
+    let dir = built.dir.path();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let (since, until) = (H0 * H, (H0 + 2) * H);
+    for (m, skipped) in [(&clean, 0u64), (&garbled, 2)] {
+        let scope = Scope::Token(m.clone());
+        let expected = paged(
+            dir,
+            None,
+            &scope,
+            SideFilter::Any,
+            since,
+            until,
+            true,
+            1000,
+            false,
+        );
+        let got = columns(
+            &reader,
+            request(&scope, SideFilter::Any, since, until, true, false),
+        );
+        assert_eq!(got, expected, "{m}");
+        let Outcome::Trades { trades, skipped: s } = got else {
+            panic!("{m}: {got:?}");
+        };
+        assert_eq!(s, skipped, "{m}");
+        assert_eq!(trades.len(), if *m == clean { 6 } else { 2 }, "{m}");
+        for events in [false, true] {
+            let mut r = request(&scope, SideFilter::Any, since, until, true, false);
+            r.with_events = events;
+            let bs = batches(&reader, r).unwrap();
+            assert_eq!(bs.len(), 2);
+            for b in &bs {
+                assert_eq!(u64::from(b.skipped), skipped / 2, "{m} events={events}");
+                assert_eq!(b.complete, skipped == 0, "{m} events={events}");
+            }
+        }
+    }
+    // The hours' `norm_skips` (`hour_bounds`, as the collector fills them):
+    // only the garbled buy.
+    use token_history::hour_bounds::{Fill, fill_hour};
+    drop(reader);
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    token_history::thp2::migrate_index(&db)?;
+    let mut store = Store::open(dir)?;
+    for h in H0..H0 + 2 {
+        match fill_hour(&mut store, &db, h)? {
+            Fill::Written(s) => assert_eq!(s.norm_skips, Some(1), "hour {h}"),
+            other => panic!("hour {h}: {other:?}"),
+        }
+    }
     Ok(())
 }
 

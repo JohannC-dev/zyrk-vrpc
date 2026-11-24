@@ -137,7 +137,11 @@ La ligne `hours` porte donc, pour son fichier :
 - `norm_skips` : les opérations rejetées par un replay de tous les tokens
   (le `normalizationSkipped` de cette préparation, même règle que
   `Scan::row` : 1 par ligne sans `timestamp` ni ligne fournisseur, sinon les
-  rejets de `ops::row_ops`).
+  rejets de `ops::row_ops`). Les opérations de liquidité (`add`, `remove`,
+  et `migrate`, `createPool`) ne sont jamais des rejets
+  (`ops::pool_event_op`, règle 2 dans `meta.norm_skips_rules` ; les comptes
+  d'une règle plus ancienne sont remis à NULL une fois par `migrate_index`,
+  puis recomptés par le remplissage).
 
 NULL veut dire « inconnu » : l'heure est lue comme avant. Calcul : pendant
 la passe 1 du scellement (`seal_hour`), sur la ligne telle qu'elle sera

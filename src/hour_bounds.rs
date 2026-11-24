@@ -63,6 +63,48 @@ pub fn ensure_columns(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Version of the rule `norm_skips` is counted with, in `meta`
+/// (`norm_skips_rules`). 2: liquidity operations (`add`, `remove`) and the
+/// other pool-event operations are no longer rejected
+/// (`ops::pool_event_op`); before, every hour with one counted it.
+pub const NORM_SKIPS_RULES: &str = "2";
+
+/// Makes the counts written by an older rule unknown again, once (one short
+/// transaction, idempotent; called by `migrate_index`, before any seal of
+/// this binary): `norm_skips` NULL where it is above 0 (a count of 0 stays
+/// 0: the rule only rejects less), `ts_min`/`ts_max` kept (same rows). The
+/// collector's fill ([`pending`], [`fill_hour`]) then counts them again,
+/// newest first; meanwhile a replay reads those neighbours as for an hour
+/// never filled. Returns the hours reset.
+pub fn reset_stale_norm_skips(db: &Connection) -> Result<usize> {
+    if !has_columns(db)? {
+        return Ok(0);
+    }
+    let rules = |db: &Connection| -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT value FROM meta WHERE key='norm_skips_rules'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    if rules(db)?.as_deref() == Some(NORM_SKIPS_RULES) {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if rules(&tx)?.as_deref() == Some(NORM_SKIPS_RULES) {
+        return Ok(0);
+    }
+    let n = tx.execute("UPDATE hours SET norm_skips=NULL WHERE norm_skips>0", [])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key,value) VALUES('norm_skips_rules',?1)",
+        [NORM_SKIPS_RULES],
+    )?;
+    tx.commit()?;
+    Ok(n)
+}
+
 /// The index has the columns (all of them).
 pub fn has_columns(db: &Connection) -> Result<bool> {
     let n: i64 = db.query_row(
@@ -385,5 +427,32 @@ mod tests {
         assert!(!s.none_in((0, 11)));
         assert!(s.none_in((0, 10)));
         assert!(!HourStats::default().none_in((0, 1)));
+    }
+
+    /// Counts above 0 of an older rule become unknown once (refilled by the
+    /// collector), 0 and NULL stay; the bounds are kept.
+    #[test]
+    fn stale_norm_skips_are_reset_once() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE hours(hour INTEGER PRIMARY KEY, ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER);
+             INSERT INTO hours VALUES(1,10,20,0),(2,30,40,144),(3,NULL,NULL,NULL);",
+        )?;
+        assert_eq!(reset_stale_norm_skips(&db)?, 1);
+        let rows: Vec<(i64, Option<i64>, Option<i64>)> = db
+            .prepare("SELECT hour,ts_min,norm_skips FROM hours ORDER BY hour")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            [(1, Some(10), Some(0)), (2, Some(30), None), (3, None, None)]
+        );
+        assert_eq!(pending(&db)?, [3, 2]);
+        // Filled again by the new rule: never reset a second time.
+        db.execute("UPDATE hours SET norm_skips=1 WHERE hour=2", [])?;
+        assert_eq!(reset_stale_norm_skips(&db)?, 0);
+        assert_eq!(pending(&db)?, [3]);
+        Ok(())
     }
 }
