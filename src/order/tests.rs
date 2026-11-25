@@ -174,6 +174,13 @@ fn pumpswap_events_read_both_pool_orientations() {
     let (_, proto, pool, _, _, trades) =
         event_keys(&pump_decode::Program::PumpFun, "TradeEvent", &tf).unwrap();
     assert_eq!((proto, pool, trades[0].quotes.clone()), (0, k(7), vec![3]));
+    // With its fees: the amount in the curve, then what the buyer paid (the
+    // provider's since 2026-11-21).
+    let tf = json!({"mint": addr(7), "user": addr(1), "is_buy": false, "token_amount": 5u64,
+        "sol_amount": 1_000_000_000u64, "fee": 9_500_000u64, "creator_fee": 3_000_000u64});
+    let (_, _, _, _, _, trades) =
+        event_keys(&pump_decode::Program::PumpFun, "TradeEvent", &tf).unwrap();
+    assert_eq!(trades[0].quotes, vec![1_000_000_000, 987_500_000]);
 }
 
 #[test]

@@ -403,6 +403,8 @@ export interface HourBatch {
   readonly quoteMint: Uint32Array;
 
   // Amounts: raw integers (exact) and with decimals applied (convenient).
+  // What the trader really paid (buy) or received (sell), fees included
+  // (since 2026-11-21 14:44:57 UTC from the provider; older rows converted).
   readonly tokenRaw: BigUint64Array;
   readonly tokenDecimals: Uint8Array;
   readonly quoteRaw: BigUint64Array;
@@ -527,10 +529,11 @@ export const MarketFlag = {
   feeWithoutToken: 256,
   /**
    * PumpSwap pool inverted on-chain (token is the on-chain quote): fees are
-   * taken in tokens. The reserve is the provider's, which leaves out the
-   * token fee of the row's last trade: a buy of X leaves
-   * `ceil(X * 25 / 10000)` more tokens in the pool, and the trader receives
-   * 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
+   * taken in tokens. A buy's `tokenRaw` is what the buyer got, the token fee
+   * taken off (the one amount rule; rows before 2026-11-21 14:44:57 UTC
+   * converted). The reserve is the provider's, which leaves out the token
+   * fee of the row's last trade: a buy of X out of the pool leaves
+   * `ceil(X * 25 / 10000)` more tokens in it. `chainBreak` accounts for it.
    */
   invertedPool: 512,
   /** `virtualTokenReserve` is set (a negative provider value is not). */
@@ -553,9 +556,11 @@ export const MarketFlag = {
    * 10 000`, rounded up, + 2, plus the row's own fees but its last trade's
    * on a multi-operation row; none on inverted pools, whose SOL side takes no
    * fee). Pump.fun: `quoteReserve` differs from the
-   * previous row's plus this row's quote flow. Quote flow: buys and
-   * liquidity added count `+quoteRaw`, sells and liquidity removed
-   * `−quoteRaw`.
+   * previous row's plus this row's quote flow by more than 2 raw units a
+   * trade. Quote flow: buys and liquidity added count `+quoteRaw`, sells and
+   * liquidity removed `−quoteRaw`, each trade read both as `quoteRaw` (what
+   * the trader really paid or got) and as the amount before the pool's fee
+   * (what moved the pool): a row breaks when no reading fits.
    */
   quoteChainBreak: 4096,
   /**

@@ -425,8 +425,119 @@ pub fn rejected_ops(row: &Value) -> u64 {
     }
 }
 
-/// Normalizes provider operations, including hours whose signature sidecar expired.
+/// Normalizes provider operations, including hours whose signature sidecar
+/// expired, their amounts under the one real-amount rule
+/// ([`super::amounts`]: rows sent before the provider's switch converted).
 pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
+    let start = out.len();
+    let o = row_ops_provider(row, out);
+    if let Some(first) = out.get(start)
+        && super::amounts::legacy(first.ts_ms)
+    {
+        real_amounts(row, &mut out[start..]);
+    }
+    o
+}
+
+/// The [`super::amounts::Legacy`] facts of a row (`protocol` its code).
+pub fn legacy_facts(row: &Value, protocol: u8, dec_t: u8, dec_q: u8) -> super::amounts::Legacy {
+    let bps = row
+        .get("poolFeeRate")
+        .and_then(dec)
+        .and_then(|(n, s)| super::amounts::fee_bps(n, s));
+    let inverted = protocol == 1
+        && row.get("virtualTokensInPool").is_some()
+        && row.get("virtualQuoteInPool").is_none();
+    let raw = |k: &str, d: u8| row.get(k).and_then(|v| raw_units(v, d));
+    let vq = row
+        .get("virtualQuoteInPool")
+        .and_then(|v| signed_raw_units(v, dec_q));
+    super::amounts::Legacy {
+        protocol,
+        pool_fee_bps: bps,
+        inverted,
+        reserves: legacy_reserves(raw("tokensInPool", dec_t), raw("quoteInPool", dec_q), vq),
+    }
+}
+
+/// PumpSwap reserves for [`super::amounts::convert`]: token reserve, quote
+/// reserve plus virtual quote reserve.
+pub fn legacy_reserves(
+    token: Option<i64>,
+    quote: Option<i64>,
+    virtual_quote: Option<i64>,
+) -> Option<(f64, f64)> {
+    Some((
+        token? as f64,
+        (i128::from(quote?) + i128::from(virtual_quote.unwrap_or(0))) as f64,
+    ))
+}
+
+/// [`super::amounts::convert`] of the operations of one old-rule row, its
+/// USD value recomputed from the converted quote amount.
+fn real_amounts(row: &Value, ops: &mut [Op]) {
+    use super::amounts::{Amounts, MAYHEM_AGENT, convert};
+    let first = &ops[0];
+    let Some(protocol) = crate::pumpapi::protocol_code(&first.protocol) else {
+        return;
+    };
+    let facts = legacy_facts(row, protocol, first.decimals, first.quote_decimals);
+    let mut v: Vec<Amounts> = ops
+        .iter()
+        .map(|o| Amounts {
+            side: o.side as u8,
+            agent: o.trader.as_deref() == Some(MAYHEM_AGENT),
+            token_raw: o.token_raw as u64,
+            quote_raw: o.quote_raw as u64,
+        })
+        .collect();
+    convert(&facts, &mut v);
+    let qpu = row.get("quotePriceUsd").and_then(dec).filter(|x| x.0 > 0);
+    for (o, a) in ops.iter_mut().zip(v) {
+        o.token_raw = a.token_raw as i64;
+        if a.quote_raw as i64 != o.quote_raw {
+            o.quote_raw = a.quote_raw as i64;
+            o.usd_micro =
+                qpu.and_then(|p| super::amounts::mul_micro_raw(a.quote_raw, o.quote_decimals, p));
+        }
+    }
+}
+
+/// The raw amounts of a row's normalized operations under the one rule
+/// (`row_ops`' `(op_index, token_raw, quote_raw, decimals, quote_decimals)`),
+/// without building the operations (index curves).
+pub fn row_amounts(row: &Value) -> Vec<(u32, i64, i64, u8, u8)> {
+    use super::amounts::{Amounts, MAYHEM_AGENT, convert};
+    let Ok(h) = row_head(row) else {
+        return Vec::new();
+    };
+    let mut idx = Vec::new();
+    let mut v = Vec::new();
+    for (i, op) in h.ops.iter().enumerate() {
+        if let Some((side, t, q)) = op_parts(op, h.dec_t, h.dec_q) {
+            idx.push(i as u32);
+            v.push(Amounts {
+                side: side as u8,
+                agent: op.get("trader").and_then(Value::as_str) == Some(MAYHEM_AGENT),
+                token_raw: t as u64,
+                quote_raw: q as u64,
+            });
+        }
+    }
+    if super::amounts::legacy(h.ts)
+        && let Some(protocol) = crate::pumpapi::protocol_code(h.protocol)
+    {
+        convert(&legacy_facts(row, protocol, h.dec_t, h.dec_q), &mut v);
+    }
+    idx.into_iter()
+        .zip(v)
+        .map(|(i, a)| (i, a.token_raw as i64, a.quote_raw as i64, h.dec_t, h.dec_q))
+        .collect()
+}
+
+/// [`row_ops`] with the provider's amounts as sent (`order`: they are what
+/// the chain events are matched on).
+pub fn row_ops_provider(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
     let mut o = RowOutcome::default();
     let h = match row_head(row) {
         Ok(h) => h,
@@ -542,6 +653,45 @@ mod tests {
     /// `rejected_ops` counts what `row_ops` rejects, on every way a row or an
     /// operation is rejected.
     #[test]
+    fn old_rows_get_real_amounts_and_their_usd_value() {
+        // 2026-11-21 14:00 UTC, before the provider's switch: a curve buy
+        // and sell of 1 SOL before fees, at 1.25 %.
+        let row = serde_json::json!({"mint":"M","pool":"pump","quoteMint":SOL_MINT,"decimals":6,
+            "timestamp":1_795_269_600_000i64,"block":1,"poolFeeRate":0.0125,"quotePriceUsd":200,
+            "breakdown":[{"action":"buy","trader":"T","tokenAmount":"5","quoteAmount":"1"},
+                         {"action":"sell","trader":"T","tokenAmount":"5","quoteAmount":"1"}]});
+        let mut out = Vec::new();
+        row_ops(&row, &mut out);
+        assert_eq!(
+            out.iter()
+                .map(|o| (o.quote_raw, o.usd_micro))
+                .collect::<Vec<_>>(),
+            [
+                (1_012_500_000, Some(202_500_000)),
+                (987_500_000, Some(197_500_000))
+            ]
+        );
+        assert_eq!(
+            row_amounts(&row),
+            [
+                (0, 5_000_000, 1_012_500_000, 6, 9),
+                (1, 5_000_000, 987_500_000, 6, 9)
+            ]
+        );
+        // The provider's amounts for the chain matching.
+        let mut raw = Vec::new();
+        row_ops_provider(&row, &mut raw);
+        assert_eq!(raw[0].quote_raw, 1_000_000_000);
+        // The same row under the new rule: as sent.
+        let mut new = row.clone();
+        new["timestamp"] = serde_json::json!(1_795_276_800_000i64);
+        let mut out = Vec::new();
+        row_ops(&new, &mut out);
+        assert_eq!(out[0].quote_raw, 1_000_000_000);
+        assert_eq!(row_amounts(&new)[0].2, 1_000_000_000);
+    }
+
+    #[test]
     fn rejected_ops_counts_what_row_ops_rejects() {
         use serde_json::json;
         let base = json!({"pool":"pump","mint":"M","timestamp":5,"block":1,
@@ -631,8 +781,10 @@ mod tests {
 
     #[test]
     fn multi_op_row_counts_each_operation_not_net() {
+        // The provider's amounts (a row of 2026-10-14, before the real-amount
+        // rule; `row_ops` converts each operation on its own).
         let mut v = Vec::new();
-        let o = row_ops(&example(), &mut v);
+        let o = row_ops_provider(&example(), &mut v);
         assert_eq!(o.skipped_ops, 0);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].side, Side::Buy);
@@ -646,6 +798,16 @@ mod tests {
         assert!(v[0].price_sol.is_none() && v[0].usd_micro.is_none());
         assert!(v[0].price.is_some());
         assert_ne!(v[0].op_index, v[1].op_index);
+        let mut real = Vec::new();
+        row_ops(&example(), &mut real);
+        assert_eq!(real.len(), 2);
+        // An inverted pool: the buyer gets the tokens net of the token fee
+        // (0.30 %), the SOL side is real already.
+        assert_eq!(real[0].token_raw, 5_657_486_472_431 - 16_972_459_419);
+        assert_eq!(
+            (real[0].quote_raw, real[1].quote_raw, real[1].token_raw),
+            (v[0].quote_raw, v[1].quote_raw, v[1].token_raw)
+        );
     }
 
     #[test]

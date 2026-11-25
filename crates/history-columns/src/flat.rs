@@ -1267,6 +1267,11 @@ impl<'a> Flat<'a> {
             _ => Err(anyhow::anyhow!("missing root value")),
         }
     }
+    /// Read with `row_spec(true)`: the market fields are there.
+    #[inline]
+    pub(crate) fn has_market(&self) -> bool {
+        self.nf > row::FIELDS + 1
+    }
     /// Field `s` (index in `row_spec`) of object `j`.
     #[inline]
     pub(crate) fn get(&self, s: usize, j: usize) -> Val {

@@ -440,6 +440,7 @@ impl<'a> Row<'a> {
     /// count of rejected operations.
     pub fn ops<'r>(&'r self, out: &mut Vec<NormOp<'r>>) -> (Option<RowCtx<'r>>, u64) {
         let mut skipped = 0u64;
+        let start = out.len();
         let ops = self.ops.as_ref();
         let n = ops.map_or(0, |v| {
             v.iter()
@@ -492,6 +493,9 @@ impl<'a> Row<'a> {
                 quote_raw,
                 usd_micro: qpu.and_then(|p| mul_micro(Some(field(OP_QUOTE)?), Some(p))),
             });
+        }
+        if token_history::serve::amounts::legacy(ctx.ts) && out.len() > start {
+            real_amounts(&ctx, qpu, &mut out[start..]);
         }
         (Some(ctx), skipped)
     }
@@ -744,6 +748,46 @@ impl<'a> Row<'a> {
             ));
         }
         out
+    }
+}
+
+/// `ops::legacy_facts` of a row's context (its market fields read).
+pub(crate) fn legacy_facts(ctx: &RowCtx) -> token_history::serve::amounts::Legacy {
+    let x = |k: usize| ctx.x[k].as_ref();
+    token_history::serve::amounts::Legacy {
+        protocol: ctx.protocol,
+        pool_fee_bps: dec(x(X_POOL_FEE))
+            .and_then(|(n, s)| token_history::serve::amounts::fee_bps(n, s)),
+        inverted: ctx.protocol == 1 && x(X_V_TOKENS_POOL).is_some() && x(X_V_QUOTE_POOL).is_none(),
+        reserves: token_history::serve::ops::legacy_reserves(
+            raw_units(x(X_TOKENS), ctx.decimals),
+            raw_units(x(X_QUOTE), ctx.quote_decimals),
+            signed_raw_units(x(X_V_QUOTE_POOL), ctx.quote_decimals),
+        ),
+    }
+}
+
+/// `ops::real_amounts`: the operations of an old-rule row brought to the
+/// real-amount rule, their USD value from the converted quote amount.
+fn real_amounts(ctx: &RowCtx, qpu: Option<&V<'_>>, ops: &mut [NormOp]) {
+    use token_history::serve::amounts::{Amounts, MAYHEM_AGENT, convert, mul_micro_raw};
+    let mut v: Vec<Amounts> = ops
+        .iter()
+        .map(|o| Amounts {
+            side: o.side,
+            agent: o.trader == Some(MAYHEM_AGENT),
+            token_raw: o.token_raw as u64,
+            quote_raw: o.quote_raw as u64,
+        })
+        .collect();
+    convert(&legacy_facts(ctx), &mut v);
+    let p = dec(qpu);
+    for (o, a) in ops.iter_mut().zip(v) {
+        o.token_raw = a.token_raw as i64;
+        if a.quote_raw as i64 != o.quote_raw {
+            o.quote_raw = a.quote_raw as i64;
+            o.usd_micro = p.and_then(|p| mul_micro_raw(a.quote_raw, ctx.quote_decimals, p));
+        }
     }
 }
 

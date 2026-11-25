@@ -566,7 +566,65 @@ fn normalize(
             usd_micro,
         });
     }
+    // Without its market fields (only for a row whose time is far from its
+    // hour: `sealed::market_fields` reads them for every hour that may hold
+    // old-rule rows) no fee rate is known, as in `Row::ops`: nothing changes.
+    if token_history::serve::amounts::legacy(ts) && !ops.is_empty() && f.has_market() {
+        real_amounts(f, w, &ctx, qpu, ops)?;
+    }
     Ok((Some(ctx), skipped))
+}
+
+/// `row::real_amounts` (`Row::ops` of an old-rule row) from the columns.
+fn real_amounts(
+    f: &Flat,
+    w: &Words,
+    ctx: &FastCtx,
+    qpu: Option<Val>,
+    ops: &mut [FastOp],
+) -> Result<()> {
+    use token_history::serve::amounts::{Amounts, Legacy, MAYHEM_AGENT, convert, mul_micro_raw};
+    let x = |k: usize| f.get(row::FIELDS + 1 + k, ctx.j);
+    let facts = Legacy {
+        protocol: ctx.protocol,
+        pool_fee_bps: f
+            .dec(x(row::X_POOL_FEE), w)?
+            .and_then(|(n, s)| token_history::serve::amounts::fee_bps(n, s)),
+        inverted: ctx.protocol == 1
+            && !matches!(x(row::X_V_TOKENS_POOL), Val::Absent)
+            && matches!(x(row::X_V_QUOTE_POOL), Val::Absent),
+        reserves: token_history::serve::ops::legacy_reserves(
+            f.raw_units(x(row::X_TOKENS), ctx.decimals, w)?,
+            f.raw_units(x(row::X_QUOTE), ctx.quote_decimals, w)?,
+            f.signed_raw_units(x(row::X_V_QUOTE_POOL), ctx.quote_decimals, w)?,
+        ),
+    };
+    let mut v = Vec::with_capacity(ops.len());
+    for o in ops.iter() {
+        let agent = match o.trader {
+            Some(id) => w.text(id)? == MAYHEM_AGENT,
+            None => false,
+        };
+        v.push(Amounts {
+            side: o.side,
+            agent,
+            token_raw: o.token_raw as u64,
+            quote_raw: o.quote_raw as u64,
+        });
+    }
+    convert(&facts, &mut v);
+    let p = match qpu {
+        Some(p) => f.dec(p, w)?,
+        None => None,
+    };
+    for (o, a) in ops.iter_mut().zip(v) {
+        o.token_raw = a.token_raw as i64;
+        if a.quote_raw as i64 != o.quote_raw {
+            o.quote_raw = a.quote_raw as i64;
+            o.usd_micro = p.and_then(|p| mul_micro_raw(a.quote_raw, ctx.quote_decimals, p));
+        }
+    }
+    Ok(())
 }
 
 /// `Row::ctx` of a trade row (`Row::fee_ctx` rows take `Scan::row`).

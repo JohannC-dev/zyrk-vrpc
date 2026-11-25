@@ -3002,6 +3002,7 @@ fn main() -> Result<()> {
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
+        Some("recurve-hours") if v.len() >= 3 => maintenance::recurve_hours(Path::new(&v[2]), &a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3018,7 +3019,8 @@ fn main() -> Result<()> {
              | tx-hours OUT [--hours NAMES] [--force]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
-             | drop-wallet-tables OUT [--force]"
+             | drop-wallet-tables OUT [--force]\n\
+             | recurve-hours OUT [--wait-lock-secs S]"
         ),
     }
 }

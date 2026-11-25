@@ -1,4 +1,5 @@
 //! Read-only THP2 service and bounded, volatile live publication.
+pub mod amounts;
 pub mod http;
 pub mod journal;
 pub mod open;

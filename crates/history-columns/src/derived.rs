@@ -107,7 +107,10 @@ const PAGE: usize = 4096;
 /// (`serviceMessage`, until 2026-12-01) is no event (`ops::liquidity_twin`).
 /// A liquidity event reports the total of the row's liquidity operations
 /// (`ops::event_total`), its trader only when they all share it.
-pub const RULES: u32 = 5;
+/// 6: one amount rule (`amounts`): rows sent before 2026-11-21 14:44:57.3
+/// UTC get the real amounts (fees included; an inverted pool's buy net of
+/// its token fee), and the chain checks read real amounts (`batch::chain`).
+pub const RULES: u32 = 6;
 const HOUR_MS: i64 = 3_600_000;
 const FOOTER: usize =
     4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4 + 4;

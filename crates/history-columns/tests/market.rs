@@ -207,6 +207,26 @@ fn req(scope: Scope, market: bool, events: bool) -> ReadRequest {
     }
 }
 
+/// An hour before the provider's real-amount rule (2026-11-21 11h UTC).
+fn old_hour() -> i64 {
+    token_history::serve::amounts::REAL_SINCE_MS / H - 3
+}
+
+/// [`req`] over the hour [`old_hour`].
+fn req_old(scope: Scope) -> ReadRequest {
+    ReadRequest {
+        with_market: true,
+        ..request(
+            &scope,
+            SideFilter::Any,
+            old_hour() * H,
+            (old_hour() + 1) * H,
+            true,
+            false,
+        )
+    }
+}
+
 fn read(reader: &dyn HistoryReader, r: ReadRequest) -> Vec<HourBatch> {
     batches(reader, r).unwrap()
 }
@@ -640,6 +660,12 @@ fn line_of_open(archive_line: u64) -> u64 {
         + 1
 }
 
+/// What a buyer of `x` tokens out of an inverted pool at 30 bps really gets
+/// (the real-amount rule: the provider's `tokenAmount` since 2026-11-21).
+fn net_buy(x: u64) -> u64 {
+    x - token_history::serve::amounts::inverted_token_fee(x, 30)
+}
+
 /// Rows of an inverted PumpSwap pool of `mint 9` (custom, token on the
 /// on-chain quote side: `virtualTokensInPool` and no `virtualQuoteInPool`),
 /// whose provider reserves leave out the token fees, then fee distributions.
@@ -670,7 +696,7 @@ fn inverted_rows(hour: i64) -> Vec<Value> {
             "buy",
             "pump-amm",
             &pool,
-            &[("buy", &b, "1000.0", "0.4")],
+            &[("buy", &b, &tok(net_buy(1_000_000_000) as i64), "0.4")],
             (&tok(r), "85.0"),
             inv(extra),
         )
@@ -688,7 +714,8 @@ fn inverted_rows(hour: i64) -> Vec<Value> {
             (&tok(r3), "84.8"),
             inv(json!({})),
         ),
-        // No fee rate: the correction after this row is unknown.
+        // No fee rate: what it took from the pool and the correction after
+        // it are unknown.
         buy(63, r4, json!({"poolFeeRate": null})),
         // Even an off reserve cannot be judged after it.
         buy(64, 1, json!({})),
@@ -726,7 +753,13 @@ fn inverted_pools_chain_with_their_token_fees_and_fee_rows_are_events() -> Resul
     assert_eq!(flags(60) & chain, mf::CHAIN_UNCHECKED, "first of the pool");
     assert_eq!(flags(61) & chain, 0, "buy after a buy, with the LP fee");
     assert_eq!(flags(62) & chain, 0, "sell after a buy");
-    assert_eq!(flags(63) & chain, 0, "buy after a sell, protocol fee out");
+    // A buy's real tokens (what the buyer got) leave its token fee out: without
+    // the row's fee rate, what left the pool is unknown.
+    assert_eq!(
+        flags(63) & chain,
+        mf::CHAIN_UNCHECKED,
+        "buy without fee rate: unknown"
+    );
     assert_eq!(
         flags(64) & chain,
         mf::CHAIN_UNCHECKED,
@@ -915,6 +948,9 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
 /// multi-operation row leaves out the token fee of its last trade only;
 /// `CHAIN_BREAK` flagged both rows before. The sells are on-chain `buy`
 /// (amount before fees, the LP fee stays).
+/// Rows sent before the real-amount rule (2026-11-21 11h, provider amounts:
+/// a buy's tokens before the token fee, converted at read): since the rule
+/// such rows are `CHAIN_UNCHECKED` (`batch::new_inverted_multi`).
 #[test]
 fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
     let b = bot();
@@ -926,7 +962,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
     let sol = |r: u64| format!("{}.{:09}", r / 1_000_000_000, r % 1_000_000_000);
     let rows = vec![
         row(
-            H0,
+            old_hour(),
             80,
             "buy",
             "pump-amm",
@@ -936,7 +972,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             81,
             "buy",
             "pump-amm",
@@ -949,7 +985,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             82,
             "buy",
             "pump-amm",
@@ -962,10 +998,10 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra,
         ),
     ];
-    let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+    let hours: BTreeMap<i64, Vec<Value>> = [(old_hour(), rows)].into();
     let built = build(&hours, 7, 64)?;
     let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
-    let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+    let got = market_rows(&read(&reader, req_old(Scope::Token(m))));
     let flags = |line: u64| -> Vec<u16> {
         got.iter()
             .filter(|r| r["line"] == line)
@@ -1416,7 +1452,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
     let moved = |r: u64, by: i64| (r as i64 + by) as u64;
     let rows = vec![
         row(
-            H0,
+            old_hour(),
             80,
             "buy",
             "pump-amm",
@@ -1426,7 +1462,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             81,
             "buy",
             "pump-amm",
@@ -1439,7 +1475,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             82,
             "buy",
             "pump-amm",
@@ -1467,10 +1503,10 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
 fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
     let flags_of_82 = |token: i64, sol: i64| -> Result<Vec<u16>> {
         let (m, rows) = inverted_multi_rows(token, sol);
-        let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+        let hours: BTreeMap<i64, Vec<Value>> = [(old_hour(), rows)].into();
         let built = build(&hours, 7, 64)?;
         let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
-        let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+        let got = market_rows(&read(&reader, req_old(Scope::Token(m))));
         Ok(got
             .iter()
             .filter(|r| r["line"] == 82)

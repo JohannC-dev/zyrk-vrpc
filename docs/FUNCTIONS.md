@@ -285,7 +285,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `protocol`                                          | `Uint8Array`                 | `0` pumpfun (courbe), `1` pumpswap (AMM)                                   |
 | `mint`, `quoteMint`                                 | `Uint32Array`                | index dans `addresses`                                                     |
 | `pool`, `trader`                                    | `Int32Array`                 | index dans `addresses`, `-1` si absent                                     |
-| `tokenRaw`, `quoteRaw`                              | `BigUint64Array`             | montants entiers exacts                                                    |
+| `tokenRaw`, `quoteRaw`                              | `BigUint64Array`             | montants entiers exacts : ce que le trader a **vraiment** payé ou reçu, frais compris (voir « Montants : une seule règle ») |
 | `tokenDecimals`, `quoteDecimals`                    | `Uint8Array`                 | décimales                                                                  |
 | `tokenAmount`, `quoteAmount`                        | `Float64Array`               | montants avec décimales appliquées (pratiques, arrondis)                   |
 | `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
@@ -295,6 +295,38 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
 | `signalFlags?`                                      | `Uint8Array`                 | seulement si `columns` nomme `"signalFlags"` : signaux de manipulation (`SignalFlag`, voir « Signaux de manipulation ») |
 | `quotePriceSol?`                                    | `Float64Array`               | seulement si `columns` nomme `"quotePriceSol"` : prix fournisseur d'une unité de quote en SOL (jambe SOL d'un multihop `SOL -> quote -> token`, `NaN` si absent) |
+
+### Montants : une seule règle
+
+`quoteRaw` (et `quoteAmount`, `usdValue`) est ce que le trader a **vraiment
+payé** (achat) ou **reçu** (vente), **frais compris**, sur la courbe pump.fun
+comme sur PumpSwap. `tokenRaw` est ce que le trader a reçu (achat) ou donné
+(vente) ; sur un pool PumpSwap inversé (`invertedPool`, frais pris en
+tokens), un achat donne donc les tokens **nets** des frais. La même règle vaut
+partout : HTTP, `ctx.data`, `ctx.compute`, volumes (`volumeSearch`,
+`tokenTotals`), instantanés, signaux, exports. Le prix d'exécution
+`quoteAmount / tokenAmount` est donc le prix réel payé, frais compris.
+
+**Changé le 2026-11-21.** Depuis le 2026-11-21 14:44:57 UTC, le fournisseur
+envoie ces montants réels. Avant, il envoyait sur la courbe le montant entré
+dans la courbe (achat, frais en plus) ou sorti (vente, frais pas encore
+retirés) ; sur PumpSwap, une vente valait le montant brut avant frais, un
+achat le montant avant frais (instruction `buy`, environ 70 % des achats) ou
+la dépense réelle (`buy_exact_quote_in`) ; sur un pool inversé, un achat
+donnait les tokens avant frais. **Les données plus anciennes sont converties
+à la lecture** (les lignes stockées ne changent pas) : frais de la courbe
+(protocole 0,95 % et créateur 0,30 %, chacun arrondi au-dessus), frais du
+pool PumpSwap (`poolFeeRate`), instruction d'un achat PumpSwap devinée depuis
+les réserves de la ligne. **Erreur résiduelle** : courbe exacte pour 99 % des
+trades, ±1 unité brute sinon (taux autres que 1,25 %), et 0,30 % sur les
+rares trades qui ne paient que les frais protocole (≈ 0,1 % des trades) ;
+ventes PumpSwap à ±2 lamports près ; achats PumpSwap : une mauvaise
+devinette fait une erreur égale aux frais du pool (mesuré : < 0,5 point de
+base pour 90 % des achats, −4 points de base au 1er centile, pools à frais
+de 0,05 % ambigus) ; tokens des achats sur pool inversé à ±2 unités brutes.
+Le trader « mayhem » de pump.fun ne paie pas de frais : ses montants ne
+changent pas. Les pools Meteora envoyaient déjà les montants réels : non
+convertis.
 
 ### Couverture et rétention
 
@@ -673,9 +705,9 @@ gardent quand l'export les nomme (`--columns`).
 **Ce que valent les champs PumpSwap** (heure 2026-11-07 12 h jointe à la
 chaîne, 340 294 trades des pools normaux, `research/pumpswap-chain`) :
 
-- `quoteRaw` : achat = **total payé, frais compris** (`quote_amount_in`,
-  224 101 sur 224 101) ; vente = montant **brut, avant frais**
-  (`quote_amount_out`, 116 193 sur 116 193) : le vendeur reçoit moins.
+- `quoteRaw` : ce que le trader a vraiment payé (achat) ou reçu (vente),
+  frais compris (voir « Montants : une seule règle » ; au moment de cette
+  mesure, une vente valait encore le montant brut avant frais).
 - `quoteReserve` : réserve on-chain **d'avant** le trade + `quoteRaw` (achat)
   ou − `quoteRaw` (vente), 98,3 % : l'état **après** le trade, **frais
   ignorés**. La ligne suivante repart de la vraie réserve : l'écart entre
@@ -688,8 +720,15 @@ chaîne, 340 294 trades des pools normaux, `research/pumpswap-chain`) :
 
 **Réserve SOL effective (réelle + virtuelle).** C'est elle qui s'enchaîne
 on-chain (667 579 paires sur 667 579). Avant un trade :
-`quoteReserve − quoteRaw (achat) / + quoteRaw (vente) + virtualQuoteReserveSigned`
-(ligne à plusieurs opérations : moins tout le flux quote de la ligne). Après
+`quoteReserve − flux + virtualQuoteReserveSigned`, le flux étant ce que le
+pool a reçu (achat, +) ou donné (vente, −) **avant frais** (ligne à plusieurs
+opérations : tout le flux quote de la ligne). Depuis la règle unique des
+montants, `quoteRaw` est le montant réel : une vente a fait sortir du pool
+`quoteRaw` plus les frais du pool (`quoteRaw × 10 000 / (10 000 − poolFeeBps)`
+à 2 lamports près) ; un achat y a fait entrer `quoteRaw` (instruction
+`buy_exact_quote_in`) ou `quoteRaw` moins les frais (instruction `buy`), la
+ligne ne dit pas laquelle (mesures ci-dessous faites quand `quoteRaw` d'une
+vente était encore le montant brut). Après
 le trade : c'est la réserve effective **d'avant** la ligne suivante du même
 pool (exacte sur 98,85 % des trades de l'heure 12 h ; inconnue pour le
 dernier trade d'un pool tant qu'il n'y en a pas d'autre). L'ancienne formule
@@ -715,7 +754,9 @@ sont inversés on-chain (SOL en base, token en quote), donc PumpSwap prend ses
 frais en tokens, et le fournisseur calcule la réserve sans eux. L'écart est
 exactement les frais de la ligne précédente (+0,25 % après un achat, −0,05 %
 après une vente). Ce ne sont pas des frais de transfert Token-2022. Sur ces
-pools, un achat rapporte aussi 0,30 % de tokens de moins que `tokenAmount`.
+pools, un achat rapportait aussi 0,30 % de tokens de moins que `tokenAmount` ;
+depuis la règle unique, `tokenAmount` d'un achat est ce que le trader reçoit
+(frais LP et protocole déduits).
 Ces lignes portent `invertedPool` (repérées par `virtualTokensInPool` présent
 et `virtualQuoteInPool` absent), et la vérification de l'enchaînement ajoute
 ces frais : après un achat de X, `ceil(X × 25 / 10 000)` tokens de plus restent
@@ -748,13 +789,17 @@ frais, donc la réserve SOL réelle « ne s'enchaîne pas » sur 97,9 % des pair
 des pools normaux sans que rien ne manque. `quoteChainBreak` contrôle la
 réserve effective d'avant chaque ligne (voir plus haut) : elle doit valoir
 celle de la ligne précédente du pool plus son flux quote, à ses frais
-possibles près (`quoteRaw × max(poolFeeBps, routeFeeBps) / 10 000`, arrondi
+possibles près. Le pool bouge du montant **avant frais** alors que `quoteRaw`
+est le montant réel : chaque trade est lu des deux façons (montant réel, ou
+montant avant les frais du pool ; sur la courbe aussi avant les seuls frais
+protocole) et la ligne n'est une rupture que si aucune lecture ne tombe juste (`quoteRaw × max(poolFeeBps, routeFeeBps) / 10 000`, arrondi
 au-dessus, + 2 ; plus les frais des opérations de la ligne sauf la dernière
 pour une ligne à plusieurs opérations ; aucune tolérance de frais sur un pool
 inversé, dont le côté SOL ne paie pas de frais : 0 % de sauts sur l'heure
 12 h). Sur la courbe pump.fun, `quoteReserve`
-doit valoir celle de la ligne précédente plus le flux quote de la ligne, sans
-tolérance (100 % des paires de l'heure 12 h). Flux quote : achat et liquidité
+doit valoir celle de la ligne précédente plus le flux quote de la ligne, à 2
+unités brutes par trade près (arrondis des frais ; 100 % des paires de
+l'heure 12 h). Flux quote : achat et liquidité
 ajoutée `+quoteRaw`, vente et liquidité retirée `−quoteRaw`. Même portée que
 `chainBreak` (lectures de token, tous côtés). Sur les 24 heures :
 `quoteChainBreak` sur 0,190 % des lignes des pools normaux à une opération
@@ -762,6 +807,19 @@ ajoutée `+quoteRaw`, vente et liquidité retirée `−quoteRaw`. Même portée 
 opérations, 0,001 à 0,002 % des pools inversés, 0,011 % de la courbe ; ce
 sont les vrais sauts (`SweepPoolFee`, `BoostBuyAndBurn` que le fournisseur ne
 transmet pas, lignes manquantes).
+
+**Après le changement du 2026-11-21.** Lus avec les montants du fournisseur,
+les contrôles signalaient depuis 14:44:57 UTC une rupture sur 91–93 % des
+trades de la courbe (`quoteChainBreak`), 46 % des ventes PumpSwap, 100 % des
+achats des pools inversés (`chainBreak`). Avec la règle unique (mesuré sur
+167 398 lignes réelles de 14 h 30 à 15 h 10, avant et après le changement) :
+au plus 0,01 % sur la courbe et les pools normaux, 0,13 % des achats et
+0,57 % des ventes des pools inversés vérifiés, comme avant le changement. Une
+ligne à plusieurs opérations d'un pool inversé envoyée depuis le changement
+(achat puis vente d'un même bot) a une réserve en tokens qu'aucune lecture
+des frais n'explique encore : elle et la ligne suivante du pool sont
+`chainUnchecked` (environ 40 % des trades de ces pools depuis le changement ;
+leur côté SOL reste contrôlé).
 
 **Tous les indicateurs, les deux colonnes.** Deux colonnes `flags` distinctes :
 `market.flags` (`Uint16Array`, `MarketFlag`) et `order.flags` (`Uint8Array`,
@@ -774,11 +832,11 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits, mais un pool à un seul côté n'y a aucun bit : `zyrk export` télécharge à nouveau ces heures, et un test local qui les lit avertit) |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
 | `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve **en tokens** (la réserve SOL : `quoteChainBreak`) |
-| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`), ou ligne de pool inversé à tant d'opérations que ses frais possibles font plus de 256 sommes |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement), achat de pool inversé sans `poolFeeRate` ou ligne après lui, ligne de pool inversé à tant d'opérations que ses frais possibles font plus de 256 sommes, ou ligne de pool inversé à plusieurs opérations envoyée depuis le 2026-11-21 14:44:57 UTC et la ligne qui la suit |
 | `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
 | `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |
-| `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
+| `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens ; `tokenRaw` d'un achat = tokens reçus, frais déduits |
 | `market.flags` | `virtualTokenReserve` |  1024 | `virtualTokenReserve` présent (même sans l'autre côté)                                   |
 | `market.flags` | `virtualQuoteReserve` |  2048 | `virtualQuoteReserve` présent (même sans l'autre côté ; pumpswap des pools créés par pump.fun) ; absent quand la valeur est négative |
 | `market.flags` | `quoteChainBreak`   |   4096 | lecture de token : la réserve SOL effective ne suit pas la ligne précédente du pool (voir plus haut) |
@@ -795,15 +853,16 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 `order.flags` utilise ses 8 bits : un nouvel indicateur d'ordre demandera une
 colonne plus large (nouvelle version d'`order.t2`).
 
-**Frais et `quoteAmount`.** Sur la courbe pumpfun, `quoteAmount` est le montant
-qui entre dans la courbe (achat) ou en sort (vente), **frais non compris** :
-la réserve en quote varie exactement de `quoteAmount` et le produit constant
-des réserves virtuelles tombe juste sans frais (98 à 99 % des lignes). Sur les pools
-pumpswap créés par pump, un achat donne le **total payé, frais compris**, une
-vente le montant **brut avant frais** (jointure à la chaîne, voir plus haut ;
-une mesure plus ancienne sans la chaîne trouvait 55 % / 90 %). Le
-fournisseur ne donne qu'un taux total (`poolFeeRate`) : la répartition
-protocole / créateur / LP n'est pas stockée.
+**Frais et `quoteAmount`.** `quoteAmount` est ce que le trader a vraiment
+payé ou reçu, **frais compris**, sur la courbe comme sur PumpSwap (voir
+« Montants : une seule règle » : changé le 2026-11-21, données plus anciennes
+converties). Le montant qui entre dans le pool ou en sort est donc
+`quoteAmount` moins les frais (achat) ou plus les frais (vente). Sur la
+courbe : frais = protocole `ceil(n × 95 / 10 000)` + créateur
+`ceil(n × 30 / 10 000)` du montant `n` entré ou sorti de la courbe, et la
+réserve en quote varie exactement de `n`. Le fournisseur ne donne qu'un taux
+total (`poolFeeRate`) : la répartition protocole / créateur / LP de PumpSwap
+n'est pas stockée.
 
 **Événements (`withEvents: true`).** Les lignes de type `side === Side.event`
 (2) sont des événements, avec `op = 65535` et leur nature dans `market.event` :

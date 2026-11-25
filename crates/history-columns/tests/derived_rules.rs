@@ -16,7 +16,8 @@ use token_history::serve::ops::{SOL_MINT, USDC_MINT};
 /// bits of `market.flags`. Rules 4: the `add` operations of the store are no
 /// longer rejected (`ops::pool_event_op`). Rules 5 added `changeLiquidity`
 /// rows and an old `add` copy (`serviceMessage`) to the store: events and
-/// not rejected since rules 5.
+/// not rejected since rules 5. Rules 6 added an hour of rows sent before
+/// the provider's real-amount rule ([`old_rows`]): converted since rules 6.
 const DIGESTS: &[(u32, &str)] = &[
     (
         1,
@@ -37,6 +38,10 @@ const DIGESTS: &[(u32, &str)] = &[
     (
         5,
         "1c76ba3bb31df10f2fd31f5f309be04e062d26e9cd59e9f38a7acc3922c5a335",
+    ),
+    (
+        6,
+        "4dda75955c38bf035108a05b3a6d012d5ab05b13f142f3f1b0a4a29af63ea8a8",
     ),
 ];
 
@@ -86,9 +91,42 @@ fn rows(hour: i64) -> Vec<Value> {
     v
 }
 
+/// Rows of 2026-11-21 13h, under the provider's old amounts: a pump.fun
+/// curve, a PumpSwap pool with reserves, an inverted one.
+fn old_rows() -> (i64, Vec<Value>) {
+    let hour = token_history::serve::amounts::REAL_SINCE_MS / H - 1;
+    let (m, a) = (address("mint", 9), address("w", 1));
+    let n = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let mut v = Vec::new();
+    for i in 0..6u64 {
+        let side = if i % 2 == 0 { "buy" } else { "sell" };
+        let mut r = trade(
+            &m,
+            hour * H + i as i64 * 1000,
+            70 + i,
+            &[(side, &a, "1000", "0.5")],
+        );
+        r["poolFeeRate"] = n("0.0125");
+        r["tokensInPool"] = n("1000000000");
+        r["quoteInPool"] = n("30");
+        match i / 2 {
+            0 => r["pool"] = "pump".into(),
+            1 => r["virtualQuoteInPool"] = n("0"),
+            _ => {
+                r["poolFeeRate"] = n("0.003");
+                r["virtualTokensInPool"] = n("0");
+            }
+        }
+        v.push(r);
+    }
+    (hour, v)
+}
+
 #[test]
 fn the_reader_output_is_pinned_to_the_rules() {
-    let hours: BTreeMap<i64, Vec<Value>> = (500_000..500_002).map(|h| (h, rows(h))).collect();
+    let mut hours: BTreeMap<i64, Vec<Value>> = (500_000..500_002).map(|h| (h, rows(h))).collect();
+    let (old, rows) = old_rows();
+    hours.insert(old, rows);
     // Small blocks: tokens over several blocks (chain checks across them).
     let built = build(&hours, 6, 64).unwrap();
     let digest = history_columns::testing::derived_rules_digest(built.dir.path()).unwrap();

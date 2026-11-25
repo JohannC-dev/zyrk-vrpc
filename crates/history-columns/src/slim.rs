@@ -87,6 +87,9 @@ impl ChainEntry for Trade {
     fn line(&self) -> u64 {
         self.line as u64
     }
+    fn time_ms(&self) -> i64 {
+        self.time
+    }
     fn pool(&self) -> u32 {
         self.pool
     }

@@ -1446,6 +1446,76 @@ ligne (`ops::event_op`, `Row::event`), pas sur la première opération tout
 court, pour qu'un trade listé avant dans le même `breakdown` ne fasse pas lire
 un retrait comme un dépôt.
 
+### Montants réels : une seule règle (`derived::RULES` 6)
+
+Le 2026-11-21 à 14:44:57 UTC, PumpAPI est passé d'un coup aux montants
+**réels** : chaque `quoteAmount` est ce que le trader a vraiment payé ou reçu,
+frais compris (et `tokenAmount` d'un achat sur pool PumpSwap inversé, net des
+frais en tokens). Les archives plus anciennes n'ont pas été réécrites. Depuis,
+en prod, les contrôles signalaient des ruptures à tort (`quoteChainBreak` sur
+91–93 % des trades de la courbe, 46 % des ventes PumpSwap ; `chainBreak` sur
+100 % des achats des pools inversés).
+
+Ce que fait cette version (`token_history::serve::amounts`) :
+
+- **Une seule règle partout** : les lignes envoyées avant 14:44:57.3 UTC sont
+  converties **à la lecture** (HTTP, `ctx.data`, colonnes pré-décodées à leur
+  écriture, courbes de l'index). Les blocs stockés ne changent pas : la
+  conversion ne dépend que de la ligne et de son horodatage. Les heures qui
+  peuvent tenir de telles lignes (jusqu'au 2026-11-21 15 h compris) sont lues
+  avec leurs champs de marché (taux de frais, réserves) même sans
+  `withMarket` : un peu plus de décodage pour ces seules heures, qui sortent
+  de la rétention vers le 2026-01-20 ; aucune heure récente ne lit plus.
+  `order.t2` garde les montants du fournisseur (appariement aux événements de
+  chaîne).
+- **Contrôles de chaîne** sur les montants réels : chaque trade est lu au
+  montant réel et au montant avant frais. Mesuré sur 167 398 lignes réelles
+  (14 h 30 – 15 h 10 le 21) : ≤ 0,01 % de ruptures sur la courbe et les pools
+  normaux, 0,13–0,57 % sur les pools inversés, comme avant le changement. Les
+  lignes à plusieurs opérations des pools inversés envoyées depuis le
+  changement (et la ligne suivante du pool) sont `chainUnchecked`.
+
+**À faire au déploiement** (après le déploiement Rust normal, collecteur
+compris) :
+
+1. **Colonnes pré-décodées** : `derived::RULES` passe à **6** : `cols.t2`,
+   `signals.t2` et `snap.t2` de toutes les heures sont refaits par
+   `thp2-derived` et `thp2-snapshots`, les plus récents d'abord (mêmes coûts
+   que pour les règles 4 et 5 : ≈ 45 min de CPU pour 30 jours, ≈ 1 h 30 pour
+   60, plus ≈ 1 h pour les signaux ; à basse priorité). **Pendant la
+   reconstruction**, une heure sans fichier à jour se lit depuis ses blocs
+   (même résultat, lecture froide plus lente : jamais d'erreur), et
+   `tokenSnapshots` / `creatorHistory` répondent `complete: false` tant que
+   `snap.t2` n'est pas refait. Si la règle 5 (`changeLiquidity`) n'est pas
+   encore déployée, une seule reconstruction pour les deux.
+2. **Courbes de l'index** (`volumeSearch`, `tokenTotals`, `summary.t2`) :
+   elles ont été calculées au scellement avec les anciens montants. Une
+   commande, collecteur et API en marche :
+   `run history2 recurve-hours /data/thp2`. Elle relit les blocs des heures
+   jusqu'au 2026-11-21 15 h, un jour à la fois, réécrit les courbes qui
+   changent (une transaction courte par jour) puis efface les `summary.t2`
+   de ces heures, que `thp2-derived` réécrit. Verrou de `upgrade-hours`,
+   priorité basse. **Durée estimée : ≈ 10 s de CPU par heure** (mesuré : la
+   courbe d'une ligne + sa conversion ≈ 4,4 µs, plus la lecture des blocs),
+   **≈ 3 à 4 h pour ≈ 1 200 heures**. Journal final :
+   `token_rows_updated`, `summaries_removed`. Relancer est sans effet
+   (`token_rows_updated: 0`). Un jour rescellé pendant la passe est sauté
+   (`recurve_skipped_day`) : relancer. Avant la fin de la passe,
+   `volumeSearch` / `tokenTotals` des heures pas encore faites donnent les
+   anciens montants. `history2 verify` d'une heure ancienne n'est juste
+   qu'après cette passe.
+3. **funrun** : rien à faire (il lit les mêmes colonnes).
+
+Erreur résiduelle de la conversion (docs/FUNCTIONS.md « Montants : une seule
+règle ») : courbe exacte pour 99 % des trades, ventes PumpSwap à ±2 lamports,
+achats PumpSwap faux des frais du pool quand l'instruction devinée depuis les
+réserves est fausse (< 0,5 point de base pour 90 % des achats).
+
+Retour arrière : redéployer l'image précédente ; les fichiers dérivés de la
+règle 6 sont vus périmés et refaits (règle 5). Les courbes de l'index
+réécrites restent converties (l'ancien binaire les lit sans erreur) ; pour
+revenir aux anciennes, il faudrait resceller les heures.
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de

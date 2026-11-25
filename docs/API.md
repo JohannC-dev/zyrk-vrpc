@@ -190,6 +190,21 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
 
+**Montants : une seule règle.** `quote.raw` / `quote.amount` (et `usdValue`)
+sont ce que le trader a **vraiment payé** (achat) ou **reçu** (vente), **frais
+compris**, sur tous les pools ; `token` ce qu'il a reçu ou donné (achat sur un
+pool PumpSwap inversé : tokens nets des frais en tokens). `quote / token` est
+donc le prix d'exécution réel. **Changé le 2026-11-21** : depuis 14:44:57 UTC
+le fournisseur envoie ces montants réels ; les données plus anciennes (montants
+avant frais sur la courbe pump.fun, ventes PumpSwap brutes, achats PumpSwap
+souvent avant frais) sont **converties à la lecture**. Erreur résiduelle :
+courbe exacte pour 99 % des trades (±1 unité brute sinon ; 0,30 % sur les
+≈ 0,1 % de trades qui ne paient que les frais protocole), ventes PumpSwap à
+±2 lamports, achats PumpSwap faux des frais du pool quand l'instruction,
+devinée depuis les réserves de la ligne, est fausse (< 0,5 point de base pour
+90 % des achats). Les pools Meteora envoyaient déjà les montants réels : non
+convertis.
+
 **`market=true`** (listes d'un token, achats et opérations d'un wallet) ajoute
 à chaque opération `market` : réserves du pool après la ligne du fournisseur
 (entiers bruts en texte), taux de frais en points de base, signataire et frais

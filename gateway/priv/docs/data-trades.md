@@ -55,9 +55,20 @@ incomplete hour fails with `partial_coverage`.
   Not a fast column: it reads from blocks.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
-- On pump.fun `quoteRaw`/`quoteAmount` excludes fees. On PumpSwap it may or
-  may not include the pool fees: compute execution prices from the reserves
-  and `poolFeeBps`.
+- One amount rule everywhere: `quoteRaw`/`quoteAmount` (and `usdValue`) is
+  what the trader **really paid** (buy) or **received** (sell), **fees
+  included**, on pump.fun and PumpSwap alike; `tokenRaw` what the trader got
+  or gave (an inverted-pool buy: tokens net of the token fee). So
+  `quoteRaw / tokenRaw` is the real execution price. **Changed on
+  2026-11-21:** since 14:44:57 UTC the provider reports real amounts; older
+  data (other rules: amounts before fees on the curve, gross PumpSwap sells,
+  ~70 % of PumpSwap buys before fees) is converted at read. Residual error:
+  curve exact for 99 % of trades (±1 raw unit otherwise; 0.30 % on the ~0.1 %
+  of trades that pay the protocol fee alone), PumpSwap sells within 2
+  lamports, PumpSwap buys off by the pool fee when the instruction (guessed
+  from the row's reserves) is wrong (< 0.5 bp for 90 % of buys, −4 bp at the
+  1st percentile, 0.05 %-fee pools ambiguous). Meteora pools already
+  reported real amounts: not converted.
 
 **Sealed and open hours.** Trades are filed by hour. The current hour is
 open (`source: "live"`): readable within seconds, but its rows may still
@@ -215,7 +226,7 @@ signer), `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1,
 virtualReserves 2 (both virtual sides), multiOpRow 4, chainBreak 8,
 chainUnchecked 16, creatorInitialBuy 32, cashback 64, mayhem 128,
 feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees
-in tokens, a buy receives 0.30 % less than tokenRaw, virtualTokenReserve
+in tokens, a buy's tokenRaw is what the buyer got, fees taken off, virtualTokenReserve
 1024, virtualQuoteReserve 2048, quoteChainBreak 4096, quoteChainUnchecked
 8192), `event` (`MarketEvent`, 0 for a trade). Without `withMarket` none of
 these is read or sent, unless named in `columns`.
@@ -242,8 +253,8 @@ quote side); each side is set when its own flag is (`virtualTokenReserve`,
 you need, not `virtualReserves`.
 
 What PumpSwap values are (hour 2026-11-07 12h joined to the chain):
-- `quoteRaw`: a buy is the **total paid, fees included**; a sell is the
-  **gross amount before fees** (the seller receives less).
+- `quoteRaw`: what the trader really paid or received, fees included (at
+  the time of this measure a sell was still the gross amount before fees).
 - `quoteReserve`: the on-chain reserve before the trade `+ quoteRaw` (buy)
   or `- quoteRaw` (sell): after the trade, **fees ignored**.
 - `virtualQuoteReserve`: the value **before** the trade; may be negative
@@ -252,9 +263,13 @@ What PumpSwap values are (hour 2026-11-07 12h joined to the chain):
   reserve after a trade can be computed from its row alone.
 
 Effective quote (SOL) reserve = real + virtual, the one that follows
-on-chain. Before a trade: `quoteReserve - quoteRaw` (buy) or `+ quoteRaw`
-(sell) `+ virtualQuoteReserveSigned` (a multi-operation row: minus its whole
-quote flow). After a trade: the "before" value of the pool's next row (exact
+on-chain. Before a trade: `quoteReserve - flow + virtualQuoteReserveSigned`,
+the flow being what the pool got (buy, +) or gave (sell, -) **before fees**
+(a multi-operation row: its whole quote flow). As `quoteRaw` is the real
+amount, a sell took `quoteRaw` plus the pool fee out of the pool
+(`quoteRaw * 10000 / (10000 - poolFeeBps)`, within 2 lamports); a buy put in
+`quoteRaw` (`buy_exact_quote_in`) or `quoteRaw` minus the fee (`buy`), the row
+not saying which. After a trade: the "before" value of the pool's next row (exact
 on 98.85 % of trades; unknown for a pool's last trade until another one).
 `quoteReserve + virtualQuoteReserve` mixes two instants (right on 1.2 % of
 trades, off by up to the trade's fees): do not use it. The provider's
@@ -267,7 +282,11 @@ trade. The service publishes no computed effective reserve or pool price.
 Chain checks (token reads with every side only; other reads, Meteora protocols
 `2` and `3`, and the first row of a pool in the batch, are `chainUnchecked`
 and `quoteChainUnchecked`; so is an inverted-pool row of so many operations
-that its possible fees make more than 256 combinations):
+that its possible fees make more than 256 combinations; an inverted-pool row
+of several operations sent since 2026-11-21 14:44:57 UTC, and the pool's row
+after it, are `chainUnchecked`: no fee reading explains their token reserve
+yet). Amounts are real ones, while a pool moves by the amount before fees:
+each trade is read both ways and a row breaks when no reading fits:
 - `chainBreak` checks the **token** reserve only: the previous row of the
   pool, minus tokens bought, plus tokens sold (and liquidity) does not give
   this row's. Inverted pools: the provider's reserve leaves out the token fee
@@ -280,13 +299,17 @@ that its possible fees make more than 256 combinations):
   10000`, rounded up, + 2; plus the row's own fees but its last trade's on a
   multi-operation row; no fee tolerance on inverted pools, whose SOL side
   takes no fee). Pump.fun: `quoteReserve` differs from the previous
-  row's plus this row's quote flow. Quote flow: buys and liquidity added
+  row's plus this row's quote flow by more than 2 raw units a trade. Quote flow: buys and liquidity added
   `+quoteRaw`, sells and liquidity removed `-quoteRaw`. 24 h: 0.19 % of
   normal-pool rows (real jumps: `SweepPoolFee`/`BoostBuyAndBurn` the provider
   does not send, missing rows). `quoteChainUnchecked`: no SOL check (every
   `chainUnchecked` row, a virtual quote reserve on one side of the pair only,
   a previous PumpSwap row without fee rate, local exports made before this
-  bit).
+  bit). Read with the provider's amounts, these checks flagged since
+  2026-11-21 14:44:57 UTC 91–93 % of curve trades, 46 % of PumpSwap sells,
+  100 % of inverted-pool buys; with the one rule (167 398 real rows around
+  the change): at most 0.01 % on the curve and normal pools, 0.13–0.57 % of
+  checked inverted-pool rows, as before the change.
 
 ## Event rows (`withEvents`)
 
