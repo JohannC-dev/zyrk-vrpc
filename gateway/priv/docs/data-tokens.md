@@ -66,21 +66,3 @@ then by mint), an async iterator of pages (the SDK follows the cursor).
   for SOL, 6 for USDC, 18 for another quote).
 - A page that needs more than 5 s of work (or 4096 stored blocks) fails with
   `query_work_limit`: narrow the window.
-
-## Token transfers and burns (HTTP)
-
-`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit` returns wallet-to-wallet
-SPL transfers (`kind: "transfer"`) and SPL / Token-2022 burns (`kind: "burn"`)
-for `mint` over `[since_ms, until_ms)` (default: last 7 days; max 31 days;
-`limit` 1 to 1000, default 100), sorted by `(slot, timeMs, kind)`.
-
-- Response: `{mint, decimals, items, truncated, complete, corruptHours,
-  window: {sinceMs, untilMs}, transfersCoverage: {coveredHours, totalHours},
-  burnsCoverage: {coveredHours, totalHours}}`.
-- Each item has `kind` (`"transfer"` or `"burn"`), `mint`, `from` (sender or
-  burn authority), `to` (recipient wallet, `null` for burns), `amount`,
-  `amountRaw`, `decimals`, `slot`, `timeMs` (plus `signer`/`signature` for
-  transfers and `txIndex` for burns).
-- `burnsCoverage` counts sealed hours only (open hours do not have finalized
-  burns yet). Requests exceeding 5 s of server work fail with `429
-  query_work_limit`.
