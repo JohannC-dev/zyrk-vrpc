@@ -1497,7 +1497,9 @@ fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
 
 /// Liquidity rows of both provider formats. `old`: the hour's rows plus a
 /// one-sided deposit (quote only) and a one-sided withdrawal (token only),
-/// as `add` / `remove` rows. `new`: the same rows as `changeLiquidity` rows
+/// then a withdrawal and a one-sided deposit (token only) on a Meteora DAMM
+/// v2 pool (amounts and reserves of live rows of 2026-11-25), as `add` /
+/// `remove` rows. `new`: the same rows as `changeLiquidity` rows
 /// (signed `tokenChange` / `quoteChange`, row and operations, `txIndex`,
 /// `recentBlockhash`), each followed at the end of the hour by its old
 /// copy (`serviceMessage`, line + 1000) when `twins`.
@@ -1523,6 +1525,27 @@ fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
         &[("remove", &lp(), "250.0", "0")],
         ("205999450.0", "85.18"),
         amm_extra,
+    ));
+    let damm_extra = json!({"poolCreatedBy": "meteora-launchpad"});
+    rows.push(row(
+        hour,
+        58,
+        "remove",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[("remove", &lp(), "8887.25877", "0.000398672")],
+        ("30849461.836267", "1044.82070744"),
+        damm_extra.clone(),
+    ));
+    rows.push(row(
+        hour,
+        59,
+        "add",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[("add", &lp(), "1463.069788", "0")],
+        ("30850924.906055", "1044.82070744"),
+        damm_extra,
     ));
     if !new {
         return rows;
@@ -1631,6 +1654,8 @@ fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
             json!([54, mf::EVENT_REMOVE, 300_000_000u64, 120_000_000u64]),
             json!([56, mf::EVENT_ADD, 0, 300_000_000u64]),
             json!([57, mf::EVENT_REMOVE, 250_000_000u64, 0]),
+            json!([58, mf::EVENT_REMOVE, 8_887_258_770u64, 398_672u64]),
+            json!([59, mf::EVENT_ADD, 1_463_069_788u64, 0]),
         ]
     );
     for (new, twins) in [
@@ -1704,7 +1729,9 @@ fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
             "remove",
             "createPool",
             "add",
-            "remove"
+            "remove",
+            "remove",
+            "add"
         ]
     );
     assert_eq!(publish(liquidity_rows(OPEN, true, true))?, published);

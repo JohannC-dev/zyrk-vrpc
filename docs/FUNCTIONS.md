@@ -809,7 +809,15 @@ protocole / créateur / LP n'est pas stockée.
 (2) sont des événements, avec `op = 65535` et leur nature dans `market.event` :
 `migrate` (1, le token quitte sa courbe : `pool` est le nouveau pool pumpswap,
 réserves du nouveau pool), `createPool` (2), `add` (3) et `remove` (4)
-(liquidité : `trader` le fournisseur de liquidité, montants, réserves après),
+(liquidité, pools PumpSwap et Meteora DAMM v2 : `trader` le fournisseur de
+liquidité, montants non signés de la première opération de liquidité de la
+ligne, réserves après ; un changement d'un seul côté a 0 de l'autre côté.
+Depuis novembre 2026 le fournisseur envoie une ligne `changeLiquidity` aux
+montants signés, lue `add` ou `remove` selon le signe (côté token si les
+signes diffèrent, jamais vu sur ces pools), et jusqu'au 1er décembre 2026
+aussi l'ancienne ligne `add`/`remove` de la même transaction : un seul
+événement par changement, à la `line` de la première ; un `id` pris dans ces
+heures avant cette règle désigne la ligne suivante),
 `create` (5, `market.signer` a signé la création, `market.creatorFeeRecipient`
 est le créateur nommé par la courbe ; ils diffèrent pour 17 % des créations).
 Une lecture de token donne tous les événements du mint ; une lecture de wallet
@@ -1861,7 +1869,9 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   `MarketEvent`, celle de `market.event` dans les colonnes), `mint`, `pool`
   (pour une migration, **le nouveau pool PumpSwap**), `trader` (le
   fournisseur de liquidité d'un `add`/`remove`, sinon `null`), `token`/`quote`
-  (montants ajoutés ou retirés, `"0"` sinon), `market` (réserves brutes
+  (montants ajoutés ou retirés, non signés, `"0"` sinon et du côté inchangé
+  d'un changement d'un seul côté ; une ligne `changeLiquidity` du
+  fournisseur est un `add` ou un `remove`), `market` (réserves brutes
   **après** la ligne, frais, signataire), `time`, `order` et `id` =
   `"hour:line:65535"`, l'identifiant de la ligne d'événement de
   `withEvents`. Mêmes valeurs que l'historique relu plus tard. Sans `mint` :

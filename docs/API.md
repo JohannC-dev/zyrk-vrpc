@@ -271,6 +271,10 @@ publication en direct (`publishSeq: null`), de 1 à 100 tokens (`mints=a,b`)
 ou de tous les tokens (sans `mints`), fusionnés : heure par heure, ordre
 on-chain dans l'heure si son `order.t2` est courant (sinon ordre
 fournisseur), événement de pool (`op` 65535) après les trades de sa ligne.
+Une ligne `changeLiquidity` du fournisseur (montants signés, depuis
+novembre 2026) est un événement `add` ou `remove` selon son signe, montants
+non signés ; l'ancienne ligne `add`/`remove` de la même transaction, envoyée
+en plus jusqu'au 1er décembre 2026, n'en est pas un.
 Fenêtre de 7 jours au plus, `limit` ≤ 1000 (500 par défaut). Les trades d'une
 ligne `create` portent `replayCreate: true`. Réponse `200` : `items`,
 `nextCursor` (lié à la portée et à la fenêtre ; `409 cursor_expired` si

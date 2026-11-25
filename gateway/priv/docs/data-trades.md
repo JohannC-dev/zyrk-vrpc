@@ -299,6 +299,17 @@ mint paid, `quoteRaw` = total paid by the row, `tokenRaw` 0, `trader` = the
 recipient if only one, else -1). Skip them (`side[i] === Side.event`) when
 you sum trades; `sideOf` throws on them.
 
+- Liquidity (PumpSwap and Meteora DAMM v2 pools): add 3 = liquidity added,
+  remove 4 = removed, `trader` the liquidity provider, `tokenRaw`/`quoteRaw`
+  the unsigned amounts of the row's first liquidity operation, the reserves
+  after it in `market.*`. A one-sided change (some pools allow it) has 0 on
+  the other side. Since November 2026 the provider sends liquidity as one
+  `changeLiquidity` row with signed amounts (read as add or remove by their
+  sign; the token side decides mixed signs, never seen on these pools) and,
+  until 2026-12-01, also its old `add`/`remove` row of the same transaction:
+  each change is one event. In hours received with both, the event is the
+  first row's `line`: an `id` taken from those hours before this rule names
+  the next line.
 - Token reads get every event of the mint.
 - Wallet reads get the tokens the wallet created: a `create` row, `trader`
   -1, `market.signer` the wallet, with or without an initial buy (the buy
