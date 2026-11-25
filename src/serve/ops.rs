@@ -307,8 +307,28 @@ pub fn sign(v: Option<&Value>) -> std::cmp::Ordering {
         .map_or(std::cmp::Ordering::Equal, |(n, _)| n.cmp(&0))
 }
 
+/// The operation a pool event reports (trader, amounts, and for a
+/// `changeLiquidity` row its kind): the first `changeLiquidity` operation of
+/// a `changeLiquidity` row, so that a trade listed before it in the same
+/// breakdown cannot make a withdrawal read as a deposit; otherwise (and for
+/// other events) the first operation. Same rule as `Row::event`.
+pub fn event_op(row: &Value) -> Option<&Value> {
+    let ops = row.get("breakdown").and_then(Value::as_array)?;
+    let liquidity = row.get("action").and_then(Value::as_str)
+        == Some(funrun_proto::columns::market_flags::CHANGE_LIQUIDITY);
+    liquidity
+        .then(|| {
+            ops.iter().find(|o| {
+                o.get("action").and_then(Value::as_str)
+                    == Some(funrun_proto::columns::market_flags::CHANGE_LIQUIDITY)
+            })
+        })
+        .flatten()
+        .or_else(|| ops.first())
+}
+
 /// The pool event value of a row (`market_flags`): its `action`, or for a
-/// `changeLiquidity` row the kind its first operation's changes give
+/// `changeLiquidity` row the kind the changes of its [`event_op`] give
 /// (`market_flags::liquidity_kind`), the operation whose trader and amounts
 /// the event reports (`add` without operation, as its amounts are then 0).
 /// `None` for a trade, an unknown action or a [`liquidity_twin`].
@@ -321,10 +341,7 @@ pub fn pool_event_code(row: &Value) -> Option<u8> {
     if action != mf::CHANGE_LIQUIDITY {
         return mf::event_kind(action);
     }
-    let op = row
-        .get("breakdown")
-        .and_then(Value::as_array)
-        .and_then(|b| b.first());
+    let op = event_op(row);
     let side = |k: &str| sign(op.and_then(|o| o.get(k)));
     Some(mf::liquidity_kind(side("tokenChange"), side("quoteChange")))
 }
@@ -615,6 +632,24 @@ mod tests {
         // 5.677595567 * 150.5 = 854.478132833...
         assert_eq!(v[0].usd_micro, Some(854_478_133));
         assert_eq!(v[0].quote_price_sol.as_deref(), Some("0.00675"));
+    }
+
+    #[test]
+    fn a_withdrawal_after_a_trade_in_its_breakdown_stays_a_remove() {
+        use funrun_proto::columns::market_flags as mf;
+        let row = serde_json::json!({
+            "action": "changeLiquidity",
+            "pool": "pump-amm",
+            "breakdown": [
+                {"action": "buy", "trader": "B", "tokenAmount": 10.0, "quoteAmount": 1.0},
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": -5.0, "quoteChange": -0.5}
+            ]
+        });
+        assert_eq!(pool_event_code(&row), Some(mf::EVENT_REMOVE));
+        assert_eq!(event_op(&row).unwrap()["trader"], "L");
+        // Without a `changeLiquidity` operation, the first operation.
+        let other = serde_json::json!({"action": "remove", "breakdown": [{"action": "remove", "trader": "R"}]});
+        assert_eq!(event_op(&other).unwrap()["trader"], "R");
     }
 
     #[test]

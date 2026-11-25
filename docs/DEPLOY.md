@@ -1429,8 +1429,22 @@ liquidité et ne verrait plus aucun événement `add` / `remove`.
 
 Retour arrière : comme pour la règle 2 (`DELETE FROM meta WHERE
 key='norm_skips_rules'` avant de redéployer). Un ancien binaire relit les
-heures écrites par celui-ci sans erreur (champs en plus ignorés), avec les
-défauts ci-dessus.
+heures écrites par celui-ci sans erreur (champs en plus ignorés), mais ces
+heures n'ont plus les vieilles copies `add` / `remove` : il n'y voit **aucun**
+événement de liquidité et compte toutes leurs opérations `changeLiquidity`
+comme rejets (heures incomplètes) jusqu'au redéploiement.
+
+Identifiants d'événements : l'id d'un événement vient de `heure:ligne`. Dans
+les heures écrites pendant le double envoi (lignes `changeLiquidity` et
+copies), l'événement passe de la ligne de la copie à celle de
+`changeLiquidity` (la ligne d'avant) : son id et sa position changent de 1.
+funrun suit les événements par `publishSeq`, pas par id ; un client qui
+aurait gardé un id de ces heures ne le retrouve plus.
+
+Sens d'un changement : lu sur la première opération `changeLiquidity` de la
+ligne (`ops::event_op`, `Row::event`), pas sur la première opération tout
+court, pour qu'un trade listé avant dans le même `breakdown` ne fasse pas lire
+un retrait comme un dépôt.
 
 ### Noms des tokens (`tokens.t2`)
 

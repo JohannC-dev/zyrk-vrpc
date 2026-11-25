@@ -459,11 +459,7 @@ pub fn pool_event_in_order(
     let dec_t = u8::try_from(row.get("decimals")?.as_u64()?).ok()?;
     let dec_q = ops::quote_decimals(row, quote)?;
     let create = code == funrun_proto::columns::market_flags::EVENT_CREATE;
-    let op = row
-        .get("breakdown")
-        .and_then(Value::as_array)
-        .and_then(|b| b.first())
-        .filter(|_| !create);
+    let op = ops::event_op(row).filter(|_| !create);
     let raw = |token: bool, d: u8| {
         op.and_then(|o| ops::liquidity_raw(o, token, d))
             .unwrap_or(0)

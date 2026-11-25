@@ -621,12 +621,25 @@ impl<'a> Row<'a> {
 
     /// A pool event of the row (`with_events`): its kind (see
     /// `market_flags::EVENT_*`) and, for a liquidity change, the trader and
-    /// amounts of its first operation. A fee distribution (read with
+    /// amounts of its `changeLiquidity` operation (`ops::event_op`), otherwise its first operation. A fee distribution (read with
     /// [`ROW_SPEC_MARKET`]): its recipient when it has only one, token
     /// amount 0, quote amount the total paid (in `feeMint`).
     pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
         use funrun_proto::columns::market_flags as k;
-        let op = self.ops.iter().flatten().flatten().next();
+        let liquidity = as_str(self.get(ACTION)) == Some(k::CHANGE_LIQUIDITY);
+        // `ops::event_op`: the first `changeLiquidity` operation of such a
+        // row, otherwise the first operation.
+        let mut all = self.ops.iter().flatten().flatten();
+        let op = liquidity
+            .then(|| {
+                self.ops
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .find(|o| as_str(o[OP_ACTION].as_ref()) == Some(k::CHANGE_LIQUIDITY))
+            })
+            .flatten()
+            .or_else(|| all.next());
         let kind = match as_str(self.get(ACTION))? {
             "distributeFees" => {
                 let kind = match as_str(self.x[X_FEE_TYPE].as_ref()) {
