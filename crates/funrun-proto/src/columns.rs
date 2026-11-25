@@ -515,9 +515,42 @@ pub mod market_flags {
     ];
 
     /// The event value of a provider `action`, `None` for a trade or an
-    /// unknown action.
+    /// unknown action. [`CHANGE_LIQUIDITY`] has no fixed value: see
+    /// [`liquidity_kind`].
     pub fn event_kind(action: &str) -> Option<u8> {
         EVENTS.iter().find(|e| e.1 == action).map(|e| e.0)
+    }
+
+    /// The provider action of a liquidity change since November 2026
+    /// (pumpapi; `add` / `remove` stop on 2026-12-01): one action for
+    /// deposits and withdrawals, with signed `tokenChange` / `quoteChange`
+    /// (row and breakdown operations) instead of `tokenAmount` /
+    /// `quoteAmount`, positive when liquidity is added. Read as
+    /// [`EVENT_ADD`] or [`EVENT_REMOVE`] ([`liquidity_kind`] of the row's
+    /// first operation, amounts its absolute changes): readers, the live
+    /// publication and `poolEvent` triggers keep the kinds `add` / `remove`.
+    pub const CHANGE_LIQUIDITY: &str = "changeLiquidity";
+
+    /// The kind of a liquidity change from the signs of its token and quote
+    /// changes: [`EVENT_REMOVE`] when the token side is negative, or zero
+    /// with a negative quote side; [`EVENT_ADD`] otherwise (a one-sided
+    /// deposit, nothing changed). The token side decides a change of mixed
+    /// signs (a rebalancing; seen only on Meteora DLMM rows, never on the
+    /// pools indexed): its amounts are then given unsigned, as the old
+    /// `add` / `remove` rows gave them.
+    pub fn liquidity_kind(token: std::cmp::Ordering, quote: std::cmp::Ordering) -> u8 {
+        use std::cmp::Ordering::{Equal, Less};
+        if token == Less || (token == Equal && quote == Less) {
+            EVENT_REMOVE
+        } else {
+            EVENT_ADD
+        }
+    }
+
+    /// A provider `action` that is a pool event: one of [`EVENTS`] or
+    /// [`CHANGE_LIQUIDITY`].
+    pub fn is_event_action(action: &str) -> bool {
+        action == CHANGE_LIQUIDITY || event_kind(action).is_some()
     }
 
     /// The name of an event value.
@@ -1079,6 +1112,35 @@ pub trait HistoryReader: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `changeLiquidity` is an event action of no public kind of its own:
+    /// `add` or `remove` by the signs of its changes.
+    #[test]
+    fn liquidity_changes_are_add_or_remove_by_sign() {
+        use market_flags as mf;
+        use std::cmp::Ordering::{Equal as Z, Greater as P, Less as N};
+        for (token, quote, kind) in [
+            (P, P, mf::EVENT_ADD),
+            (N, N, mf::EVENT_REMOVE),
+            (Z, P, mf::EVENT_ADD),
+            (Z, N, mf::EVENT_REMOVE),
+            (P, Z, mf::EVENT_ADD),
+            (N, Z, mf::EVENT_REMOVE),
+            (N, P, mf::EVENT_REMOVE),
+            (P, N, mf::EVENT_ADD),
+            (Z, Z, mf::EVENT_ADD),
+        ] {
+            assert_eq!(
+                mf::liquidity_kind(token, quote),
+                kind,
+                "{token:?} {quote:?}"
+            );
+        }
+        assert!(mf::is_event_action(mf::CHANGE_LIQUIDITY));
+        assert!(mf::is_event_action("add") && !mf::is_event_action("buy"));
+        assert_eq!(mf::event_kind(mf::CHANGE_LIQUIDITY), None);
+        assert!(mf::EVENTS.iter().all(|e| e.1 != mf::CHANGE_LIQUIDITY));
+    }
 
     fn batch() -> HourBatch {
         let n = 3;

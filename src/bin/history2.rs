@@ -1345,8 +1345,16 @@ const ARCHIVE_MAX_BYTES: u64 = 4 << 30;
 
 /// Archive projection, identical to the THP1 import: every input line counts
 /// for `_archiveLine` (1-based), supported pools (Pump.fun, PumpSwap, Meteora DBC / DAMM v2) are kept.
+/// The old copies of `changeLiquidity` rows are dropped, as live
+/// (`ops::liquidity_twin`; the archives had none on 2026-11-25).
 fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
-    if !token_history::pumpapi::accept_row(&row) {
+    if !token_history::pumpapi::accept_row(&row)
+        || token_history::serve::ops::liquidity_twin(
+            row.get("action").and_then(Value::as_str),
+            row.get(token_history::serve::ops::SERVICE_MESSAGE)
+                .is_some(),
+        )
+    {
         return Ok(None);
     }
     let o = row.as_object_mut().context("event object")?;
@@ -2587,6 +2595,9 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     let (mut received, mut kept, mut duplicates, mut before_handoff, mut late) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recent: HashMap<[u8; 32], i64> = HashMap::new();
+    // Old `add` / `remove` copies of `changeLiquidity` rows (until 2026-12-01).
+    let mut twins = token_history::pumpapi::LiquidityTwins::default();
+    let mut liquidity_copies = 0u64;
     let mut backoff = 1u64;
     let mut last_log = Instant::now();
     let mut last_flush = Instant::now();
@@ -2636,7 +2647,8 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                     eprintln!(
                         "{}",
                         json!({"received": received, "kept": kept, "duplicates": duplicates,
-                        "before_handoff": before_handoff, "late": late, "open_hours": js.open.len()})
+                        "before_handoff": before_handoff, "late": late, "liquidity_copies": liquidity_copies,
+                        "open_hours": js.open.len()})
                     );
                 }
             }
@@ -2718,6 +2730,10 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                             .unwrap_or(rx.div_euclid(HOUR_MS));
                     }
                     live_transfers.entry(h).or_default().extend(ts_rows);
+                    continue;
+                }
+                if twins.is_copy(&row) {
+                    liquidity_copies += 1;
                     continue;
                 }
                 let ts = row["timestamp"].as_i64().unwrap_or(rx);

@@ -101,7 +101,11 @@ const PAGE: usize = 4096;
 /// 4: liquidity operations (`add`, `remove`) and the other pool-event
 /// operations are no longer rejected operations (`ops::pool_event_op`):
 /// their times leave the runs' rejected times.
-pub const RULES: u32 = 4;
+/// 5: `changeLiquidity` rows (pumpapi, signed `tokenChange` /
+/// `quoteChange`) are `add` / `remove` events and their operations are not
+/// rejected; the old `add` / `remove` copy beside each of them
+/// (`serviceMessage`, until 2026-12-01) is no event (`ops::liquidity_twin`).
+pub const RULES: u32 = 5;
 const HOUR_MS: i64 = 3_600_000;
 const FOOTER: usize =
     4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4 + 4;

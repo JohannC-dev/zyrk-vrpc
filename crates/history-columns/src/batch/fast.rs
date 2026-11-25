@@ -62,7 +62,9 @@ impl Memo {
                 USDC_MINT => USDC,
                 _ => 0,
             };
-            if mf::event_kind(s).is_some() {
+            // `changeLiquidity` too: its event (or none, for an old copy
+            // beside it) is `Row::event`'s, on the row path.
+            if mf::is_event_action(s) {
                 c |= EVENT;
             }
             if token_history::serve::ops::pool_event_op(Some(s)) {

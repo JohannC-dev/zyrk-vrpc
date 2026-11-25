@@ -51,21 +51,41 @@ pub(crate) const PRICE: usize = 20;
 /// Provider price of the quote mint in SOL (`quotePriceSol`): the SOL leg
 /// of a non-SOL-quoted trade (multihop `SOL -> quote -> token`).
 pub(crate) const QUOTE_PRICE_SOL: usize = 21;
-pub(crate) const FIELDS: usize = 22;
+/// `serviceMessage`: only its presence is read, on an old `add` / `remove`
+/// row sent beside its `changeLiquidity` row (`ops::liquidity_twin`).
+pub(crate) const SERVICE_MESSAGE: usize = 22;
+pub(crate) const FIELDS: usize = 23;
 
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
 const OP_TOKEN: usize = 2;
 const OP_QUOTE: usize = 3;
-const OP_ELIDED: usize = 4;
+/// Signed changes of a `changeLiquidity` operation (`market_flags::CHANGE_LIQUIDITY`).
+const OP_TOKEN_CHANGE: usize = 4;
+const OP_QUOTE_CHANGE: usize = 5;
+/// Fields of an operation in [`OpFields`].
+pub(crate) const OP_FIELDS: usize = 6;
+const OP_ELIDED: usize = 6;
 
+/// The [`OpFields`] in their order, then the elision mask.
 static OP_SPEC: Spec = Spec::Fields(&[
     ("action", Spec::Value),
     ("trader", Spec::Value),
     ("tokenAmount", Spec::Value),
     ("quoteAmount", Spec::Value),
+    ("tokenChange", Spec::Value),
+    ("quoteChange", Spec::Value),
     (token_history::history::ELIDED, Spec::Value),
 ]);
+/// [`OpFields`] names (`row::from_value`).
+const OP_NAMES: [&str; OP_FIELDS] = [
+    "action",
+    "trader",
+    "tokenAmount",
+    "quoteAmount",
+    "tokenChange",
+    "quoteChange",
+];
 /// Projection of a stored row: the [`Row`] fields, then `breakdown`.
 pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
     ("mint", Spec::Value),
@@ -90,6 +110,7 @@ pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
     ("signature", Spec::Value),
     ("price", Spec::Value),
     ("quotePriceSol", Spec::Value),
+    ("serviceMessage", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
 ]);
 /// Fields of a stored row read only for `with_market` (after `breakdown` in
@@ -160,6 +181,7 @@ pub(crate) static ROW_SPEC_MARKET: Spec = Spec::Fields(&[
     ("signature", Spec::Value),
     ("price", Spec::Value),
     ("quotePriceSol", Spec::Value),
+    ("serviceMessage", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
     ("tokensInPool", Spec::Value),
     ("quoteInPool", Spec::Value),
@@ -183,9 +205,9 @@ pub(crate) fn row_spec(market: bool) -> &'static Spec {
     if market { &ROW_SPEC_MARKET } else { &ROW_SPEC }
 }
 
-/// One operation of `breakdown`: action, trader, tokenAmount, quoteAmount.
-/// `None` when the element is not an object.
-pub(crate) type OpFields<'a> = Option<[Option<V<'a>>; 4]>;
+/// One operation of `breakdown`: action, trader, tokenAmount, quoteAmount,
+/// tokenChange, quoteChange. `None` when the element is not an object.
+pub(crate) type OpFields<'a> = Option<[Option<V<'a>>; OP_FIELDS]>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Row<'a> {
@@ -289,6 +311,11 @@ pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
         V::Num(t) | V::Str(t) => dec_str(t),
         _ => None,
     }
+}
+
+/// `ops::sign`: the sign of a decimal, `Equal` when absent or unreadable.
+pub(crate) fn sign(v: Option<&V<'_>>) -> std::cmp::Ordering {
+    dec(v).map_or(std::cmp::Ordering::Equal, |(n, _)| n.cmp(&0))
 }
 
 /// `ops::raw_units`.
@@ -599,6 +626,7 @@ impl<'a> Row<'a> {
     /// amount 0, quote amount the total paid (in `feeMint`).
     pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
         use funrun_proto::columns::market_flags as k;
+        let op = self.ops.iter().flatten().flatten().next();
         let kind = match as_str(self.get(ACTION))? {
             "distributeFees" => {
                 let kind = match as_str(self.x[X_FEE_TYPE].as_ref()) {
@@ -617,17 +645,37 @@ impl<'a> Row<'a> {
                 };
                 return Some((kind, trader, 0, total));
             }
+            _ if self.liquidity_twin() => return None,
+            k::CHANGE_LIQUIDITY => {
+                let side = |i: usize| sign(op.and_then(|o| o[i].as_ref()));
+                k::liquidity_kind(side(OP_TOKEN_CHANGE), side(OP_QUOTE_CHANGE))
+            }
             action => k::event_kind(action)?,
         };
         let ctx = self.ctx(0)?;
-        let op = self.ops.iter().flatten().flatten().next();
+        let amount = |change: usize, amount: usize, decimals: u8| {
+            op.and_then(|o| match &o[change] {
+                Some(v) => signed_raw_units(Some(v), decimals).and_then(i64::checked_abs),
+                None => raw_units(o[amount].as_ref(), decimals),
+            })
+            .unwrap_or(0)
+        };
         let field = |i: usize| op.and_then(|o| o[i].as_ref());
         Some((
             kind,
             as_str(field(OP_TRADER)),
-            raw_units(field(OP_TOKEN), ctx.decimals).unwrap_or(0),
-            raw_units(field(OP_QUOTE), ctx.quote_decimals).unwrap_or(0),
+            amount(OP_TOKEN_CHANGE, OP_TOKEN, ctx.decimals),
+            amount(OP_QUOTE_CHANGE, OP_QUOTE, ctx.quote_decimals),
         ))
+    }
+
+    /// `ops::liquidity_twin`: an old `add` / `remove` row sent beside its
+    /// `changeLiquidity` row, no pool event.
+    pub fn liquidity_twin(&self) -> bool {
+        token_history::serve::ops::liquidity_twin(
+            as_str(self.get(ACTION)),
+            self.get(SERVICE_MESSAGE).is_some(),
+        )
     }
 
     /// A `create` signed by `wallet`.
@@ -706,7 +754,7 @@ pub(crate) fn from_item<'a>(
                 ops.push(None);
                 continue;
             };
-            let mut o: [Option<V<'a>>; 4] = Default::default();
+            let mut o: [Option<V<'a>>; OP_FIELDS] = Default::default();
             for (k, slot) in o.iter_mut().enumerate() {
                 *slot = of[k].as_ref().map(|i| scalar(i, word)).transpose()?;
             }
@@ -824,10 +872,8 @@ pub(crate) fn from_value(v: &serde_json::Value) -> Result<Row<'_>> {
         row.ops = Some(
             ops.iter()
                 .map(|op| {
-                    op.as_object().map(|op| {
-                        ["action", "trader", "tokenAmount", "quoteAmount"]
-                            .map(|k| op.get(k).map(scalar))
-                    })
+                    op.as_object()
+                        .map(|op| OP_NAMES.map(|k| op.get(k).map(scalar)))
                 })
                 .collect(),
         );
@@ -885,6 +931,8 @@ struct JsonRow<'a> {
     breakdown: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "txSigner")]
     tx_signer: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "serviceMessage")]
+    service_message: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "tokensInPool")]
     tokens_in_pool: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "quoteInPool")]
@@ -965,6 +1013,10 @@ struct JsonOp<'a> {
     token_amount: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "quoteAmount")]
     quote_amount: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "tokenChange")]
+    token_change: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quoteChange")]
+    quote_change: Option<&'a RawValue>,
 }
 
 fn json_scalar(raw: &RawValue) -> Result<V<'_>> {
@@ -1009,6 +1061,7 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
     row.f[SIGNATURE] = s(j.signature)?;
     row.f[PRICE] = s(j.price)?;
     row.f[TX_SIGNER] = s(j.tx_signer)?;
+    row.f[SERVICE_MESSAGE] = s(j.service_message)?;
     row.x[0] = s(j.tokens_in_pool)?;
     row.x[1] = s(j.quote_in_pool)?;
     row.x[2] = s(j.v_tokens_in_bonding_curve)?;
@@ -1054,6 +1107,8 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
                 s(o.trader)?,
                 s(o.token_amount)?,
                 s(o.quote_amount)?,
+                s(o.token_change)?,
+                s(o.quote_change)?,
             ]));
         }
         row.ops = Some(ops);

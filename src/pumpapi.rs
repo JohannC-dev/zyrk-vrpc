@@ -21,7 +21,12 @@ pub const OMIT: &[&str] = &[
 /// fields `price`, `priceSol` and `priceUsd` are kept verbatim. Their
 /// semantics (spot vs execution, instant) are not validated; consumers get
 /// them as provider-reported values only. Hours sealed before this change
-/// simply lack the fields.
+/// simply lack the fields. `recentBlockhash` (on every row since November
+/// 2026) is no field any reader or feature uses, and the costliest one: a
+/// 32-byte hash shared by few rows, +11.6 bytes a stored row (+16 %),
+/// measured on 57 410 live rows of 2026-11-25 (73.6 → 85.2 B/row, blocks of
+/// 2048 rows at zstd 19). `txIndex` is kept (+1.5 B/row): the chain order
+/// of the row's transaction in its block.
 pub const OMIT_V2: &[&str] = &[
     "name",
     "symbol",
@@ -34,6 +39,7 @@ pub const OMIT_V2: &[&str] = &[
     "addressLookupTables",
     "tradersInvolved",
     "programsUsed",
+    "recentBlockhash",
 ];
 
 /// What the live journal and the archive projection drop: [`OMIT_V2`] but
@@ -49,6 +55,7 @@ pub const OMIT_PROJECTED: &[&str] = &[
     "addressLookupTables",
     "tradersInvolved",
     "programsUsed",
+    "recentBlockhash",
 ];
 
 /// Supported PumpAPI `pool` values.
@@ -137,6 +144,50 @@ pub fn protocol_from_public(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The old `add` / `remove` copies of `changeLiquidity` rows on the live
+/// stream. From November 2026 until the provider stops them (2026-12-01),
+/// each liquidity change comes twice: its `changeLiquidity` row, then the
+/// old row of the same transaction and pool (same reserves, unsigned
+/// amounts, usually a `serviceMessage`). The live ingester keeps the first
+/// and drops the copy: any `add` / `remove` row with `serviceMessage`
+/// (`ops::liquidity_twin`, the rule readers apply to the hours stored with
+/// copies, and the archive import), and one without it that follows its
+/// `changeLiquidity` row (seen on rows without amounts). Bounded: the copy
+/// follows its row at once.
+#[derive(Default)]
+pub struct LiquidityTwins {
+    recent: std::collections::VecDeque<(String, String)>,
+}
+
+impl LiquidityTwins {
+    const KEEP: usize = 1024;
+
+    /// True for the old copy of a `changeLiquidity` row, to drop: marked
+    /// (`serviceMessage`), or following that row (same `signature` and
+    /// `poolId`). Remembers `changeLiquidity` rows.
+    pub fn is_copy(&mut self, row: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        let s = |k: &str| row.get(k).and_then(Value::as_str);
+        let (Some(action), Some(sig)) = (s("action"), s("signature")) else {
+            return false;
+        };
+        let key = (sig.to_owned(), s("poolId").unwrap_or("").to_owned());
+        match action {
+            "changeLiquidity" => {
+                if self.recent.len() >= Self::KEEP {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(key);
+                false
+            }
+            "add" | "remove" => {
+                row.get(crate::serve::ops::SERVICE_MESSAGE).is_some() || self.recent.contains(&key)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Applies [`OMIT_PROJECTED`] and caps the names.
 pub fn project(o: &mut serde_json::Map<String, serde_json::Value>) {
     for k in OMIT_PROJECTED {
@@ -157,6 +208,21 @@ mod tests {
             .filter(|k| !crate::token_meta::FIELDS.contains(k))
             .collect();
         assert_eq!(projected, super::OMIT_PROJECTED);
+    }
+
+    /// `recentBlockhash` is dropped, `txIndex` and the liquidity changes kept.
+    #[test]
+    fn the_projection_keeps_tx_index_not_the_blockhash() {
+        let mut row = json!({"action": "changeLiquidity", "txIndex": 312,
+            "recentBlockhash": "9sii3YPc4TMEYjuB7woWwZHLNgHnFNZkiYZH1zpN6BG5",
+            "tokenChange": -1.5, "quoteChange": 0.0,
+            "breakdown": [{"action": "changeLiquidity", "tokenChange": -1.5, "quoteChange": 0.0}]});
+        super::project(row.as_object_mut().unwrap());
+        assert_eq!(
+            row,
+            json!({"action": "changeLiquidity", "txIndex": 312, "tokenChange": -1.5, "quoteChange": 0.0,
+                "breakdown": [{"action": "changeLiquidity", "tokenChange": -1.5, "quoteChange": 0.0}]})
+        );
     }
 
     #[test]

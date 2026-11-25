@@ -969,7 +969,12 @@ fn quote_side<E: ChainEntry>(row: &[E]) -> Option<QuotePrev> {
                         (false, false) => return None,
                     };
                     let bps = bps.round().max(0.0) as i128;
-                    Some((i128::from(e.quote_raw()) * bps + 9_999) / 10_000)
+                    // A rate beyond any real one (a garbled row) gives no
+                    // fee bound rather than an overflow.
+                    i128::from(e.quote_raw())
+                        .checked_mul(bps)?
+                        .checked_add(9_999)
+                        .map(|x| x / 10_000)
                 })
                 .collect();
             // The SOL side of an inverted pool takes no fee (fees are taken

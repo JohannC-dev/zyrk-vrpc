@@ -428,7 +428,10 @@ pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
 /// The pool event of a provider row (`market_flags::EVENTS`), in the JSON
 /// shape of an operation: the same values as the `withEvents` row of
 /// history columns (`Row::event`): the trader and amounts of the first
-/// operation (none for a creation), the pool after the row (`market`).
+/// operation (none for a creation), the pool after the row (`market`). A
+/// `changeLiquidity` row is an `add` or a `remove` (`ops::pool_event_code`),
+/// its amounts unsigned (`ops::liquidity_raw`); its old `add` / `remove`
+/// copy is none (`ops::liquidity_twin`).
 /// `None` for a trade, or a row history columns would not read either.
 pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
     pool_event_in_order(row, hour, line, source, &OpOrder::NOT_COVERED)
@@ -442,8 +445,9 @@ pub fn pool_event_in_order(
     source: &str,
     o: &OpOrder,
 ) -> Option<Value> {
-    let action = row.get("action")?.as_str()?;
-    let code = funrun_proto::columns::market_flags::event_kind(action)?;
+    let code = ops::pool_event_code(row)?;
+    // The public kind: `add` / `remove` for a `changeLiquidity` row too.
+    let action = funrun_proto::columns::market_flags::event_name(code)?;
     let protocol = match row.get("pool")?.as_str()? {
         p if crate::pumpapi::is_supported_pool(Some(p)) => p,
         _ => return None,
@@ -460,12 +464,11 @@ pub fn pool_event_in_order(
         .and_then(Value::as_array)
         .and_then(|b| b.first())
         .filter(|_| !create);
-    let raw = |k: &str, d: u8| {
-        op.and_then(|o| o.get(k))
-            .and_then(|v| ops::raw_units(v, d))
+    let raw = |token: bool, d: u8| {
+        op.and_then(|o| ops::liquidity_raw(o, token, d))
             .unwrap_or(0)
     };
-    let (token_raw, quote_raw) = (raw("tokenAmount", dec_t), raw("quoteAmount", dec_q));
+    let (token_raw, quote_raw) = (raw(true, dec_t), raw(false, dec_q));
     let ord = format!("{hour}:{line}:{EVENT_OP}");
     let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
     Some(

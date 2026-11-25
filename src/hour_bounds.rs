@@ -66,8 +66,10 @@ pub fn ensure_columns(db: &Connection) -> Result<()> {
 /// Version of the rule `norm_skips` is counted with, in `meta`
 /// (`norm_skips_rules`). 2: liquidity operations (`add`, `remove`) and the
 /// other pool-event operations are no longer rejected
-/// (`ops::pool_event_op`); before, every hour with one counted it.
-pub const NORM_SKIPS_RULES: &str = "2";
+/// (`ops::pool_event_op`); before, every hour with one counted it. 3: the
+/// operations of `changeLiquidity` rows (pumpapi, since November 2026) are
+/// not rejected either.
+pub const NORM_SKIPS_RULES: &str = "3";
 
 /// Makes the counts written by an older rule unknown again, once (one short
 /// transaction, idempotent; called by `migrate_index`, before any seal of

@@ -1360,6 +1360,78 @@ arrière puis un nouveau déploiement :
 (collecteur arrêté) pour relancer la remise à NULL. Les fichiers dérivés se
 refont seuls (règles dans leur pied).
 
+### Liquidité au nouveau format du fournisseur (`changeLiquidity`)
+
+PumpAPI remplace les lignes de liquidité `add` / `remove` (montants
+`tokenAmount` / `quoteAmount` positifs) par **`changeLiquidity`** :
+`tokenChange` / `quoteChange` signés (positif = ajout, négatif = retrait),
+sur la ligne et dans `breakdown`. Les anciennes lignes s'arrêtent le
+**1er décembre 2026**. Mesuré sur le flux public le 25 novembre : le flux
+envoie **déjà les deux**, sans option d'abonnement (même URL
+`wss://stream.pumpapi.io/`, rien à configurer) : pour chaque transaction, la
+ligne `changeLiquidity`, puis aussitôt la vieille ligne (même signature, même
+pool, mêmes réserves, montants égaux au signe près, champ `serviceMessage`).
+Les archives horaires (`replay.pumpapi.io`) étaient encore à l'ancien format
+seul. Toutes les lignes live portent aussi `txIndex` et `recentBlockhash`.
+
+Ce que fait cette version :
+
+- **Lecture** (une règle, `market_flags::liquidity_kind`) : une ligne
+  `changeLiquidity` est un événement `add` ou `remove` selon le signe de sa
+  première opération (côté token ; côté quote si le token vaut 0 ; `add` si
+  les deux valent 0), montants en valeur absolue. Les noms publics restent
+  `add` / `remove` (`withEvents`, publication live, déclencheurs
+  `poolEvent` de funrun, `order.t2`) : rien ne change pour les utilisateurs.
+  Un dépôt d'un seul côté donne un montant 0 de l'autre côté, comme avant.
+  Signes mélangés (un côté +, l'autre −) : vus seulement sur Meteora DLMM, pas
+  sur les pools indexés ; le signe du token décide.
+- **Les vieilles copies** : une ligne `add` / `remove` avec `serviceMessage`
+  n'est plus un événement ni un rejet (`ops::liquidity_twin`) : les heures
+  déjà stockées avec les deux lignes ne comptent l'événement qu'une fois. Le
+  collecteur live jette ces copies (aussi celles sans `serviceMessage` qui
+  suivent leur ligne `changeLiquidity`), l'import d'archive celles marquées.
+  Compteur `liquidity_copies` dans le journal du collecteur (toutes les
+  60 s).
+- **`recentBlockhash` n'est plus gardé** (aucune fonction ne s'en sert) :
+  mesuré sur 57 410 lignes live, **+11,6 octets par ligne stockée (+16 %)**.
+  `txIndex` est gardé (+1,5 octet par ligne, +2 %).
+
+**Avant cette version, en prod**, depuis que le fournisseur envoie les deux
+formats : chaque opération `changeLiquidity` comptait comme **rejet**
+(heure du token marquée incomplète) et l'événement venait de la vieille
+copie. Les comptes stockés sont refaits comme pour les règles 2, **rien à faire
+à la main** :
+
+- **`hours.norm_skips`** : `meta.norm_skips_rules` passe à **3** ; au
+  démarrage du nouveau `thp2-live`, les heures dont le compte est > 0 sont
+  remises à NULL puis recomptées par le fil de fond (mêmes coûts que la
+  règle 2 ci-dessus : ≈ 8 à 17 h pour 60 jours ; plus vite à la main :
+  `history2 fill-hour-bounds /data/thp2 --workers 4`).
+- **`derived/*/cols.t2`, `signals.t2`, `snap.t2`** : `derived::RULES` passe à
+  **5** : tous refaits par leurs services (mêmes coûts que pour la règle 4 ;
+  `tokenSnapshots` / `creatorHistory` répondent `complete: false` pendant la
+  reconstruction de `snap.t2`). Si la règle 4 (PR 59) n'est pas encore
+  déployée, une seule reconstruction pour les deux.
+- **`wallets.t2`** : pas à refaire. Il ne copie que les lignes d'achat/vente
+  et de création d'un portefeuille ; une lecture portefeuille ne rend comme
+  événements que les créations. `KEEP` gagne `serviceMessage`, `tokenChange`,
+  `quoteChange` pour les lignes à venir.
+- **`order.t2`** (ordre on-chain) : non refait. Dans les heures déjà
+  ordonnées, l'événement `changeLiquidity` d'une transaction a l'ordre
+  « inconnu » (c'est la copie qui avait été appariée) ; les heures ordonnées
+  après le déploiement l'ont.
+
+Ordre : comme pour la règle 2 (arrêter l'ancien `thp2-live` avant de démarrer
+le nouveau ; aucune commande `history2` du nouveau binaire avant). Pas de
+changement de compose Coolify ni de variable. À déployer **avant le
+1er décembre** : après, l'ancien binaire rejetterait toutes les opérations de
+liquidité et ne verrait plus aucun événement `add` / `remove`.
+
+Retour arrière : comme pour la règle 2 (`DELETE FROM meta WHERE
+key='norm_skips_rules'` avant de redéployer). Un ancien binaire relit les
+heures écrites par celui-ci sans erreur (champs en plus ignorés), avec les
+défauts ci-dessus.
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de

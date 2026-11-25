@@ -54,13 +54,14 @@ pub(crate) struct Bail;
 type R<T> = Result<T, Bail>;
 
 const NONE: u32 = u32::MAX;
-/// Operation fields of `row::OP_SPEC`, in its order.
-const OP_FIELDS: usize = 5;
+/// Operation fields of `row::OP_SPEC`, in its order: the `row::OpFields`,
+/// then the elision mask.
+const OP_FIELDS: usize = row::OP_FIELDS + 1;
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
 const OP_TOKEN: usize = 2;
 const OP_QUOTE: usize = 3;
-const OP_ELIDED: usize = 4;
+const OP_ELIDED: usize = row::OP_FIELDS;
 
 /// A key of a recipients map: a dictionary word (sparse objects), or the key
 /// text (dense objects), index in [`Flat::lits`].
@@ -1283,7 +1284,8 @@ impl<'a> Flat<'a> {
     pub(crate) fn element(&self, e: u32) -> Val {
         self.elems[e as usize]
     }
-    /// Field `s` (`OP_SPEC` order: action, trader, tokenAmount, quoteAmount)
+    /// Field `s` (`OP_SPEC` order: action, trader, tokenAmount, quoteAmount,
+    /// tokenChange, quoteChange)
     /// of operation object `k`, elided fields restored.
     #[inline]
     pub(crate) fn op(&self, k: u32, s: usize) -> Val {
@@ -1323,7 +1325,7 @@ impl<'a> Flat<'a> {
             for e in elements {
                 ops.push(match self.element(e) {
                     Val::Obj(k) => {
-                        let mut op: [Option<V<'t>>; 4] = Default::default();
+                        let mut op: [Option<V<'t>>; row::OP_FIELDS] = Default::default();
                         for (s, slot) in op.iter_mut().enumerate() {
                             *slot = self.v(self.op(k, s), w)?;
                         }

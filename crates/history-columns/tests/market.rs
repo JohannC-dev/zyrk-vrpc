@@ -1494,3 +1494,219 @@ fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
     }
     Ok(())
 }
+
+/// Liquidity rows of both provider formats. `old`: the hour's rows plus a
+/// one-sided deposit (quote only) and a one-sided withdrawal (token only),
+/// as `add` / `remove` rows. `new`: the same rows as `changeLiquidity` rows
+/// (signed `tokenChange` / `quoteChange`, row and operations, `txIndex`,
+/// `recentBlockhash`), each followed at the end of the hour by its old
+/// copy (`serviceMessage`, line + 1000) when `twins`.
+fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
+    let amm_extra = json!({"poolCreatedBy": "pump", "virtualQuoteInPool": n("17.5")});
+    let mut rows = hour_rows(hour);
+    rows.push(row(
+        hour,
+        56,
+        "add",
+        "pump-amm",
+        &amm(),
+        &[("add", &lp(), "0", "0.3")],
+        ("205999700.0", "85.18"),
+        amm_extra.clone(),
+    ));
+    rows.push(row(
+        hour,
+        57,
+        "remove",
+        "pump-amm",
+        &amm(),
+        &[("remove", &lp(), "250.0", "0")],
+        ("205999450.0", "85.18"),
+        amm_extra,
+    ));
+    if !new {
+        return rows;
+    }
+    let mut copies = Vec::new();
+    let mut out = Vec::new();
+    for r in rows {
+        let action = r["action"].as_str().unwrap().to_owned();
+        if action != "add" && action != "remove" {
+            out.push(r);
+            continue;
+        }
+        let signed = |v: &Value| -> Value {
+            let zero = token_history::history::dec(v).unwrap().0 == 0;
+            if action == "remove" && !zero {
+                n(&format!("-{v}"))
+            } else {
+                v.clone()
+            }
+        };
+        let mut c = r.clone();
+        let o = c.as_object_mut().unwrap();
+        o.insert("action".into(), "changeLiquidity".into());
+        let first = r["breakdown"][0].clone();
+        o.insert("tokenChange".into(), signed(&first["tokenAmount"]));
+        o.insert("quoteChange".into(), signed(&first["quoteAmount"]));
+        o.insert("txIndex".into(), 312.into());
+        o.insert(
+            "recentBlockhash".into(),
+            "9sii3YPc4TMEYjuB7woWwZHLNgHnFNZkiYZH1zpN6BG5".into(),
+        );
+        for op in o["breakdown"].as_array_mut().unwrap() {
+            let op = op.as_object_mut().unwrap();
+            let (t, q) = (
+                op.remove("tokenAmount").unwrap(),
+                op.remove("quoteAmount").unwrap(),
+            );
+            op.insert("action".into(), "changeLiquidity".into());
+            op.insert("tokenChange".into(), signed(&t));
+            op.insert("quoteChange".into(), signed(&q));
+        }
+        let mut copy = r.clone();
+        copy["serviceMessage"] = "'add' and 'remove' events will be turned off on December 1, 2026. Switch to 'changeLiquidity' (already available)".into();
+        copy["txIndex"] = 312.into();
+        copy["_archiveLine"] = (r["_archiveLine"].as_u64().unwrap() + 1000).into();
+        out.push(c);
+        copies.push(copy);
+    }
+    if twins {
+        out.extend(copies);
+    }
+    out
+}
+
+/// A `changeLiquidity` row reads as the `add` / `remove` row it replaces:
+/// the same batches (events, amounts, reserves, chain flags, rejected
+/// counts) for every flag combination, sealed (blocks and wallet copies)
+/// and open (journal), with or without the old copy beside it, in an hour
+/// of each format; the live publication gives the kinds `add` / `remove`
+/// with the same amounts.
+#[test]
+fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
+    let store = |new: [bool; 2], twins: bool| -> Result<(Built, ColumnsReader)> {
+        let hours: BTreeMap<i64, Vec<Value>> = [
+            (H0, liquidity_rows(H0, new[0], twins)),
+            (H0 + 1, liquidity_rows(H0 + 1, new[1], twins)),
+        ]
+        .into();
+        let built = build(&hours, 7, 64)?;
+        let dir = built.dir.path();
+        let rows: Vec<Value> = liquidity_rows(OPEN, new[1], twins)
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| live(r, i as u64 + 1))
+            .collect();
+        append(dir, OPEN, &rows)?;
+        set_rx(dir, OPEN * H + 3_000_000)?;
+        let open = Arc::new(OpenHours::new());
+        open.tick(dir, now_ms())?;
+        let reader = ColumnsReader::open(dir, Live::Shared(open))?;
+        Ok((built, reader))
+    };
+    let (_old, old) = store([false, false], false)?;
+    let scopes = [
+        Scope::Token(mint()),
+        Scope::Wallet(bot()),
+        Scope::Wallet(lp()),
+    ];
+    let expected: Vec<Vec<HourBatch>> = scopes
+        .iter()
+        .flat_map(|s| every_flag(s, H0 * H, (OPEN + 1) * H))
+        .map(|r| read(&old, r))
+        .collect();
+    // The old rows themselves: complete, the one-sided changes as events.
+    let events: Vec<Value> = market_rows(&read(&old, req(Scope::Token(mint()), true, true)))
+        .into_iter()
+        .filter(|r| {
+            r["hour"] == H0 && (r["event"] == mf::EVENT_ADD || r["event"] == mf::EVENT_REMOVE)
+        })
+        .map(|r| json!([r["line"], r["event"], r["tokenRaw"], r["quoteRaw"]]))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            json!([51, mf::EVENT_ADD, 500_000_000u64, 200_000_000u64]),
+            json!([54, mf::EVENT_REMOVE, 300_000_000u64, 120_000_000u64]),
+            json!([56, mf::EVENT_ADD, 0, 300_000_000u64]),
+            json!([57, mf::EVENT_REMOVE, 250_000_000u64, 0]),
+        ]
+    );
+    for (new, twins) in [
+        ([true, true], false),
+        ([true, true], true),
+        ([false, true], true),
+    ] {
+        let (_b, reader) = store(new, twins)?;
+        let got: Vec<Vec<HourBatch>> = scopes
+            .iter()
+            .flat_map(|s| every_flag(s, H0 * H, (OPEN + 1) * H))
+            .map(|r| read(&reader, r))
+            .collect();
+        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g.len(), e.len(), "request {i}, new {new:?} twins {twins}");
+            for (a, b) in g.iter().zip(e) {
+                let d = history_columns::batch_difference(a, b);
+                assert!(d.is_none(), "request {i}, new {new:?} twins {twins}: {d:?}");
+            }
+        }
+        // Nothing rejected; the sealed hours complete (an open one never is).
+        for b in got.iter().flatten() {
+            assert_eq!(
+                (b.skipped, b.complete),
+                (0, b.hour < OPEN),
+                "hour {}",
+                b.hour
+            );
+        }
+    }
+    // The live publication (`journal::Stream`, the `poolEvent` triggers of
+    // funrun): `add` / `remove`, the copies not published.
+    let publish = |rows: Vec<Value>| -> Result<Vec<Value>> {
+        let mut stream = token_history::serve::journal::Stream::new(0);
+        for (i, r) in rows.into_iter().enumerate() {
+            stream.publish_row(&live(r, i as u64 + 1), OPEN, now_ms(), 30_000)?;
+        }
+        let page = stream.page(
+            0,
+            100,
+            now_ms(),
+            Some(token_history::serve::journal::Filter::Pool),
+        );
+        Ok(page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                json!([
+                    e["kind"],
+                    e["code"],
+                    e["ord"],
+                    e["order"]["ord"],
+                    e["trader"],
+                    e["token"],
+                    e["quote"],
+                    e["market"]
+                ])
+            })
+            .collect())
+    };
+    let published = publish(liquidity_rows(OPEN, false, false))?;
+    let kinds: Vec<&str> = published.iter().filter_map(|e| e[0].as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "create",
+            "create",
+            "migrate",
+            "add",
+            "remove",
+            "createPool",
+            "add",
+            "remove"
+        ]
+    );
+    assert_eq!(publish(liquidity_rows(OPEN, true, true))?, published);
+    Ok(())
+}

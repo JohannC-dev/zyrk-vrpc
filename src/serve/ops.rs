@@ -279,7 +279,68 @@ fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
 /// `rejected_ops` (`hours.norm_skips`), `Row::ops` and its fast path in the
 /// columns crate, `Curves::add_row`.
 pub fn pool_event_op(action: Option<&str>) -> bool {
-    matches!(action, Some("add" | "remove" | "migrate" | "createPool"))
+    matches!(
+        action,
+        Some("add" | "remove" | "changeLiquidity" | "migrate" | "createPool")
+    )
+}
+
+/// The field the provider adds to the old `add` / `remove` rows it still
+/// sends, from November 2026 until 2026-12-01, next to the `changeLiquidity`
+/// row of the same transaction (same signature, pool, reserves; it comes
+/// first): "'add' and 'remove' events will be turned off on December 1".
+pub const SERVICE_MESSAGE: &str = "serviceMessage";
+
+/// An old `add` / `remove` row sent beside its `changeLiquidity` row
+/// ([`SERVICE_MESSAGE`]): not a pool event (the `changeLiquidity` row is
+/// that event), its operations not rejected either ([`pool_event_op`]).
+/// One rule for every reader (`query::pool_event`, `Row::event`,
+/// `order::RowKeys`); the live ingester also drops these copies
+/// (`pumpapi::LiquidityTwins`), this rule reads the hours stored with them.
+pub fn liquidity_twin(action: Option<&str>, service_message: bool) -> bool {
+    service_message && matches!(action, Some("add" | "remove"))
+}
+
+/// The sign of a provider decimal (`Equal` when absent or unreadable).
+pub fn sign(v: Option<&Value>) -> std::cmp::Ordering {
+    v.and_then(dec)
+        .map_or(std::cmp::Ordering::Equal, |(n, _)| n.cmp(&0))
+}
+
+/// The pool event value of a row (`market_flags`): its `action`, or for a
+/// `changeLiquidity` row the kind its first operation's changes give
+/// (`market_flags::liquidity_kind`), the operation whose trader and amounts
+/// the event reports (`add` without operation, as its amounts are then 0).
+/// `None` for a trade, an unknown action or a [`liquidity_twin`].
+pub fn pool_event_code(row: &Value) -> Option<u8> {
+    use funrun_proto::columns::market_flags as mf;
+    let action = row.get("action")?.as_str()?;
+    if liquidity_twin(Some(action), row.get(SERVICE_MESSAGE).is_some()) {
+        return None;
+    }
+    if action != mf::CHANGE_LIQUIDITY {
+        return mf::event_kind(action);
+    }
+    let op = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .and_then(|b| b.first());
+    let side = |k: &str| sign(op.and_then(|o| o.get(k)));
+    Some(mf::liquidity_kind(side("tokenChange"), side("quoteChange")))
+}
+
+/// The unsigned raw amount of a liquidity operation: `tokenChange` /
+/// `quoteChange` (absolute) in a `changeLiquidity` operation, otherwise
+/// `tokenAmount` / `quoteAmount`. `token` picks the side.
+pub fn liquidity_raw(op: &Value, token: bool, decimals: u8) -> Option<i64> {
+    let change = op.get(if token { "tokenChange" } else { "quoteChange" });
+    match change {
+        Some(v) => signed_raw_units(v, decimals).and_then(i64::checked_abs),
+        None => raw_units(
+            op.get(if token { "tokenAmount" } else { "quoteAmount" })?,
+            decimals,
+        ),
+    }
 }
 
 /// Sens et montants bruts d'une opération, `None` si elle est rejetée.

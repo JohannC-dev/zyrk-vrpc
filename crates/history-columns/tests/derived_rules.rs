@@ -14,7 +14,9 @@ use token_history::serve::ops::{SOL_MINT, USDC_MINT};
 /// Rules 2 added a row quoted in a mint of the decimals table to the store
 /// (rules 1's digest is of the store without it). Rules 3: the quote chain
 /// bits of `market.flags`. Rules 4: the `add` operations of the store are no
-/// longer rejected (`ops::pool_event_op`).
+/// longer rejected (`ops::pool_event_op`). Rules 5 added `changeLiquidity`
+/// rows and an old `add` copy (`serviceMessage`) to the store: events and
+/// not rejected since rules 5.
 const DIGESTS: &[(u32, &str)] = &[
     (
         1,
@@ -31,6 +33,10 @@ const DIGESTS: &[(u32, &str)] = &[
     (
         4,
         "aaf1a8072bc7569c8cd98fc6ebca3ebc9b1bc2b90a005a756fae88e677139459",
+    ),
+    (
+        5,
+        "1c76ba3bb31df10f2fd31f5f309be04e062d26e9cd59e9f38a7acc3922c5a335",
     ),
 ];
 
@@ -67,6 +73,16 @@ fn rows(hour: i64) -> Vec<Value> {
         }
         v.push(r);
     }
+    // A withdrawal in the new format, then its old copy.
+    let (m, a) = (address("mint", 1), address("w", 3));
+    let mut c = trade(&m, hour * H + 3_500_000, 60, &[("add", &a, "2", "0.5")]);
+    c["action"] = "changeLiquidity".into();
+    c["breakdown"] = json!([{"action": "changeLiquidity", "trader": a,
+        "tokenChange": serde_json::from_str::<Value>("-2").unwrap(),
+        "quoteChange": serde_json::from_str::<Value>("-0.5").unwrap()}]);
+    let mut copy = trade(&m, hour * H + 3_500_000, 61, &[("remove", &a, "2", "0.5")]);
+    copy["serviceMessage"] = "'add' and 'remove' events will be turned off".into();
+    v.extend([c, copy]);
     v
 }
 

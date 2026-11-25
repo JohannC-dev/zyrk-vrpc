@@ -381,8 +381,23 @@ impl RowKeys {
             Some("create") => Some(Kind::Create),
             Some("createPool") => Some(Kind::CreatePool),
             Some("migrate") => Some(Kind::Migrate),
+            // The old copy of a `changeLiquidity` row: that row stands for
+            // the transaction's event (`ops::liquidity_twin`).
+            Some(a @ ("add" | "remove"))
+                if crate::serve::ops::liquidity_twin(
+                    Some(a),
+                    row.get(crate::serve::ops::SERVICE_MESSAGE).is_some(),
+                ) =>
+            {
+                None
+            }
             Some("add") => Some(Kind::Deposit),
             Some("remove") => Some(Kind::Withdraw),
+            // Signed changes: a deposit or a withdrawal by their sign.
+            Some("changeLiquidity") => match crate::serve::ops::pool_event_code(row) {
+                Some(funrun_proto::columns::market_flags::EVENT_REMOVE) => Some(Kind::Withdraw),
+                _ => Some(Kind::Deposit),
+            },
             Some("distributeFees") => Some(Kind::Fees),
             _ => None,
         };
