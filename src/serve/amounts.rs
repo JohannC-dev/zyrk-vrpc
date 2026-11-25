@@ -18,7 +18,8 @@
 //! [`convert`] brings an older row's operations to the rule; stored rows are
 //! never rewritten (the conversion is a pure function of the row, keyed on
 //! its timestamp, so the same blocks always read the same). Measured
-//! exactness on real rows (`docs/research/trader-amounts.md`): curve exact
+//! exactness on real rows (study of 2026-11-25, on-chain checks of archive
+//! samples; fixture `crates/history-columns/tests/fixtures`): curve exact
 //! for 99 % of trades (both fees rounded up apart), ±1 raw unit otherwise;
 //! PumpSwap sells within 2 raw units (one rounding for the three fees);
 //! PumpSwap buys need the instruction guessed from the row's reserves (see

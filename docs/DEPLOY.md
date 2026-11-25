@@ -1464,8 +1464,14 @@ Ce que fait cette version (`token_history::serve::amounts`) :
   conversion ne dépend que de la ligne et de son horodatage. Les heures qui
   peuvent tenir de telles lignes (jusqu'au 2026-11-21 15 h compris) sont lues
   avec leurs champs de marché (taux de frais, réserves) même sans
-  `withMarket` : un peu plus de décodage pour ces seules heures, qui sortent
-  de la rétention vers le 2026-01-20 ; aucune heure récente ne lit plus.
+  `withMarket` : ≈ +7 % de CPU mesuré sur ces heures, pour **toute lecture
+  depuis les blocs** (aujourd'hui presque toutes les heures stockées sont
+  d'avant le changement), jusqu'à leur sortie de la rétention vers le
+  2027-01-20 ; les colonnes pré-décodées ne paient rien, aucune heure récente
+  ne lit plus. La conversion ne dépend que de l'horodatage : une archive
+  ancienne que le fournisseur réécrirait un jour à la nouvelle règle serait
+  convertie deux fois (il dit ne pas les réécrire ; à revérifier avant tout
+  ré-import d'heures anciennes).
   `order.t2` garde les montants du fournisseur (appariement aux événements de
   chaîne).
 - **Contrôles de chaîne** sur les montants réels : chaque trade est lu au

@@ -2151,6 +2151,20 @@ pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
         let mut seals = Vec::with_capacity(hours.len());
         let mut per: HashMap<(u32, i64), Curves> = HashMap::new();
         let mut whole: HashMap<u32, Curves> = HashMap::new();
+        // Whole-day rows (`hod = -1`) are recomputed only when the day has
+        // some and all 24 of its hours are read here (the day of the switch
+        // has later hours that are not legacy): otherwise every row would go
+        // through `add_row` twice and the whole day sit in memory for nothing.
+        let layout = TokenLayout::of(&db)?;
+        let has_whole: bool = db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE day=?1 AND hod<0)",
+                layout.curves()
+            ),
+            [day],
+            |r| r.get(0),
+        )?;
+        let want_whole = has_whole && hours.len() == 24;
         for &h in hours.iter() {
             seals.push(hour_row(&store.db, h)?);
             // Provider order: blocks by row_start (after a cut, ids are not).
@@ -2168,11 +2182,13 @@ pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
                     }
                     let Some(id) = store.id(m)? else { continue };
                     per.entry((id, h.rem_euclid(24))).or_default().add_row(row);
-                    whole.entry(id).or_default().add_row(row);
+                    if want_whole {
+                        whole.entry(id).or_default().add_row(row);
+                    }
                 }
             }
         }
-        let complete = (0..24).all(|k| store.hours.contains_key(&(day * 24 + k)));
+        let complete = want_whole;
         let tx =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
         let mut same = true;
@@ -2216,21 +2232,19 @@ pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
                 day_updated += 1;
             }
         }
+        // The day's `summary.t2` are removed before the commit too: a crash
+        // between the commit and the removal below would otherwise leave
+        // summaries of the old curves that a later run (finding the curves
+        // already rewritten) never removes. Removed again after the commit,
+        // in case `thp2-derived` wrote one from the old curves meanwhile.
+        if day_updated > 0 {
+            summaries += remove_summaries(dir, &store, hours)?;
+        }
         tx.commit()?;
         updated += day_updated;
         if day_updated > 0 {
             changed_days.push(day);
-            for h in hours.iter() {
-                let Some(name) = store.hours.get(h) else {
-                    continue;
-                };
-                let p = token_history::derived_summary::path(dir, name);
-                match std::fs::remove_file(&p) {
-                    Ok(()) => summaries += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
-                }
-            }
+            remove_summaries(dir, &store, hours)?;
         }
     }
     eprintln!(
@@ -2241,6 +2255,23 @@ pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
             "seconds": started.elapsed().as_secs_f64()})
     );
     Ok(())
+}
+
+/// Removes the `summary.t2` of `hours` (absent ones skipped); how many were.
+fn remove_summaries(dir: &Path, store: &Store, hours: &[i64]) -> Result<u64> {
+    let mut n = 0;
+    for h in hours {
+        let Some(name) = store.hours.get(h) else {
+            continue;
+        };
+        let p = token_history::derived_summary::path(dir, name);
+        match std::fs::remove_file(&p) {
+            Ok(()) => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

@@ -234,3 +234,26 @@ fn old_rows_are_converted_new_ones_kept() -> Result<()> {
     assert!(seen.len() >= 10, "{seen:?}");
     Ok(())
 }
+
+/// The slow decoder (`Row::ops`, used when the fast one cannot read a frame)
+/// converts the old rows exactly as the fast path: both read every flag
+/// combination of the fixture's mints the same.
+#[test]
+fn both_decoders_convert_old_rows_alike() -> Result<()> {
+    let hours = rows(FIXTURE);
+    let built = build(&hours, 2048, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let scopes: Vec<Scope> = hours
+        .values()
+        .flatten()
+        .filter_map(|r| r["mint"].as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Scope::Token)
+        .collect();
+    let since = hours.keys().next().unwrap() * H;
+    let until = (hours.keys().last().unwrap() + 1) * H;
+    let (batches, ops, _) = decoders_agree(&reader, &scopes, since, until);
+    assert!(batches > 0 && ops > 0, "nothing compared");
+    Ok(())
+}
