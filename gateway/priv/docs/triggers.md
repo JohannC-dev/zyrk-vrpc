@@ -38,7 +38,7 @@
 - An `operation` (trade), abridged:
 
   ```json
-  {"id":"hour:line:op","mint":"…","pool":"…","protocol":"pumpfun|pumpswap","trader":"…","signature":"…|null",
+  {"id":"hour:line:op","mint":"…","pool":"…","protocol":"pumpfun|pumpswap|meteora-dbc|meteora-damm-v2","trader":"…","signature":"…|null",
    "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
    "quote":{"mint":"So11111111111111111111111111111111111111112","raw":"…","amount":"…","decimals":9},
    "time":{"ms":0,"receivedMs":0},"order":{"slot":0,"ord":"hour:line:op"},"tx":{"id":0,"index":0,"flags":["bySignature"]},
@@ -51,7 +51,7 @@
   `id` is the trade id of history columns (`operationTradeId(op)`): a trade
   received live and read later in history is recognised.
 - A `poolEvent` delivery is `{kind:"poolEvent", event}`: `event.kind`, `mint`,
-  `pool` (a migration's **new** PumpSwap pool), `trader` (liquidity provider of
+  `pool` (a migration's **new** PumpSwap or Meteora DAMM v2 pool), `trader` (liquidity provider of
   `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed),
   `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
   `id` = `"hour:line:65535"` (its `withEvents` row in history).

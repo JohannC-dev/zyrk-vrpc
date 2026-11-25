@@ -27,9 +27,10 @@ of the loop to stop reading), with
   pools and their quote) and, with `withEvents` and no `side`, its events.
   Trades of tokens priced in it are in the reads of those tokens;
   `volumeSearch({…, quote: mint})` lists them with their volume in that
-  quote. Only pump.fun and PumpSwap are covered: a quote that trades on
-  neither (tokenized stocks, most tokens launched elsewhere: a quarter to
-  40 % of the quotes seen in an hour) has no rows, its read is empty.
+  quote. Pump.fun, PumpSwap, Meteora DBC (`meteora-dbc`) and Meteora DAMM v2
+  (`meteora-damm-v2`) are covered: a quote that trades on none of them
+  (tokenized stocks, tokens launched on other venues) has no rows, its read is
+  empty.
 - Rows in **any quote** (SOL, USDC or another token: about a fifth of the
   tokens traded in an hour are not quoted in SOL) read alike: each trade
   carries `quoteMint` and `quoteDecimals`. Reads never filter by quote: test
@@ -38,7 +39,7 @@ of the loop to stop reading), with
 **A batch** has `hour`, `source` (`"sealed"|"live"`), `complete`, `skipped`,
 `length`, `addresses` (dictionary of this batch) and one typed array per
 field: `line`, `op`, `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell,
-2 event), `protocol` (0 pumpfun, 1 pumpswap), `mint`/`quoteMint`
+2 event), `protocol` (0 pumpfun, 1 pumpswap, 2 meteora-dbc, 3 meteora-damm-v2), `mint`/`quoteMint`
 (`Uint32Array` indexes into `addresses`, always set), `pool`/`trader`
 (indexes into `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw`
 (BigUint64, exact), `tokenDecimals`/`quoteDecimals`,
@@ -263,10 +264,10 @@ trades, off by up to the trade's fees): do not use it. The provider's
 curve), signed values: a provider price, not the pool's price after the
 trade. The service publishes no computed effective reserve or pool price.
 
-Chain checks (token reads with every side only; other reads, and the first
-row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`;
-so is an inverted-pool row of so many operations that its possible fees make
-more than 256 combinations):
+Chain checks (token reads with every side only; other reads, Meteora protocols
+`2` and `3`, and the first row of a pool in the batch, are `chainUnchecked`
+and `quoteChainUnchecked`; so is an inverted-pool row of so many operations
+that its possible fees make more than 256 combinations):
 - `chainBreak` checks the **token** reserve only: the previous row of the
   pool, minus tokens bought, plus tokens sold (and liquidity) does not give
   this row's. Inverted pools: the provider's reserve leaves out the token fee

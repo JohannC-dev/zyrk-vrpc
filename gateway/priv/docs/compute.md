@@ -48,7 +48,7 @@ export default defineProgram({
   or `"any"` (then quote amounts are measured only with `quoteMint` in
   `groupBy`).
 - `where`: a filter on trade fields: `side` (`"buy"`, `"sell"`), `protocol`
-  (`"pumpfun"`, `"pumpswap"`), `token`, `trader`, `quoteMint` (`"SOL"` names
+  (`"pumpfun"`, `"pumpswap"`, `"meteora-dbc"`, `"meteora-damm-v2"`), `token`, `trader`, `quoteMint` (`"SOL"` names
   the SOL mint), `timeMs`, `ageMs` (time since the token's creation),
   `quoteRaw`, `tokenRaw` (exact integers; write values beyond 2^53 as decimal
   strings), `quoteAmount`, `tokenAmount`, `execPrice` (`quoteAmount /

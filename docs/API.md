@@ -68,7 +68,7 @@ garde ses opérations rejetées, `normalizationSkipped`). Les
 opérations d'un token sont celles de ce mint seulement (ses propres pools) :
 les trades des tokens cotés dans ce token sont dans leurs propres lectures,
 et `GET /v1/volume/search?quote=<mint>` les liste. Une devise qui ne s'échange
-ni sur pump.fun ni sur PumpSwap n'a aucune opération.
+ni sur pump.fun, ni sur PumpSwap, ni sur Meteora DBC / DAMM v2 n'a aucune opération.
 
 ## Recherche de tokens par volume
 
@@ -156,10 +156,26 @@ Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux ligne
 (1–16 ms) ; `metadata` ajoute une lecture partielle de bloc à `totals`
 (+1–10 ms), dont le coût reste dominé par la recherche de la création.
 
+## Transferts et burns d'un token
+
+`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit` (privé : `/internal/v1/tokens/{mint}/transfers`)
+renvoie les transferts SPL entre wallets (`kind: "transfer"`) et les burns
+SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut :
+7 derniers jours, 31 jours au plus ; `limit` 1 à 1000, défaut 100), triés par
+`(slot, timeMs, kind)`.
+
+* Réponse : `{mint, decimals, items, truncated, complete, corruptHours, window, transfersCoverage, burnsCoverage}`.
+* Chaque item porte `kind`, `mint`, `from`, `to` (`null` pour un burn),
+  `amount`, `amountRaw`, `decimals`, `slot`, `timeMs` (plus `signer`/`signature`
+  pour un transfert et `txIndex` pour un burn).
+* `burnsCoverage` compte uniquement les heures scellées (les heures ouvertes
+  n'ont pas encore leurs burns finalisés). Au-delà de 5 s de travail serveur :
+  `429 query_work_limit`.
+
 ## Opération
 
 ```json
-{"id":"…32 hex…","mint":"…","pool":"…","protocol":"pumpfun|pumpswap","trader":"…","signature":null,
+{"id":"…32 hex…","mint":"…","pool":"…","protocol":"pumpfun|pumpswap|meteora-dbc|meteora-damm-v2","trader":"…","signature":null,
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So111…","raw":"…","amount":"…","decimals":9},
  "time":{"ms":…,"precision":"provider_timestamp_ms","receivedMs":…},
