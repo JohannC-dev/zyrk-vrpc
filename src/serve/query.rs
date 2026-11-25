@@ -427,10 +427,11 @@ pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
 
 /// The pool event of a provider row (`market_flags::EVENTS`), in the JSON
 /// shape of an operation: the same values as the `withEvents` row of
-/// history columns (`Row::event`): the trader and amounts of the first
-/// operation (none for a creation), the pool after the row (`market`). A
+/// history columns (`Row::event`): the trader and amounts of
+/// `ops::event_total` (a liquidity event: the total of its liquidity
+/// operations; none for a creation), the pool after the row (`market`). A
 /// `changeLiquidity` row is an `add` or a `remove` (`ops::pool_event_code`),
-/// its amounts unsigned (`ops::liquidity_raw`); its old `add` / `remove`
+/// its amounts unsigned; its old `add` / `remove`
 /// copy is none (`ops::liquidity_twin`).
 /// `None` for a trade, or a row history columns would not read either.
 pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
@@ -459,19 +460,18 @@ pub fn pool_event_in_order(
     let dec_t = u8::try_from(row.get("decimals")?.as_u64()?).ok()?;
     let dec_q = ops::quote_decimals(row, quote)?;
     let create = code == funrun_proto::columns::market_flags::EVENT_CREATE;
-    let op = ops::event_op(row).filter(|_| !create);
-    let raw = |token: bool, d: u8| {
-        op.and_then(|o| ops::liquidity_raw(o, token, d))
-            .unwrap_or(0)
+    let (trader, token_raw, quote_raw) = if create {
+        (None, 0, 0)
+    } else {
+        ops::event_total(row, dec_t, dec_q)
     };
-    let (token_raw, quote_raw) = (raw(true, dec_t), raw(false, dec_q));
     let ord = format!("{hour}:{line}:{EVENT_OP}");
     let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
     Some(
         json!({"type":"poolEvent","kind":action,"code":code,"id":id,"mint":mint,
         "pool":row.get("poolId").and_then(Value::as_str).unwrap_or(protocol),
         "protocol":crate::pumpapi::protocol_public_name(protocol),
-        "trader":op.and_then(|o| o.get("trader")).and_then(Value::as_str),
+        "trader":trader,
         "signature":row.get("signature").and_then(Value::as_str),
         "token":{"raw":token_raw.to_string(),"amount":dec_text(token_raw as i128,dec_t as u32),"decimals":dec_t},
         "quote":{"mint":quote,"raw":quote_raw.to_string(),"amount":dec_text(quote_raw as i128,dec_q as u32),"decimals":dec_q},

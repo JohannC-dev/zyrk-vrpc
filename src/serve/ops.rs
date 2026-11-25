@@ -301,36 +301,86 @@ pub fn liquidity_twin(action: Option<&str>, service_message: bool) -> bool {
     service_message && matches!(action, Some("add" | "remove"))
 }
 
-/// The sign of a provider decimal (`Equal` when absent or unreadable).
-pub fn sign(v: Option<&Value>) -> std::cmp::Ordering {
-    v.and_then(dec)
-        .map_or(std::cmp::Ordering::Equal, |(n, _)| n.cmp(&0))
+/// The operations a pool event reports: for a `changeLiquidity` row its
+/// `changeLiquidity` operations, for an old `add` / `remove` row its
+/// operations of that action (a liquidity event reports their total; trades
+/// listed in the same breakdown are not part of it); for other events the
+/// first operation. Same rule as `Row::event`.
+pub fn event_ops(row: &Value) -> impl Iterator<Item = &Value> {
+    let ops = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let liquidity = row
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|a| matches!(*a, "add" | "remove" | "changeLiquidity"));
+    let n = if liquidity.is_some() { ops.len() } else { 1 };
+    ops.iter().take(n).filter(move |o| {
+        liquidity.is_none() || o.get("action").and_then(Value::as_str) == liquidity
+    })
 }
 
-/// The operation a pool event reports (trader, amounts, and for a
-/// `changeLiquidity` row its kind): the first `changeLiquidity` operation of
-/// a `changeLiquidity` row, so that a trade listed before it in the same
-/// breakdown cannot make a withdrawal read as a deposit; otherwise (and for
-/// other events) the first operation. Same rule as `Row::event`.
-pub fn event_op(row: &Value) -> Option<&Value> {
-    let ops = row.get("breakdown").and_then(Value::as_array)?;
-    let liquidity = row.get("action").and_then(Value::as_str)
-        == Some(funrun_proto::columns::market_flags::CHANGE_LIQUIDITY);
-    liquidity
-        .then(|| {
-            ops.iter().find(|o| {
-                o.get("action").and_then(Value::as_str)
-                    == Some(funrun_proto::columns::market_flags::CHANGE_LIQUIDITY)
-            })
-        })
-        .flatten()
-        .or_else(|| ops.first())
+/// The sign of the exact sum of provider decimals (mantissa, scale): the
+/// kind of a liquidity total. Saturating when a term cannot be aligned.
+pub fn dec_sum_sign(terms: impl Iterator<Item = (i128, u32)>) -> std::cmp::Ordering {
+    let (mut sum, mut scale) = (0i128, 0u32);
+    for (n, s) in terms {
+        let up = |v: i128, by: u32| {
+            10i128
+                .checked_pow(by)
+                .and_then(|p| v.checked_mul(p))
+                .unwrap_or(if v < 0 { i128::MIN } else { i128::MAX })
+        };
+        let (a, b) = if s > scale {
+            let a = up(sum, s - scale);
+            scale = s;
+            (a, n)
+        } else {
+            (sum, up(n, scale - s))
+        };
+        sum = a.saturating_add(b);
+    }
+    sum.cmp(&0)
+}
+
+/// The trader of a liquidity total: the one of its first operation when
+/// every operation has it, otherwise none (as a fee distribution to several
+/// wallets).
+pub fn shared_trader<'a>(mut traders: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    let first = traders.next()??;
+    traders.all(|t| t == Some(first)).then_some(first)
+}
+
+/// The trader and unsigned raw amounts of a pool event: the totals of its [`event_ops`] (signed `tokenChange` / `quoteChange`
+/// summed then made absolute, or `tokenAmount` / `quoteAmount` summed),
+/// saturating; unreadable amounts count 0.
+pub fn event_total(row: &Value, dec_t: u8, dec_q: u8) -> (Option<&str>, i64, i64) {
+    let side = |o: &Value, token: bool, d: u8| {
+        let (c, a) = if token {
+            ("tokenChange", "tokenAmount")
+        } else {
+            ("quoteChange", "quoteAmount")
+        };
+        match o.get(c) {
+            Some(v) => signed_raw_units(v, d),
+            None => o.get(a).and_then(|v| raw_units(v, d)),
+        }
+        .unwrap_or(0)
+    };
+    let (mut t, mut q) = (0i64, 0i64);
+    for o in event_ops(row) {
+        t = t.saturating_add(side(o, true, dec_t));
+        q = q.saturating_add(side(o, false, dec_q));
+    }
+    let trader = shared_trader(event_ops(row).map(|o| o.get("trader").and_then(Value::as_str)));
+    (trader, t.saturating_abs(), q.saturating_abs())
 }
 
 /// The pool event value of a row (`market_flags`): its `action`, or for a
-/// `changeLiquidity` row the kind the changes of its [`event_op`] give
-/// (`market_flags::liquidity_kind`), the operation whose trader and amounts
-/// the event reports (`add` without operation, as its amounts are then 0).
+/// `changeLiquidity` row the kind the summed changes of its
+/// [`event_ops`] give (`market_flags::liquidity_kind`; `add` without
+/// operation, as its amounts are then 0).
 /// `None` for a trade, an unknown action or a [`liquidity_twin`].
 pub fn pool_event_code(row: &Value) -> Option<u8> {
     use funrun_proto::columns::market_flags as mf;
@@ -341,23 +391,8 @@ pub fn pool_event_code(row: &Value) -> Option<u8> {
     if action != mf::CHANGE_LIQUIDITY {
         return mf::event_kind(action);
     }
-    let op = event_op(row);
-    let side = |k: &str| sign(op.and_then(|o| o.get(k)));
+    let side = |k: &str| dec_sum_sign(event_ops(row).filter_map(|o| o.get(k).and_then(dec)));
     Some(mf::liquidity_kind(side("tokenChange"), side("quoteChange")))
-}
-
-/// The unsigned raw amount of a liquidity operation: `tokenChange` /
-/// `quoteChange` (absolute) in a `changeLiquidity` operation, otherwise
-/// `tokenAmount` / `quoteAmount`. `token` picks the side.
-pub fn liquidity_raw(op: &Value, token: bool, decimals: u8) -> Option<i64> {
-    let change = op.get(if token { "tokenChange" } else { "quoteChange" });
-    match change {
-        Some(v) => signed_raw_units(v, decimals).and_then(i64::checked_abs),
-        None => raw_units(
-            op.get(if token { "tokenAmount" } else { "quoteAmount" })?,
-            decimals,
-        ),
-    }
 }
 
 /// Sens et montants bruts d'une opération, `None` si elle est rejetée.
@@ -646,10 +681,50 @@ mod tests {
             ]
         });
         assert_eq!(pool_event_code(&row), Some(mf::EVENT_REMOVE));
-        assert_eq!(event_op(&row).unwrap()["trader"], "L");
-        // Without a `changeLiquidity` operation, the first operation.
-        let other = serde_json::json!({"action": "remove", "breakdown": [{"action": "remove", "trader": "R"}]});
-        assert_eq!(event_op(&other).unwrap()["trader"], "R");
+        assert_eq!(event_total(&row, 0, 1), (Some("L"), 5, 5));
+        let other = serde_json::json!({"action": "remove", "breakdown": [{"action": "remove", "trader": "R", "tokenAmount": 3, "quoteAmount": 0.2}]});
+        assert_eq!(event_total(&other, 0, 1), (Some("R"), 3, 2));
+    }
+
+    #[test]
+    fn a_liquidity_event_reports_the_total_of_its_operations() {
+        use funrun_proto::columns::market_flags as mf;
+        // A Meteora DAMM v2 zap: two deposits by one provider, beside a swap.
+        let zap = serde_json::json!({
+            "action": "changeLiquidity",
+            "breakdown": [
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": 10, "quoteChange": 0},
+                {"action": "sell", "trader": "L", "tokenAmount": 7, "quoteAmount": 0.5},
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": 4, "quoteChange": 0.3}
+            ]
+        });
+        assert_eq!(pool_event_code(&zap), Some(mf::EVENT_ADD));
+        assert_eq!(event_total(&zap, 0, 1), (Some("L"), 14, 3));
+        // Two providers: no trader. The summed signs decide the kind.
+        let mixed = serde_json::json!({
+            "action": "changeLiquidity",
+            "breakdown": [
+                {"action": "changeLiquidity", "trader": "A", "tokenChange": 2, "quoteChange": 0.1},
+                {"action": "changeLiquidity", "trader": "B", "tokenChange": -5, "quoteChange": -0.4}
+            ]
+        });
+        assert_eq!(pool_event_code(&mixed), Some(mf::EVENT_REMOVE));
+        assert_eq!(event_total(&mixed, 0, 1), (None, 3, 3));
+        // Old rows: all operations of the row's action.
+        let old = serde_json::json!({"action": "add", "breakdown": [
+            {"action": "add", "trader": "A", "tokenAmount": 1, "quoteAmount": 0.1},
+            {"action": "add", "trader": "A", "tokenAmount": 2, "quoteAmount": 0.2}]});
+        assert_eq!(event_total(&old, 0, 1), (Some("A"), 3, 3));
+        // Saturating, never wrapping.
+        let huge = serde_json::json!({"action": "add", "breakdown": [
+            {"action": "add", "tokenAmount": 9e18, "quoteAmount": 0},
+            {"action": "add", "tokenAmount": 9e18, "quoteAmount": 0}]});
+        assert_eq!(event_total(&huge, 0, 0), (None, i64::MAX, 0));
+        // Other events: the first operation.
+        let migrate = serde_json::json!({"action": "migrate", "breakdown": [
+            {"action": "migrate", "trader": "M", "tokenAmount": 1, "quoteAmount": 0},
+            {"action": "buy", "trader": "X", "tokenAmount": 5, "quoteAmount": 0}]});
+        assert_eq!(event_total(&migrate, 0, 0), (Some("M"), 1, 0));
     }
 
     #[test]

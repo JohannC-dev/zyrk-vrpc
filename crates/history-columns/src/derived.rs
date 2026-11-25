@@ -105,6 +105,8 @@ const PAGE: usize = 4096;
 /// `quoteChange`) are `add` / `remove` events and their operations are not
 /// rejected; the old `add` / `remove` copy beside each of them
 /// (`serviceMessage`, until 2026-12-01) is no event (`ops::liquidity_twin`).
+/// A liquidity event reports the total of the row's liquidity operations
+/// (`ops::event_total`), its trader only when they all share it.
 pub const RULES: u32 = 5;
 const HOUR_MS: i64 = 3_600_000;
 const FOOTER: usize =

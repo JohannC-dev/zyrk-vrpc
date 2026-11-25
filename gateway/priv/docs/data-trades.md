@@ -300,8 +300,10 @@ recipient if only one, else -1). Skip them (`side[i] === Side.event`) when
 you sum trades; `sideOf` throws on them.
 
 - Liquidity (PumpSwap and Meteora DAMM v2 pools): add 3 = liquidity added,
-  remove 4 = removed, `trader` the liquidity provider, `tokenRaw`/`quoteRaw`
-  the unsigned amounts of the row's first liquidity operation, the reserves
+  remove 4 = removed, `trader` the liquidity provider (-1 when the row's
+  liquidity operations have several), `tokenRaw`/`quoteRaw` the unsigned
+  total of all the row's liquidity operations (a Meteora "zap" can list two
+  deposits; trades in the same row are not counted), the reserves
   after it in `market.*`. A one-sided change (some pools allow it) has 0 on
   the other side. Since November 2026 the provider sends liquidity as one
   `changeLiquidity` row with signed amounts (read as add or remove by their

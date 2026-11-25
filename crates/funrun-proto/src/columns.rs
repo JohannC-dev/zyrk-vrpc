@@ -526,8 +526,9 @@ pub mod market_flags {
     /// deposits and withdrawals, with signed `tokenChange` / `quoteChange`
     /// (row and breakdown operations) instead of `tokenAmount` /
     /// `quoteAmount`, positive when liquidity is added. Read as
-    /// [`EVENT_ADD`] or [`EVENT_REMOVE`] ([`liquidity_kind`] of the row's
-    /// first operation, amounts its absolute changes): readers, the live
+    /// [`EVENT_ADD`] or [`EVENT_REMOVE`] ([`liquidity_kind`] of the summed
+    /// changes of the row's liquidity operations, amounts their absolute
+    /// totals): readers, the live
     /// publication and `poolEvent` triggers keep the kinds `add` / `remove`.
     pub const CHANGE_LIQUIDITY: &str = "changeLiquidity";
 

@@ -52,8 +52,9 @@
   received live and read later in history is recognised.
 - A `poolEvent` delivery is `{kind:"poolEvent", event}`: `event.kind`, `mint`,
   `pool` (a migration's **new** PumpSwap or Meteora DAMM v2 pool), `trader` (liquidity provider of
-  `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed,
-  unsigned; `"0"` on the unchanged side of a one-sided change; the
+  `add`/`remove`, `null` when the row's liquidity operations have several),
+  `token.raw`/`quote.raw` (total added or removed by all the row's liquidity
+  operations, unsigned; `"0"` on the unchanged side of a one-sided change; the
   provider's signed `changeLiquidity` rows are `add` or `remove` too),
   `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
   `id` = `"hour:line:65535"` (its `withEvents` row in history).

@@ -313,11 +313,6 @@ pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
     }
 }
 
-/// `ops::sign`: the sign of a decimal, `Equal` when absent or unreadable.
-pub(crate) fn sign(v: Option<&V<'_>>) -> std::cmp::Ordering {
-    dec(v).map_or(std::cmp::Ordering::Equal, |(n, _)| n.cmp(&0))
-}
-
 /// `ops::raw_units`.
 pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
     signed_raw_units(v, decimals).filter(|r| *r >= 0)
@@ -620,27 +615,27 @@ impl<'a> Row<'a> {
     }
 
     /// A pool event of the row (`with_events`): its kind (see
-    /// `market_flags::EVENT_*`) and, for a liquidity change, the trader and
-    /// amounts of its `changeLiquidity` operation (`ops::event_op`), otherwise its first operation. A fee distribution (read with
+    /// `market_flags::EVENT_*`) and the trader and amounts of
+    /// `ops::event_total`: for a liquidity event the total of its liquidity
+    /// operations (`ops::event_ops`; trader only when they all share it),
+    /// otherwise its first operation. A fee distribution (read with
     /// [`ROW_SPEC_MARKET`]): its recipient when it has only one, token
     /// amount 0, quote amount the total paid (in `feeMint`).
     pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
         use funrun_proto::columns::market_flags as k;
-        let liquidity = as_str(self.get(ACTION)) == Some(k::CHANGE_LIQUIDITY);
-        // `ops::event_op`: the first `changeLiquidity` operation of such a
-        // row, otherwise the first operation.
-        let mut all = self.ops.iter().flatten().flatten();
-        let op = liquidity
-            .then(|| {
-                self.ops
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .find(|o| as_str(o[OP_ACTION].as_ref()) == Some(k::CHANGE_LIQUIDITY))
-            })
-            .flatten()
-            .or_else(|| all.next());
-        let kind = match as_str(self.get(ACTION))? {
+        let action = as_str(self.get(ACTION))?;
+        let liquidity = matches!(action, "add" | "remove" | k::CHANGE_LIQUIDITY);
+        // `ops::event_ops`.
+        let ops = || {
+            let n = if liquidity { usize::MAX } else { 1 };
+            self.ops
+                .iter()
+                .flatten()
+                .flatten()
+                .take(n)
+                .filter(move |o| !liquidity || as_str(o[OP_ACTION].as_ref()) == Some(action))
+        };
+        let kind = match action {
             "distributeFees" => {
                 let kind = match as_str(self.x[X_FEE_TYPE].as_ref()) {
                     Some("holders") => k::EVENT_FEE_HOLDERS,
@@ -660,23 +655,31 @@ impl<'a> Row<'a> {
             }
             _ if self.liquidity_twin() => return None,
             k::CHANGE_LIQUIDITY => {
-                let side = |i: usize| sign(op.and_then(|o| o[i].as_ref()));
+                let side = |i: usize| {
+                    token_history::serve::ops::dec_sum_sign(
+                        ops().filter_map(|o| dec(o[i].as_ref())),
+                    )
+                };
                 k::liquidity_kind(side(OP_TOKEN_CHANGE), side(OP_QUOTE_CHANGE))
             }
             action => k::event_kind(action)?,
         };
         let ctx = self.ctx(0)?;
         let amount = |change: usize, amount: usize, decimals: u8| {
-            op.and_then(|o| match &o[change] {
-                Some(v) => signed_raw_units(Some(v), decimals).and_then(i64::checked_abs),
-                None => raw_units(o[amount].as_ref(), decimals),
-            })
-            .unwrap_or(0)
+            ops()
+                .map(|o| {
+                    match &o[change] {
+                        Some(v) => signed_raw_units(Some(v), decimals),
+                        None => raw_units(o[amount].as_ref(), decimals),
+                    }
+                    .unwrap_or(0)
+                })
+                .fold(0i64, i64::saturating_add)
+                .saturating_abs()
         };
-        let field = |i: usize| op.and_then(|o| o[i].as_ref());
         Some((
             kind,
-            as_str(field(OP_TRADER)),
+            token_history::serve::ops::shared_trader(ops().map(|o| as_str(o[OP_TRADER].as_ref()))),
             amount(OP_TOKEN_CHANGE, OP_TOKEN, ctx.decimals),
             amount(OP_QUOTE_CHANGE, OP_QUOTE, ctx.quote_decimals),
         ))

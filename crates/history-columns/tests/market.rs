@@ -1545,6 +1545,35 @@ fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
         &address("damm", 0),
         &[("add", &lp(), "1463.069788", "0")],
         ("30850924.906055", "1044.82070744"),
+        damm_extra.clone(),
+    ));
+    // A zap: two deposits of one provider (the event: their total).
+    rows.push(row(
+        hour,
+        60,
+        "add",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[
+            ("add", &lp(), "100.0", "0"),
+            ("add", &lp(), "50.5", "0.004"),
+        ],
+        ("30851075.406055", "1044.82470744"),
+        damm_extra.clone(),
+    ));
+    // A trade, then withdrawals of two providers: a remove, no trader.
+    rows.push(row(
+        hour,
+        61,
+        "remove",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[
+            ("buy", &bot(), "10.0", "0.0004"),
+            ("remove", &lp(), "20.0", "0.001"),
+            ("remove", &bot(), "5.0", "0.0005"),
+        ],
+        ("30851050.406055", "1044.82390744"),
         damm_extra,
     ));
     if !new {
@@ -1569,7 +1598,13 @@ fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
         let mut c = r.clone();
         let o = c.as_object_mut().unwrap();
         o.insert("action".into(), "changeLiquidity".into());
-        let first = r["breakdown"][0].clone();
+        let first = r["breakdown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["action"] == action.as_str())
+            .unwrap()
+            .clone();
         o.insert("tokenChange".into(), signed(&first["tokenAmount"]));
         o.insert("quoteChange".into(), signed(&first["quoteAmount"]));
         o.insert("txIndex".into(), 312.into());
@@ -1578,6 +1613,9 @@ fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
             "9sii3YPc4TMEYjuB7woWwZHLNgHnFNZkiYZH1zpN6BG5".into(),
         );
         for op in o["breakdown"].as_array_mut().unwrap() {
+            if op["action"] != action.as_str() {
+                continue;
+            }
             let op = op.as_object_mut().unwrap();
             let (t, q) = (
                 op.remove("tokenAmount").unwrap(),
@@ -1588,6 +1626,12 @@ fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
             op.insert("quoteChange".into(), signed(&q));
         }
         let mut copy = r.clone();
+        // The copy with its liquidity operations only: a trade repeated in it would be
+        // read twice, the copy's operations being kept).
+        copy["breakdown"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|op| op["action"] == action.as_str());
         copy["serviceMessage"] = "'add' and 'remove' events will be turned off on December 1, 2026. Switch to 'changeLiquidity' (already available)".into();
         copy["txIndex"] = 312.into();
         copy["_archiveLine"] = (r["_archiveLine"].as_u64().unwrap() + 1000).into();
@@ -1645,17 +1689,29 @@ fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
         .filter(|r| {
             r["hour"] == H0 && (r["event"] == mf::EVENT_ADD || r["event"] == mf::EVENT_REMOVE)
         })
-        .map(|r| json!([r["line"], r["event"], r["tokenRaw"], r["quoteRaw"]]))
+        .map(|r| {
+            json!([
+                r["line"],
+                r["event"],
+                r["tokenRaw"],
+                r["quoteRaw"],
+                r["trader"]
+            ])
+        })
         .collect();
     assert_eq!(
         events,
         [
-            json!([51, mf::EVENT_ADD, 500_000_000u64, 200_000_000u64]),
-            json!([54, mf::EVENT_REMOVE, 300_000_000u64, 120_000_000u64]),
-            json!([56, mf::EVENT_ADD, 0, 300_000_000u64]),
-            json!([57, mf::EVENT_REMOVE, 250_000_000u64, 0]),
-            json!([58, mf::EVENT_REMOVE, 8_887_258_770u64, 398_672u64]),
-            json!([59, mf::EVENT_ADD, 1_463_069_788u64, 0]),
+            json!([51, mf::EVENT_ADD, 500_000_000u64, 200_000_000u64, lp()]),
+            json!([54, mf::EVENT_REMOVE, 300_000_000u64, 120_000_000u64, lp()]),
+            json!([56, mf::EVENT_ADD, 0, 300_000_000u64, lp()]),
+            json!([57, mf::EVENT_REMOVE, 250_000_000u64, 0, lp()]),
+            json!([58, mf::EVENT_REMOVE, 8_887_258_770u64, 398_672u64, lp()]),
+            json!([59, mf::EVENT_ADD, 1_463_069_788u64, 0, lp()]),
+            // The zap: the total of its two deposits.
+            json!([60, mf::EVENT_ADD, 150_500_000u64, 4_000_000u64, lp()]),
+            // Two providers after a trade: a remove, their total, no trader.
+            json!([61, mf::EVENT_REMOVE, 25_000_000u64, 1_500_000u64, null]),
         ]
     );
     for (new, twins) in [
@@ -1731,7 +1787,9 @@ fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
             "add",
             "remove",
             "remove",
-            "add"
+            "add",
+            "add",
+            "remove"
         ]
     );
     assert_eq!(publish(liquidity_rows(OPEN, true, true))?, published);

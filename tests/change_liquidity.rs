@@ -133,3 +133,58 @@ fn one_sided_and_mixed_changes() {
         assert_eq!(ops::rejected_ops(&r), 0);
     }
 }
+
+/// A row with several liquidity operations (a Meteora DAMM v2 zap lists two
+/// deposits): the event is their total, its trader only when they share it;
+/// a trade in the same breakdown is not part of it.
+#[test]
+fn an_event_is_the_total_of_its_liquidity_operations() {
+    let n = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let row = |ops: &[(&str, &str, &str, &str)]| -> Value {
+        let breakdown: Vec<Value> = ops
+            .iter()
+            .map(|(a, w, t, q)| {
+                if *a == "changeLiquidity" {
+                    serde_json::json!({"action": a, "trader": w, "tokenChange": n(t), "quoteChange": n(q)})
+                } else {
+                    serde_json::json!({"action": a, "trader": w, "tokenAmount": n(t), "quoteAmount": n(q)})
+                }
+            })
+            .collect();
+        serde_json::json!({"action": "changeLiquidity", "pool": "meteora-damm-v2", "mint": "M",
+            "quoteMint": ops::SOL_MINT, "decimals": 6, "timestamp": 3_600_000, "block": 5,
+            "breakdown": breakdown})
+    };
+    let event = |r: &Value| {
+        let e = pool_event(r, 1, 1, "live").unwrap();
+        (
+            e["kind"].as_str().map(str::to_owned),
+            e["trader"].as_str().map(str::to_owned),
+            e["token"]["raw"].as_str().map(str::to_owned),
+            e["quote"]["raw"].as_str().map(str::to_owned),
+        )
+    };
+    let s = |v: &str| Some(v.to_owned());
+    let zap = row(&[
+        ("changeLiquidity", "L", "100", "0"),
+        ("changeLiquidity", "L", "50.5", "0.004"),
+    ]);
+    assert_eq!(
+        event(&zap),
+        (s("add"), s("L"), s("150500000"), s("4000000"))
+    );
+    let mixed = row(&[
+        ("changeLiquidity", "A", "1", "0.001"),
+        ("changeLiquidity", "B", "2", "0.002"),
+    ]);
+    assert_eq!(event(&mixed), (s("add"), None, s("3000000"), s("3000000")));
+    let after_trade = row(&[
+        ("buy", "X", "500", "1"),
+        ("changeLiquidity", "L", "-20", "-0.01"),
+        ("changeLiquidity", "L", "-5", "-0.005"),
+    ]);
+    assert_eq!(
+        event(&after_trade),
+        (s("remove"), s("L"), s("25000000"), s("15000000"))
+    );
+}

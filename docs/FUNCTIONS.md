@@ -810,8 +810,10 @@ protocole / créateur / LP n'est pas stockée.
 `migrate` (1, le token quitte sa courbe : `pool` est le nouveau pool pumpswap,
 réserves du nouveau pool), `createPool` (2), `add` (3) et `remove` (4)
 (liquidité, pools PumpSwap et Meteora DAMM v2 : `trader` le fournisseur de
-liquidité, montants non signés de la première opération de liquidité de la
-ligne, réserves après ; un changement d'un seul côté a 0 de l'autre côté.
+liquidité (aucun si les opérations de liquidité de la ligne en ont
+plusieurs), montants non signés du total de toutes les opérations de
+liquidité de la ligne (un « zap » Meteora peut en lister deux ; les trades de
+la même ligne n'y comptent pas), réserves après ; un changement d'un seul côté a 0 de l'autre côté.
 Depuis novembre 2026 le fournisseur envoie une ligne `changeLiquidity` aux
 montants signés, lue `add` ou `remove` selon le signe (côté token si les
 signes diffèrent, jamais vu sur ces pools), et jusqu'au 1er décembre 2026
@@ -1868,8 +1870,10 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   au format d'une opération : `kind` (`"migrate"`…), `code` (valeur de
   `MarketEvent`, celle de `market.event` dans les colonnes), `mint`, `pool`
   (pour une migration, **le nouveau pool PumpSwap**), `trader` (le
-  fournisseur de liquidité d'un `add`/`remove`, sinon `null`), `token`/`quote`
-  (montants ajoutés ou retirés, non signés, `"0"` sinon et du côté inchangé
+  fournisseur de liquidité d'un `add`/`remove`, `null` s'il y en a plusieurs
+  dans la ligne ou pour un autre type), `token`/`quote`
+  (total ajouté ou retiré par toutes les opérations de liquidité de la ligne,
+  non signé, `"0"` sinon et du côté inchangé
   d'un changement d'un seul côté ; une ligne `changeLiquidity` du
   fournisseur est un `add` ou un `remove`), `market` (réserves brutes
   **après** la ligne, frais, signataire), `time`, `order` et `id` =
