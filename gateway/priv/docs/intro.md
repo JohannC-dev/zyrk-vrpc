@@ -1,7 +1,7 @@
 # Zyrk Hosted Functions
 
-> Run your own TypeScript functions next to finalized Pump.fun / PumpSwap
-> trade history on Solana. A function reads history in typed columns, reacts
+> Run your own TypeScript functions next to finalized Pump.fun, PumpSwap,
+> Meteora DBC and Meteora DAMM v2 trade history on Solana. A function reads history in typed columns, reacts
 > to live triggers (trades, volume thresholds, price variations, pool events,
 > timers), runs parallel jobs, keeps state and files, and pushes results to
 > your webhook. The same code replays past events and runs on your machine
