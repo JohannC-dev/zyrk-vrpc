@@ -973,17 +973,25 @@ enum Shape<'a> {
     Flat(Box<crate::flat::Flat<'a>>),
 }
 
+/// Whether the rows of `hour` are read with their market fields: asked for
+/// (`t.market`), or needed by the real-amount rule (an hour that may hold
+/// rows sent before it, `amounts::legacy_hour`: their conversion reads the
+/// fee rate and reserves).
+pub(crate) fn market_fields(t: &Target, hour: i64) -> bool {
+    t.market || token_history::serve::amounts::legacy_hour(hour)
+}
+
 /// Projects `raw`, adding the global ids it needs to `external`.
 fn shape<'a>(
     raw: &'a [u8],
     positions: Option<&[u32]>,
-    t: &Target,
+    market: bool,
     external: &mut Vec<u32>,
 ) -> Result<Shape<'a>> {
     let flat = crate::flat::enabled();
     if flat {
         let t0 = std::time::Instant::now();
-        let f = crate::flat::Flat::decode(raw, positions, t.market);
+        let f = crate::flat::Flat::decode(raw, positions, market);
         crate::profile::add(6, t0);
         if let Some(f) = f {
             crate::flat::counted(crate::flat::Decoded::Flat);
@@ -996,7 +1004,7 @@ fn shape<'a>(
     use crate::flat::Decoded::{Fallback, Tree};
     crate::flat::counted(if flat { Fallback } else { Tree });
     let t0 = std::time::Instant::now();
-    let projected = packed2::project(raw, positions, row::row_spec(t.market));
+    let projected = packed2::project(raw, positions, row::row_spec(market));
     crate::profile::add(6, t0);
     match projected {
         Ok(p) => {
@@ -1097,7 +1105,14 @@ fn read(
         let shapes = group
             .iter()
             .zip(&raws)
-            .map(|(b, raw)| shape(raw, b.positions.as_deref(), t, &mut ids))
+            .map(|(b, raw)| {
+                shape(
+                    raw,
+                    b.positions.as_deref(),
+                    market_fields(t, hour),
+                    &mut ids,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let t0 = std::time::Instant::now();
         resolve(store, &mut ids, external)?;
@@ -1272,7 +1287,12 @@ fn copied(
         for (group, raw) in frames.iter().zip(&raws) {
             crate::profile::count(1, packed2::row_count(raw)? as u64);
             let positions: Vec<u32> = group.iter().map(|a| a.1).collect();
-            shapes.push(shape(raw, Some(&positions), t, &mut ext)?);
+            shapes.push(shape(
+                raw,
+                Some(&positions),
+                market_fields(t, hour),
+                &mut ext,
+            )?);
         }
         let t0 = std::time::Instant::now();
         resolve(store, &mut ext, external)?;

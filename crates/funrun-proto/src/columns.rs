@@ -352,7 +352,9 @@ pub struct HourBatch {
     pub pool: Vec<i32>,
     pub trader: Vec<i32>,
     pub quote_mint: Vec<u32>,
-    // Amounts: raw (exact) and decimal-applied (convenient).
+    // Amounts: raw (exact) and decimal-applied (convenient). What the trader
+    // really paid (buy) or received (sell), fees included (`amounts`: since
+    // 2026-11-21 14:44:57 UTC from the provider, older rows converted).
     pub token_raw: Vec<u64>,
     pub token_decimals: Vec<u8>,
     pub quote_raw: Vec<u64>,
@@ -414,8 +416,11 @@ pub mod market_flags {
     pub const CHAIN_BREAK: u16 = 8;
     /// No token reserve check: no earlier trade of this pool in the batch to
     /// check against (first of the pool in the hour, or a wallet read), an
-    /// earlier inverted-pool row without fee rate, or an inverted-pool row of
-    /// so many operations that its possible fees make more than 256 sums.
+    /// inverted-pool row without fee rate or after one, an inverted-pool row
+    /// of so many operations that its possible fees make more than 256 sums,
+    /// or an inverted-pool row of several operations sent since 2026-11-21
+    /// 14:44:57 UTC (whose token reserve no fee reading explains yet) and
+    /// the row after it.
     pub const CHAIN_UNCHECKED: u16 = 16;
     /// The creator's initial buy, made by the `create` of the token.
     pub const CREATOR_INITIAL_BUY: u16 = 32;
@@ -430,10 +435,13 @@ pub mod market_flags {
     pub const FEE_WITHOUT_TOKEN: u16 = 256;
     /// PumpSwap pool inverted on-chain (wSOL base, token quote; provider
     /// rows with `virtualTokensInPool` and no `virtualQuoteInPool`): its fees
-    /// are taken in tokens. The token reserve is the provider's, which leaves
-    /// out the token fee of the row: a buy of X really leaves
-    /// `ceil(X × 25 / 10 000)` more tokens in the pool (LP fee) and the trader
-    /// gets 0.30 % less than `token_raw`. The chain check accounts for it.
+    /// are taken in tokens. `token_raw` of a buy is what the trader got, net
+    /// of the token fee (the one amount rule; rows sent before 2026-11-21
+    /// 14:44:57 UTC converted): X out of the pool before fees, the trader
+    /// gets X − `ceil(X × 25 / 10 000)` (LP fee, stays in the pool) −
+    /// `ceil(X × (pool fee − 25) / 10 000)` (protocol fee). The token reserve
+    /// is the provider's, which leaves out the token fee of the row's last
+    /// trade. The chain check accounts for both.
     pub const INVERTED_POOL: u16 = 512;
     /// `virtual_token_reserve` is set, whether or not the quote side is.
     /// PumpSwap rows often carry one side only (pools created by pump.fun:
@@ -443,16 +451,21 @@ pub mod market_flags {
     pub const VIRTUAL_QUOTE_RESERVE: u16 = 2048;
     /// The quote (SOL) reserve does not follow from the previous row of the
     /// pool in the batch (token reads with every side, as [`CHAIN_BREAK`]).
-    /// PumpSwap: the effective quote reserve before the row
-    /// (`quote_reserve` ∓ the row's quote flow + its signed
+    /// `quote_raw` is what the trader really paid or got, fees included (the
+    /// one amount rule), while a pool moves by the amount before fees: each
+    /// trade's flow is read both as `quote_raw` and as the amount before the
+    /// pool's fee (pump.fun: also before its protocol fee alone), and the row
+    /// breaks when no reading fits. PumpSwap: the effective quote reserve
+    /// before the row (`quote_reserve` ∓ the row's quote flow + its signed
     /// `virtualQuoteInPool`, which is the value before the trade) differs
-    /// from the previous row's plus that row's quote flow by more than that
-    /// row's possible fees (`quote_raw × max(pool fee, route fee)`, rounded
-    /// up, + 2), plus this row's own fees but its last trade's on a
-    /// multi-operation row, plus the float rounding of reserves above 2^53.
-    /// Inverted pools take no fee on the SOL side: no fee tolerance. Pump.fun
-    /// curve: `quote_reserve` differs from the previous row's plus this
-    /// row's quote flow.
+    /// from the previous row's (`quote_reserve` + its signed virtual
+    /// reserve) by more than that row's possible fees (its flow ×
+    /// max(pool fee, route fee), rounded up, + 2), plus this row's own fees
+    /// but its last trade's on a multi-operation row, plus the float rounding
+    /// of reserves above 2^53. Inverted pools take no fee on the SOL side: no
+    /// fee tolerance, `quote_raw` read as is. Pump.fun curve: `quote_reserve`
+    /// differs from the previous row's plus this row's quote flow by more
+    /// than 2 raw units a trade (fee roundings).
     pub const QUOTE_CHAIN_BREAK: u16 = 4096;
     /// No quote reserve check: every row with [`CHAIN_UNCHECKED`], and rows
     /// whose virtual quote reserve is given on one side of the pair only, or
@@ -515,9 +528,43 @@ pub mod market_flags {
     ];
 
     /// The event value of a provider `action`, `None` for a trade or an
-    /// unknown action.
+    /// unknown action. [`CHANGE_LIQUIDITY`] has no fixed value: see
+    /// [`liquidity_kind`].
     pub fn event_kind(action: &str) -> Option<u8> {
         EVENTS.iter().find(|e| e.1 == action).map(|e| e.0)
+    }
+
+    /// The provider action of a liquidity change since November 2026
+    /// (pumpapi; `add` / `remove` stop on 2026-12-01): one action for
+    /// deposits and withdrawals, with signed `tokenChange` / `quoteChange`
+    /// (row and breakdown operations) instead of `tokenAmount` /
+    /// `quoteAmount`, positive when liquidity is added. Read as
+    /// [`EVENT_ADD`] or [`EVENT_REMOVE`] ([`liquidity_kind`] of the summed
+    /// changes of the row's liquidity operations, amounts their absolute
+    /// totals): readers, the live
+    /// publication and `poolEvent` triggers keep the kinds `add` / `remove`.
+    pub const CHANGE_LIQUIDITY: &str = "changeLiquidity";
+
+    /// The kind of a liquidity change from the signs of its token and quote
+    /// changes: [`EVENT_REMOVE`] when the token side is negative, or zero
+    /// with a negative quote side; [`EVENT_ADD`] otherwise (a one-sided
+    /// deposit, nothing changed). The token side decides a change of mixed
+    /// signs (a rebalancing; seen only on Meteora DLMM rows, never on the
+    /// pools indexed): its amounts are then given unsigned, as the old
+    /// `add` / `remove` rows gave them.
+    pub fn liquidity_kind(token: std::cmp::Ordering, quote: std::cmp::Ordering) -> u8 {
+        use std::cmp::Ordering::{Equal, Less};
+        if token == Less || (token == Equal && quote == Less) {
+            EVENT_REMOVE
+        } else {
+            EVENT_ADD
+        }
+    }
+
+    /// A provider `action` that is a pool event: one of [`EVENTS`] or
+    /// [`CHANGE_LIQUIDITY`].
+    pub fn is_event_action(action: &str) -> bool {
+        action == CHANGE_LIQUIDITY || event_kind(action).is_some()
     }
 
     /// The name of an event value.
@@ -1079,6 +1126,35 @@ pub trait HistoryReader: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `changeLiquidity` is an event action of no public kind of its own:
+    /// `add` or `remove` by the signs of its changes.
+    #[test]
+    fn liquidity_changes_are_add_or_remove_by_sign() {
+        use market_flags as mf;
+        use std::cmp::Ordering::{Equal as Z, Greater as P, Less as N};
+        for (token, quote, kind) in [
+            (P, P, mf::EVENT_ADD),
+            (N, N, mf::EVENT_REMOVE),
+            (Z, P, mf::EVENT_ADD),
+            (Z, N, mf::EVENT_REMOVE),
+            (P, Z, mf::EVENT_ADD),
+            (N, Z, mf::EVENT_REMOVE),
+            (N, P, mf::EVENT_REMOVE),
+            (P, N, mf::EVENT_ADD),
+            (Z, Z, mf::EVENT_ADD),
+        ] {
+            assert_eq!(
+                mf::liquidity_kind(token, quote),
+                kind,
+                "{token:?} {quote:?}"
+            );
+        }
+        assert!(mf::is_event_action(mf::CHANGE_LIQUIDITY));
+        assert!(mf::is_event_action("add") && !mf::is_event_action("buy"));
+        assert_eq!(mf::event_kind(mf::CHANGE_LIQUIDITY), None);
+        assert!(mf::EVENTS.iter().all(|e| e.1 != mf::CHANGE_LIQUIDITY));
+    }
 
     fn batch() -> HourBatch {
         let n = 3;

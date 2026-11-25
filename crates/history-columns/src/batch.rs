@@ -731,26 +731,41 @@ struct Prev {
 /// [`Prev`]'s quote side ([`quote_side`]).
 struct QuotePrev {
     protocol: u8,
-    /// PumpSwap: effective quote reserve before the row. Pump.fun: quote
-    /// reserve after it.
-    effective: i128,
+    /// Quote reserve after the row: PumpSwap's `quoteInPool` plus its
+    /// signed `virtualQuoteInPool` (the value before the row's trade, so
+    /// that this is the effective reserve before the next row), pump.fun's
+    /// `quoteInPool`.
+    after: i128,
     /// The row gave a virtual quote reserve (PumpSwap).
     virtual_given: bool,
-    /// Quote flow of the row into the pool.
+    /// What the row may have moved the pool's quote reserve by
+    /// ([`quote_flows`]): one per reading of its trades' amounts.
+    flows: Vec<Flow>,
+    /// What the row's fees may move the quote reserve by, the most of its
+    /// readings (PumpSwap; `None` when a trade of the row has no fee rate).
+    fees: Option<i128>,
+    /// Trades of the row (each may be off by a rounding of its fees).
+    trades: i128,
+    reserve: u64,
+}
+
+/// One reading of a row's quote flow into the pool, with what its trades'
+/// fees may move the reserve by, and those of its trades but the last: a
+/// multi-operation row's virtual reserve may be the one before its last
+/// trade.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Flow {
     flow: i128,
-    /// What the row's fees may move the quote reserve by (PumpSwap; `None`
-    /// when a trade of the row has no fee rate), and those of its trades
-    /// but the last: a multi-operation row's virtual reserve may be the one
-    /// before its last trade.
     fees: Option<i128>,
     fees_but_last: Option<i128>,
-    reserve: u64,
 }
 
 /// Row interface shared by [`Scan::finish`] and [`crate::slim`] for
 /// [`compute_chain`].
 pub(crate) trait ChainEntry {
     fn line(&self) -> u64;
+    /// Provider timestamp (ms).
+    fn time_ms(&self) -> i64;
     fn pool(&self) -> u32;
     fn side(&self) -> u8;
     fn protocol(&self) -> u8;
@@ -769,6 +784,9 @@ pub(crate) trait ChainEntry {
 impl ChainEntry for Entry {
     fn line(&self) -> u64 {
         self.line
+    }
+    fn time_ms(&self) -> i64 {
+        self.ts
     }
     fn pool(&self) -> u32 {
         self.pool
@@ -825,6 +843,10 @@ impl ChainEntry for Entry {
 /// chain): the previous row's last fee and the fees of every trade of this
 /// row but its last are added.
 ///
+/// Amounts are real ones (`token_history::serve::amounts`, older rows
+/// converted): the tokens of an inverted pool's buy are read back to the
+/// amount before the token fee ([`chain_token`]).
+///
 /// Quote side ([`quote_side`]): PumpSwap's `quoteInPool` ignores the fees
 /// and its `virtualQuoteInPool` is the value before the trade, so the
 /// reserve that follows is the effective one before each row; pump.fun's
@@ -855,22 +877,26 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
             continue;
         }
         let row = &entries[i..j];
+        let unknown_multi = new_inverted_multi(row);
         let after = row[0].reserves();
-        let delta: i128 = row
+        // `None`: an inverted pool's buy without fee rate, whose tokens out
+        // of the pool are unknown.
+        let delta: Option<i128> = row
             .iter()
             .map(|e| {
                 let event = e.event();
-                match (e.side(), event) {
-                    (0, _) | (_, mf::EVENT_REMOVE) => -(e.token_raw() as i128),
-                    (1, _) | (_, mf::EVENT_ADD) => e.token_raw() as i128,
+                Some(match (e.side(), event) {
+                    (0, _) | (_, mf::EVENT_REMOVE) => -(chain_token(e)? as i128),
+                    (1, _) | (_, mf::EVENT_ADD) => chain_token(e)? as i128,
                     _ => 0,
-                }
+                })
             })
             .sum();
         let fees: Vec<Option<Vec<i128>>> = row.iter().map(token_fees).collect();
         let prev = last.get(&pool);
-        let flag = match (checkable, prev, after) {
-            (true, Some(p), Some((t, _))) => {
+        let flag = match (checkable, prev, after, delta) {
+            (true, Some(_), Some(_), _) if unknown_multi => mf::CHAIN_UNCHECKED,
+            (true, Some(p), Some((t, _)), Some(delta)) => {
                 // The previous row's last fee, then this row's but its last.
                 let terms = std::iter::once(p.token_fee.as_ref())
                     .chain(fees[..fees.len() - 1].iter().map(Option::as_ref));
@@ -895,7 +921,7 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
             _ => mf::CHAIN_UNCHECKED,
         };
         let quote = quote_side(row);
-        let quote_flag = if flag == mf::CHAIN_UNCHECKED {
+        let quote_flag = if flag == mf::CHAIN_UNCHECKED && !(checkable && unknown_multi) {
             mf::QUOTE_CHAIN_UNCHECKED
         } else {
             match (prev.and_then(|p| p.quote.as_ref()), &quote) {
@@ -912,7 +938,13 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
                     pool,
                     Prev {
                         token: t,
-                        token_fee: fees.last().cloned().flatten(),
+                        // After a row whose reserve is not understood, the
+                        // next one cannot be judged either.
+                        token_fee: if unknown_multi {
+                            None
+                        } else {
+                            fees.last().cloned().flatten()
+                        },
                         quote,
                     },
                 );
@@ -925,102 +957,194 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
     }
 }
 
+/// A multi-operation row of an inverted PumpSwap pool sent under the
+/// real-amount rule: its token reserve follows no fee reading of
+/// [`inverted_fee_adjustment`] (measured on 2026-11-21 14:45–15:00, buy
+/// then sell rows: about 5 bps of the buy below the old reading, not exactly
+/// any fee), so it is not judged (`CHAIN_UNCHECKED`), nor the pool's next
+/// row; its quote side still is. Older rows of this kind chain as before.
+fn new_inverted_multi<E: ChainEntry>(row: &[E]) -> bool {
+    row.len() > 1
+        && row.iter().any(|e| e.inverted())
+        && !token_history::serve::amounts::legacy(row[0].time_ms())
+}
+
 /// The quote side of a provider row with reserves, `None` without them or
 /// on a protocol without quote check.
+///
+/// Amounts are real ones (`amounts`: what the trader paid or received, fees
+/// included), but the pool's reserve moves by the amount before fees: each
+/// trade is read both ways ([`quote_flows`]).
 fn quote_side<E: ChainEntry>(row: &[E]) -> Option<QuotePrev> {
     if !row[0].has_market() {
         return None;
     }
     let (_, q) = row[0].reserves()?;
-    let flow: i128 = row
-        .iter()
-        .map(|e| {
-            let event = e.event();
-            match (e.side(), event) {
-                (0, _) | (_, mf::EVENT_ADD) => e.quote_raw() as i128,
-                (1, _) | (_, mf::EVENT_REMOVE) => -(e.quote_raw() as i128),
-                _ => 0,
-            }
-        })
-        .sum();
-    match row[0].protocol() {
-        0 => Some(QuotePrev {
-            protocol: 0,
-            effective: i128::from(q),
-            virtual_given: false,
-            flow,
-            fees: Some(0),
-            fees_but_last: Some(0),
-            reserve: q,
-        }),
-        1 => {
-            let trade_fees: Vec<Option<i128>> = row
-                .iter()
-                .filter(|e| e.side() <= 1)
-                .map(|e| {
-                    if !e.has_market() {
-                        return None;
-                    }
-                    let (pf, rf) = (e.pool_fee_bps(), e.route_fee_bps());
-                    let bps = match (pf.is_finite(), rf.is_finite()) {
-                        (true, true) => pf.max(rf),
-                        (true, false) => pf,
-                        (false, true) => rf,
-                        (false, false) => return None,
-                    };
-                    let bps = bps.round().max(0.0) as i128;
-                    Some((i128::from(e.quote_raw()) * bps + 9_999) / 10_000)
-                })
-                .collect();
-            // The SOL side of an inverted pool takes no fee (fees are taken
-            // in tokens there): no fee tolerance, so that a small missing
-            // SOL flow still shows.
-            let inverted = row.iter().any(|e| e.inverted());
-            let (fees, fees_but_last) = if inverted {
-                (Some(0), Some(0))
-            } else {
-                (
-                    trade_fees.iter().copied().sum::<Option<i128>>(),
-                    trade_fees
-                        .iter()
-                        .take(trade_fees.len().saturating_sub(1))
-                        .copied()
-                        .sum::<Option<i128>>(),
-                )
-            };
-            let vqs = row[0].virtual_quote_signed();
-            Some(QuotePrev {
-                protocol: 1,
-                effective: i128::from(q) - flow + i128::from(vqs.unwrap_or(0)),
-                virtual_given: vqs.is_some(),
-                flow,
-                fees,
-                fees_but_last,
-                reserve: q,
-            })
-        }
-        _ => None,
+    let protocol = row[0].protocol();
+    if protocol > 1 {
+        return None;
     }
+    let inverted = row.iter().any(|e| e.inverted());
+    let flows = quote_flows(row, protocol, inverted);
+    let fees = match flows.iter().map(|f| f.fees).collect::<Option<Vec<_>>>() {
+        Some(v) => v.into_iter().max(),
+        None => None,
+    };
+    let vqs = (protocol == 1)
+        .then(|| row[0].virtual_quote_signed())
+        .flatten();
+    Some(QuotePrev {
+        protocol,
+        after: i128::from(q) + i128::from(vqs.unwrap_or(0)),
+        virtual_given: vqs.is_some(),
+        flows,
+        fees,
+        trades: row.iter().filter(|e| e.side() <= 1).count() as i128,
+        reserve: q,
+    })
+}
+
+/// Most readings of a row's flow tried: more and the row is not checked.
+const MAX_FLOWS: usize = 256;
+
+/// The readings of a row's quote flow ([`Flow`]), each trade read as:
+/// - pump.fun: the amount before the fee of the pool's rate, before the
+///   protocol fee alone (some trades pay no creator fee), or the amount
+///   itself (fee-free trades: the mayhem agent);
+/// - PumpSwap: the amount itself or the one before the pool's fee (a sell
+///   moves the pool by the amount before fees; a buy by the amount before
+///   fees (`buy`) or the real spend (`buy_exact_quote_in`), as the provider
+///   reported both since the start), fees bounded at the highest of the
+///   pool and route rates;
+/// - an inverted PumpSwap pool: the amount itself, no fee (fees are taken
+///   in tokens there, so that a small missing SOL flow still shows).
+///
+/// Empty when there are more than [`MAX_FLOWS`] readings.
+fn quote_flows<E: ChainEntry>(row: &[E], protocol: u8, inverted: bool) -> Vec<Flow> {
+    use token_history::serve::amounts::{CURVE_CREATOR_BPS, before_fees, curve_fee, pool_fee};
+    let last_trade = row.iter().rposition(|e| e.side() <= 1);
+    let mut out = vec![Flow {
+        flow: 0,
+        fees: Some(0),
+        fees_but_last: Some(0),
+    }];
+    for (k, e) in row.iter().enumerate() {
+        let real = e.quote_raw();
+        let sign = match (e.side(), e.event()) {
+            (0, _) | (_, mf::EVENT_ADD) => 1i128,
+            (1, _) | (_, mf::EVENT_REMOVE) => -1,
+            _ => continue,
+        };
+        // (amount moving the pool, its fee bound)
+        let mut reads: Vec<(u64, Option<i128>)> = Vec::new();
+        if e.side() > 1 {
+            reads.push((real, Some(0)));
+        } else if protocol == 0 {
+            let buy = e.side() == 0;
+            reads.push((real, Some(0)));
+            if let Some(bps) = whole_bps(e.pool_fee_bps()) {
+                let mut add = |bps: u32| {
+                    for a in before_fees(real, bps, buy, curve_fee) {
+                        reads.push((a, Some(0)));
+                    }
+                };
+                add(bps);
+                if bps > CURVE_CREATOR_BPS {
+                    add(bps - CURVE_CREATOR_BPS);
+                }
+            }
+        } else {
+            let (pf, rf) = (e.pool_fee_bps(), e.route_fee_bps());
+            let most = match (whole_bps(pf), whole_bps(rf)) {
+                (Some(p), Some(r)) => Some(p.max(r)),
+                (p, r) => p.or(r),
+            };
+            let bound = |a: u64| -> Option<i128> {
+                if inverted {
+                    return Some(0);
+                }
+                // A rate beyond any real one (a garbled row) gives no fee
+                // bound rather than an overflow.
+                let bps = most?;
+                Some(i128::from(pool_fee(a, bps)))
+            };
+            reads.push((real, bound(real)));
+            if !inverted && let Some(bps) = whole_bps(pf).or(most) {
+                for a in before_fees(real, bps, e.side() == 0, pool_fee) {
+                    reads.push((a, bound(a)));
+                }
+            }
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        let trade = e.side() <= 1;
+        let but_last = Some(k) != last_trade;
+        let mut next = Vec::with_capacity(out.len() * reads.len());
+        for f in &out {
+            for &(a, fee) in &reads {
+                let fee = if trade { fee } else { Some(0) };
+                next.push(Flow {
+                    flow: f.flow + sign * i128::from(a),
+                    fees: f.fees.zip(fee).map(|(x, y)| x + y),
+                    fees_but_last: if but_last {
+                        f.fees_but_last.zip(fee).map(|(x, y)| x + y)
+                    } else {
+                        f.fees_but_last
+                    },
+                });
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        if next.len() > MAX_FLOWS {
+            return Vec::new();
+        }
+        out = next;
+    }
+    out
+}
+
+/// A fee rate in bps as a whole number (`None` when unknown or not a rate).
+fn whole_bps(bps: f64) -> Option<u32> {
+    (bps.is_finite() && (0.0..10_000.0).contains(&bps)).then(|| bps.round() as u32)
 }
 
 /// [`mf::QUOTE_CHAIN_BREAK`], [`mf::QUOTE_CHAIN_UNCHECKED`] or 0 for a row
 /// (`q`) after the previous row of its pool (`p`).
 fn quote_check(p: &QuotePrev, q: &QuotePrev) -> u16 {
+    if q.flows.is_empty() {
+        return mf::QUOTE_CHAIN_UNCHECKED;
+    }
     let slack = float_slack(p.reserve) + float_slack(q.reserve);
     let ok = match (p.protocol, q.protocol) {
-        // The curve's real quote reserve moves by the row's quote flow.
-        (0, 0) => (q.effective - p.effective - q.flow).abs() <= slack,
-        // The effective reserve before this row is the one before the
-        // previous row plus its flow, less what its fees took out of the
-        // pool (or parked against the virtual reserve).
+        // The curve's real quote reserve moves by the row's quote flow
+        // (each trade's fees rounded once or twice: 2 raw units each).
+        (0, 0) => q
+            .flows
+            .iter()
+            .any(|f| (q.after - p.after - f.flow).abs() <= slack + 2 * q.trades),
+        // The effective reserve before this row (its reserve after, less its
+        // flow) is the one after the previous row, less what that row's fees
+        // took out of the pool (or parked against the virtual reserve).
         (1, 1) => {
-            let (Some(fees), Some(own)) = (p.fees, q.fees_but_last) else {
+            let Some(fees) = p.fees else {
                 return mf::QUOTE_CHAIN_UNCHECKED;
             };
             if p.virtual_given != q.virtual_given {
                 return mf::QUOTE_CHAIN_UNCHECKED;
             }
-            (q.effective - p.effective - p.flow).abs() <= fees + own + 2 + slack
+            let mut known = false;
+            let ok = q.flows.iter().any(|f| {
+                let Some(own) = f.fees_but_last else {
+                    return false;
+                };
+                known = true;
+                (q.after - f.flow - p.after).abs() <= fees + own + 2 + slack
+            });
+            if !known {
+                return mf::QUOTE_CHAIN_UNCHECKED;
+            }
+            ok
         }
         _ => return mf::QUOTE_CHAIN_UNCHECKED,
     };
@@ -1039,10 +1163,23 @@ fn float_slack(v: u64) -> i128 {
 /// `None` when its fee is unknown.
 fn token_fees<E: ChainEntry>(e: &E) -> Option<Vec<i128>> {
     if e.has_market() && e.inverted() && e.event() == mf::EVENT_NONE {
-        inverted_fee_adjustment(e.side(), e.token_raw(), e.pool_fee_bps())
+        inverted_fee_adjustment(e.side(), chain_token(e)?, e.pool_fee_bps())
     } else {
         Some(vec![0])
     }
+}
+
+/// The tokens a trade moved out of or into the pool's reserve: its amount,
+/// but for a buy of an inverted PumpSwap pool, whose real amount (what the
+/// trader got, `amounts`) is net of the token fee: the amount before it
+/// (`None` without fee rate).
+fn chain_token<E: ChainEntry>(e: &E) -> Option<u64> {
+    use token_history::serve::amounts::{before_fees, inverted_token_fee};
+    if e.side() == 0 && e.has_market() && e.inverted() && e.event() == mf::EVENT_NONE {
+        let bps = whole_bps(e.pool_fee_bps())?;
+        return Some(before_fees(e.token_raw(), bps, false, inverted_token_fee)[0]);
+    }
+    Some(e.token_raw())
 }
 
 /// Every sum of one value of each term, with its count of nonzero values;

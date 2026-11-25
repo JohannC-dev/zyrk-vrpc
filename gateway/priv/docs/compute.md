@@ -52,7 +52,8 @@ export default defineProgram({
   the SOL mint), `timeMs`, `ageMs` (time since the token's creation),
   `quoteRaw`, `tokenRaw` (exact integers; write values beyond 2^53 as decimal
   strings), `quoteAmount`, `tokenAmount`, `execPrice` (`quoteAmount /
-  tokenAmount`), `isCreator` (the trader signed the token's creation),
+  tokenAmount`: the real price, fees included, as amounts are what the
+  trader really paid or got; see [Trades](data-trades.md)), `isCreator` (the trader signed the token's creation),
   `marketFlags`, `orderFlags`, `signalFlags` (bits, see below). A field takes a value
   (equality) or operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`,
   and for flags `hasAll`, `hasAny`, `hasNone` (a mask); several fields or

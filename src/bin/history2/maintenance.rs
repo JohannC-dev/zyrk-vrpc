@@ -2111,9 +2111,271 @@ pub fn drop_wallet_tables_with(
     }
 }
 
+/// `history2 recurve-hours OUT [--wait-lock-secs S]`: the minute curves of
+/// the token rows (`volumeSearch`, `tokenTotals`, `summary.t2`) of every
+/// stored hour that may hold rows sent before the real-amount rule
+/// (`amounts::legacy_hour`), computed again from the hour's blocks with
+/// `Curves::add_row`, which converts those rows' amounts. Run once after
+/// deploying the rule (the hours sealed before it hold curves of the
+/// provider's old amounts); a second run changes nothing. One day at a
+/// time: its rows read, then one short write transaction for its token rows
+/// (a day whose hours were sealed again meanwhile is left for the next run),
+/// then the `summary.t2` of its hours removed, so that `thp2-derived fill`
+/// writes them again from the new curves. Whole-day rows (`hod = -1`,
+/// index version 0) are rewritten only when every hour of their day is
+/// stored. Beside the collector, under the `upgrade-hours` lock, lowered
+/// priority.
+pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
+    use std::collections::{BTreeMap, HashMap};
+    use token_history::history::{Curves, mint_key};
+    use token_history::thp2::{TokenLayout, set_token_curves};
+    let started = Instant::now();
+    let wait_s: u64 = a.num("--wait-lock-secs", 600)?;
+    let _lock = wait_upgrade_lock(dir, wait_s)?.context(
+        "another upgrade-hours is running, or the collector is sweeping or recompressing an hour",
+    )?;
+    lower_priority();
+    let mut store = Store::open(dir)?;
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    let mut days: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for &h in store.hours.keys() {
+        if token_history::serve::amounts::legacy_hour(h) {
+            days.entry(h.div_euclid(24)).or_default().push(h);
+        }
+    }
+    let (mut updated, mut unchanged, mut whole_skipped, mut changed_days, mut summaries) =
+        (0u64, 0u64, 0u64, Vec::new(), 0u64);
+    for (&day, hours) in days.iter_mut() {
+        hours.sort_unstable();
+        let mut seals = Vec::with_capacity(hours.len());
+        let mut per: HashMap<(u32, i64), Curves> = HashMap::new();
+        let mut whole: HashMap<u32, Curves> = HashMap::new();
+        // Whole-day rows (`hod = -1`) are recomputed only when the day has
+        // some and all 24 of its hours are read here (the day of the switch
+        // has later hours that are not legacy): otherwise every row would go
+        // through `add_row` twice and the whole day sit in memory for nothing.
+        let layout = TokenLayout::of(&db)?;
+        let has_whole: bool = db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE day=?1 AND hod<0)",
+                layout.curves()
+            ),
+            [day],
+            |r| r.get(0),
+        )?;
+        let want_whole = has_whole && hours.len() == 24;
+        for &h in hours.iter() {
+            seals.push(hour_row(&store.db, h)?);
+            // Provider order: blocks by row_start (after a cut, ids are not).
+            let ids: Vec<u32> = store
+                .db
+                .prepare("SELECT id FROM blocks WHERE hour=?1 ORDER BY row_start")?
+                .query_map([h], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for b in ids {
+                let rows = store.block(h, b)?.1.to_vec();
+                for row in &rows {
+                    let m = mint_key(row);
+                    if m.is_empty() {
+                        continue;
+                    }
+                    let Some(id) = store.id(m)? else { continue };
+                    per.entry((id, h.rem_euclid(24))).or_default().add_row(row);
+                    if want_whole {
+                        whole.entry(id).or_default().add_row(row);
+                    }
+                }
+            }
+        }
+        let complete = want_whole;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+        let mut same = true;
+        for (&h, seal) in hours.iter().zip(&seals) {
+            same &= hour_row(&tx, h)? == *seal;
+        }
+        if !same {
+            eprintln!(
+                "{}",
+                json!({"recurve_skipped_day": day, "reason": "sealed again"})
+            );
+            continue;
+        }
+        let layout = TokenLayout::of(&tx)?;
+        let rows: Vec<(u32, i64, Vec<u8>)> = tx
+            .prepare(&format!(
+                "SELECT mint,hod,curves FROM {} WHERE day=?1",
+                layout.curves()
+            ))?
+            .query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut day_updated = 0;
+        for (mint, hod, old) in rows {
+            let new = if hod < 0 {
+                if !complete {
+                    whole_skipped += 1;
+                    continue;
+                }
+                whole.get(&mint)
+            } else if hours.contains(&(day * 24 + hod)) {
+                per.get(&(mint, hod))
+            } else {
+                continue;
+            };
+            let Some(c) = new else { continue };
+            let enc = c.encode()?;
+            if enc == old {
+                unchanged += 1;
+            } else {
+                set_token_curves(&tx, layout, (mint, day, hod), &enc)?;
+                day_updated += 1;
+            }
+        }
+        // The day's `summary.t2` are removed before the commit too: a crash
+        // between the commit and the removal below would otherwise leave
+        // summaries of the old curves that a later run (finding the curves
+        // already rewritten) never removes. Removed again after the commit,
+        // in case `thp2-derived` wrote one from the old curves meanwhile.
+        if day_updated > 0 {
+            summaries += remove_summaries(dir, &store, hours)?;
+        }
+        tx.commit()?;
+        updated += day_updated;
+        if day_updated > 0 {
+            changed_days.push(day);
+            remove_summaries(dir, &store, hours)?;
+        }
+    }
+    eprintln!(
+        "{}",
+        json!({"recurve_days": days.len(), "token_rows_updated": updated,
+            "token_rows_unchanged": unchanged, "whole_day_rows_skipped": whole_skipped,
+            "days_changed": changed_days.len(), "summaries_removed": summaries,
+            "seconds": started.elapsed().as_secs_f64()})
+    );
+    Ok(())
+}
+
+/// Removes the `summary.t2` of `hours` (absent ones skipped); how many were.
+fn remove_summaries(dir: &Path, store: &Store, hours: &[i64]) -> Result<u64> {
+    let mut n = 0;
+    for h in hours {
+        let Some(name) = store.hours.get(h) else {
+            continue;
+        };
+        let p = token_history::derived_summary::path(dir, name);
+        match std::fs::remove_file(&p) {
+            Ok(()) => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows of a pump.fun curve in an hour before the real-amount rule.
+    fn old_curve_rows(hour: i64) -> Vec<Value> {
+        (0..6u64)
+            .map(|i| {
+                let side = if i % 2 == 0 { "buy" } else { "sell" };
+                json!({"mint":bs58::encode([7u8; 32]).into_string(),"pool":"pump",
+                    "quoteMint":token_history::serve::ops::SOL_MINT,"decimals":6,"block":1000 + i,
+                    "signature":bs58::encode([(i + 1) as u8; 64]).into_string(),
+                    "timestamp":hour*HOUR_MS+(i as i64)*1000,"_archiveLine":i,"action":side,
+                    "txSigner":bs58::encode([9u8; 32]).into_string(),"poolFeeRate":0.0125,
+                    "breakdown":[{"action":side,"trader":bs58::encode([9u8; 32]).into_string(),
+                        "tokenAmount":"1000","quoteAmount":"1.0"}]})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recurve_hours_rewrites_the_curves_of_old_hours() -> Result<()> {
+        use token_history::history::{AGG_SCALE, Curves};
+        use token_history::thp2::{TokenLayout, set_token_curves};
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        // 2026-11-21 10h, before the switch.
+        let h = token_history::serve::amounts::REAL_SINCE_MS / HOUR_MS - 4;
+        let rows = old_curve_rows(h);
+        let r = seal_hour(
+            d,
+            &hour_name(h * HOUR_MS),
+            "{}".into(),
+            Some(rows.len() as u64),
+            &Opts {
+                block_rows: 4,
+                max_block_rows: 64,
+                level: 1,
+                sig_bytes: SIG,
+                workers: 1,
+                hours: usize::MAX,
+            },
+            &dict,
+            &mut |emit| {
+                for r in &rows {
+                    emit(r.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        let store = Store::open(d)?;
+        let mint = store.id(&bs58::encode([7u8; 32]).into_string())?.unwrap();
+        let key = (mint, h.div_euclid(24), h.rem_euclid(24));
+        let curves = |db: &Connection| -> Result<Vec<u8>> {
+            let layout = TokenLayout::of(db)?;
+            Ok(db.query_row(
+                &format!(
+                    "SELECT curves FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+                    layout.curves()
+                ),
+                rusqlite::params![key.0, key.1, key.2],
+                |r| r.get(0),
+            )?)
+        };
+        // Sealed with the rule: buys pay the 1.25 % fee on top, sells get it
+        // taken off.
+        let sealed = curves(&db)?;
+        let c = Curves::decode(&sealed)?;
+        let s = c.series.values().next().unwrap();
+        let unit = 10i128.pow(AGG_SCALE);
+        let (buy, sell): (i128, i128) = s
+            .minutes
+            .values()
+            .fold((0, 0), |(b, x), m| (b + m.buy_quote, x + m.sell_quote));
+        assert_eq!(
+            (buy, sell),
+            (3 * unit * 10_125 / 10_000, 3 * unit * 9_875 / 10_000)
+        );
+        // An hour sealed before the rule: curves of the provider's amounts.
+        let layout = TokenLayout::of(&db)?;
+        set_token_curves(&db, layout, key, &Curves::default().encode()?)?;
+        let summary = token_history::derived_summary::path(d, &hour_name(h * HOUR_MS));
+        fs::create_dir_all(summary.parent().unwrap())?;
+        fs::write(&summary, b"stale")?;
+        let a = Args(
+            ["history2", "recurve-hours", "x"]
+                .map(String::from)
+                .to_vec(),
+        );
+        recurve_hours(d, &a)?;
+        assert_eq!(curves(&db)?, sealed);
+        assert!(
+            !summary.exists(),
+            "summary written again from the new curves"
+        );
+        // Done: a second run changes nothing.
+        recurve_hours(d, &a)?;
+        assert_eq!(curves(&db)?, sealed);
+        Ok(())
+    }
 
     #[test]
     fn remove_stale_in_takes_old_leftovers_only() -> Result<()> {

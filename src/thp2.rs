@@ -366,6 +366,27 @@ pub fn set_token_blocks(
     Ok(())
 }
 
+/// Replaces the curves of an existing token row, its blocks unchanged.
+pub fn set_token_curves(
+    db: &Connection,
+    layout: TokenLayout,
+    (mint, day, hod): TokenKey,
+    curves: &[u8],
+) -> Result<()> {
+    let tables: &[&str] = match layout {
+        TokenLayout::Inline => &["token_days"],
+        TokenLayout::Splitting => &["token_curves", "token_days_v1"],
+        TokenLayout::Split => &["token_curves"],
+    };
+    for t in tables {
+        db.prepare_cached(&format!(
+            "UPDATE {t} SET curves=?4 WHERE mint=?1 AND day=?2 AND hod=?3"
+        ))?
+        .execute(params![mint, day, hod, curves])?;
+    }
+    Ok(())
+}
+
 /// Deletes a token row (blocks and curves).
 pub fn delete_token_row(
     db: &Connection,

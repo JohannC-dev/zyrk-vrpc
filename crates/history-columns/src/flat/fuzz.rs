@@ -70,9 +70,10 @@ fn read(fr: &Frame, t: &Target, sel: &Select, flat: bool, took: &Cell<Took>) -> 
         (!s.is_empty()).then_some(&s[..])
     };
     took.set(Took::Tree);
+    let market = crate::sealed::market_fields(t, fr.hour);
     let r: anyhow::Result<()> = (|| {
         if flat {
-            if let Some(f) = Flat::decode(fr.raw, decoded, t.market) {
+            if let Some(f) = Flat::decode(fr.raw, decoded, market) {
                 took.set(Took::Flat);
                 let w = f.words(fr.external)?;
                 return match sel {
@@ -104,7 +105,7 @@ fn read(fr: &Frame, t: &Target, sel: &Select, flat: bool, took: &Cell<Took>) -> 
             }
             took.set(Took::Fallback);
         }
-        let p = match packed2::project(fr.raw, decoded, row::row_spec(t.market)) {
+        let p = match packed2::project(fr.raw, decoded, row::row_spec(market)) {
             Ok(p) => p,
             Err(e) if e.is::<packed2::SparseProjection>() => {
                 took.set(Took::Sparse);

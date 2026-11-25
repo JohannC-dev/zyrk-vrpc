@@ -87,7 +87,7 @@ const PART_LIMIT: usize = 64 << 20;
 /// (`ROW_SPEC` and the pool state / fee fields of `with_market` reads),
 /// which are also the fields of an HTTP item (`ops::row_ops`, `row_trades`).
 /// Any field added here needs `upgrade-hours --force` on sealed hours.
-pub const KEEP: [&str; 36] = [
+pub const KEEP: [&str; 37] = [
     "mint",
     "pool",
     "poolId",
@@ -110,6 +110,7 @@ pub const KEEP: [&str; 36] = [
     "signature",
     "price",
     "quotePriceSol",
+    "serviceMessage",
     "breakdown",
     "tokensInPool",
     "quoteInPool",
@@ -125,7 +126,15 @@ pub const KEEP: [&str; 36] = [
     "mayhemMode",
     "priorityFee",
 ];
-const KEEP_OP: [&str; 5] = ["action", "trader", "tokenAmount", "quoteAmount", ELIDED];
+const KEEP_OP: [&str; 7] = [
+    "action",
+    "trader",
+    "tokenAmount",
+    "quoteAmount",
+    "tokenChange",
+    "quoteChange",
+    ELIDED,
+];
 
 /// A reduced row restricted to [`KEEP`] (and, in `breakdown`, [`KEEP_OP`]).
 pub fn trim(row: &Value) -> Value {

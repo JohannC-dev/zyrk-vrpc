@@ -207,6 +207,26 @@ fn req(scope: Scope, market: bool, events: bool) -> ReadRequest {
     }
 }
 
+/// An hour before the provider's real-amount rule (2026-11-21 11h UTC).
+fn old_hour() -> i64 {
+    token_history::serve::amounts::REAL_SINCE_MS / H - 3
+}
+
+/// [`req`] over the hour [`old_hour`].
+fn req_old(scope: Scope) -> ReadRequest {
+    ReadRequest {
+        with_market: true,
+        ..request(
+            &scope,
+            SideFilter::Any,
+            old_hour() * H,
+            (old_hour() + 1) * H,
+            true,
+            false,
+        )
+    }
+}
+
 fn read(reader: &dyn HistoryReader, r: ReadRequest) -> Vec<HourBatch> {
     batches(reader, r).unwrap()
 }
@@ -640,6 +660,12 @@ fn line_of_open(archive_line: u64) -> u64 {
         + 1
 }
 
+/// What a buyer of `x` tokens out of an inverted pool at 30 bps really gets
+/// (the real-amount rule: the provider's `tokenAmount` since 2026-11-21).
+fn net_buy(x: u64) -> u64 {
+    x - token_history::serve::amounts::inverted_token_fee(x, 30)
+}
+
 /// Rows of an inverted PumpSwap pool of `mint 9` (custom, token on the
 /// on-chain quote side: `virtualTokensInPool` and no `virtualQuoteInPool`),
 /// whose provider reserves leave out the token fees, then fee distributions.
@@ -670,7 +696,7 @@ fn inverted_rows(hour: i64) -> Vec<Value> {
             "buy",
             "pump-amm",
             &pool,
-            &[("buy", &b, "1000.0", "0.4")],
+            &[("buy", &b, &tok(net_buy(1_000_000_000) as i64), "0.4")],
             (&tok(r), "85.0"),
             inv(extra),
         )
@@ -688,7 +714,8 @@ fn inverted_rows(hour: i64) -> Vec<Value> {
             (&tok(r3), "84.8"),
             inv(json!({})),
         ),
-        // No fee rate: the correction after this row is unknown.
+        // No fee rate: what it took from the pool and the correction after
+        // it are unknown.
         buy(63, r4, json!({"poolFeeRate": null})),
         // Even an off reserve cannot be judged after it.
         buy(64, 1, json!({})),
@@ -726,7 +753,13 @@ fn inverted_pools_chain_with_their_token_fees_and_fee_rows_are_events() -> Resul
     assert_eq!(flags(60) & chain, mf::CHAIN_UNCHECKED, "first of the pool");
     assert_eq!(flags(61) & chain, 0, "buy after a buy, with the LP fee");
     assert_eq!(flags(62) & chain, 0, "sell after a buy");
-    assert_eq!(flags(63) & chain, 0, "buy after a sell, protocol fee out");
+    // A buy's real tokens (what the buyer got) leave its token fee out: without
+    // the row's fee rate, what left the pool is unknown.
+    assert_eq!(
+        flags(63) & chain,
+        mf::CHAIN_UNCHECKED,
+        "buy without fee rate: unknown"
+    );
     assert_eq!(
         flags(64) & chain,
         mf::CHAIN_UNCHECKED,
@@ -915,6 +948,9 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
 /// multi-operation row leaves out the token fee of its last trade only;
 /// `CHAIN_BREAK` flagged both rows before. The sells are on-chain `buy`
 /// (amount before fees, the LP fee stays).
+/// Rows sent before the real-amount rule (2026-11-21 11h, provider amounts:
+/// a buy's tokens before the token fee, converted at read): since the rule
+/// such rows are `CHAIN_UNCHECKED` (`batch::new_inverted_multi`).
 #[test]
 fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
     let b = bot();
@@ -926,7 +962,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
     let sol = |r: u64| format!("{}.{:09}", r / 1_000_000_000, r % 1_000_000_000);
     let rows = vec![
         row(
-            H0,
+            old_hour(),
             80,
             "buy",
             "pump-amm",
@@ -936,7 +972,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             81,
             "buy",
             "pump-amm",
@@ -949,7 +985,7 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             82,
             "buy",
             "pump-amm",
@@ -962,10 +998,10 @@ fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
             extra,
         ),
     ];
-    let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+    let hours: BTreeMap<i64, Vec<Value>> = [(old_hour(), rows)].into();
     let built = build(&hours, 7, 64)?;
     let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
-    let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+    let got = market_rows(&read(&reader, req_old(Scope::Token(m))));
     let flags = |line: u64| -> Vec<u16> {
         got.iter()
             .filter(|r| r["line"] == line)
@@ -1416,7 +1452,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
     let moved = |r: u64, by: i64| (r as i64 + by) as u64;
     let rows = vec![
         row(
-            H0,
+            old_hour(),
             80,
             "buy",
             "pump-amm",
@@ -1426,7 +1462,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             81,
             "buy",
             "pump-amm",
@@ -1439,7 +1475,7 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
             extra.clone(),
         ),
         row(
-            H0,
+            old_hour(),
             82,
             "buy",
             "pump-amm",
@@ -1467,10 +1503,10 @@ fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
 fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
     let flags_of_82 = |token: i64, sol: i64| -> Result<Vec<u16>> {
         let (m, rows) = inverted_multi_rows(token, sol);
-        let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+        let hours: BTreeMap<i64, Vec<Value>> = [(old_hour(), rows)].into();
         let built = build(&hours, 7, 64)?;
         let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
-        let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+        let got = market_rows(&read(&reader, req_old(Scope::Token(m))));
         Ok(got
             .iter()
             .filter(|r| r["line"] == 82)
@@ -1492,5 +1528,306 @@ fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
     for f in flags_of_82(0, 5_000)? {
         assert_eq!(f & (token | quote), mf::QUOTE_CHAIN_BREAK);
     }
+    Ok(())
+}
+
+/// Liquidity rows of both provider formats. `old`: the hour's rows plus a
+/// one-sided deposit (quote only) and a one-sided withdrawal (token only),
+/// then a withdrawal and a one-sided deposit (token only) on a Meteora DAMM
+/// v2 pool (amounts and reserves of live rows of 2026-11-25), as `add` /
+/// `remove` rows. `new`: the same rows as `changeLiquidity` rows
+/// (signed `tokenChange` / `quoteChange`, row and operations, `txIndex`,
+/// `recentBlockhash`), each followed at the end of the hour by its old
+/// copy (`serviceMessage`, line + 1000) when `twins`.
+fn liquidity_rows(hour: i64, new: bool, twins: bool) -> Vec<Value> {
+    let amm_extra = json!({"poolCreatedBy": "pump", "virtualQuoteInPool": n("17.5")});
+    let mut rows = hour_rows(hour);
+    rows.push(row(
+        hour,
+        56,
+        "add",
+        "pump-amm",
+        &amm(),
+        &[("add", &lp(), "0", "0.3")],
+        ("205999700.0", "85.18"),
+        amm_extra.clone(),
+    ));
+    rows.push(row(
+        hour,
+        57,
+        "remove",
+        "pump-amm",
+        &amm(),
+        &[("remove", &lp(), "250.0", "0")],
+        ("205999450.0", "85.18"),
+        amm_extra,
+    ));
+    let damm_extra = json!({"poolCreatedBy": "meteora-launchpad"});
+    rows.push(row(
+        hour,
+        58,
+        "remove",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[("remove", &lp(), "8887.25877", "0.000398672")],
+        ("30849461.836267", "1044.82070744"),
+        damm_extra.clone(),
+    ));
+    rows.push(row(
+        hour,
+        59,
+        "add",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[("add", &lp(), "1463.069788", "0")],
+        ("30850924.906055", "1044.82070744"),
+        damm_extra.clone(),
+    ));
+    // A zap: two deposits of one provider (the event: their total).
+    rows.push(row(
+        hour,
+        60,
+        "add",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[
+            ("add", &lp(), "100.0", "0"),
+            ("add", &lp(), "50.5", "0.004"),
+        ],
+        ("30851075.406055", "1044.82470744"),
+        damm_extra.clone(),
+    ));
+    // A trade, then withdrawals of two providers: a remove, no trader.
+    rows.push(row(
+        hour,
+        61,
+        "remove",
+        "meteora-damm-v2",
+        &address("damm", 0),
+        &[
+            ("buy", &bot(), "10.0", "0.0004"),
+            ("remove", &lp(), "20.0", "0.001"),
+            ("remove", &bot(), "5.0", "0.0005"),
+        ],
+        ("30851050.406055", "1044.82390744"),
+        damm_extra,
+    ));
+    if !new {
+        return rows;
+    }
+    let mut copies = Vec::new();
+    let mut out = Vec::new();
+    for r in rows {
+        let action = r["action"].as_str().unwrap().to_owned();
+        if action != "add" && action != "remove" {
+            out.push(r);
+            continue;
+        }
+        let signed = |v: &Value| -> Value {
+            let zero = token_history::history::dec(v).unwrap().0 == 0;
+            if action == "remove" && !zero {
+                n(&format!("-{v}"))
+            } else {
+                v.clone()
+            }
+        };
+        let mut c = r.clone();
+        let o = c.as_object_mut().unwrap();
+        o.insert("action".into(), "changeLiquidity".into());
+        let first = r["breakdown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["action"] == action.as_str())
+            .unwrap()
+            .clone();
+        o.insert("tokenChange".into(), signed(&first["tokenAmount"]));
+        o.insert("quoteChange".into(), signed(&first["quoteAmount"]));
+        o.insert("txIndex".into(), 312.into());
+        o.insert(
+            "recentBlockhash".into(),
+            "9sii3YPc4TMEYjuB7woWwZHLNgHnFNZkiYZH1zpN6BG5".into(),
+        );
+        for op in o["breakdown"].as_array_mut().unwrap() {
+            if op["action"] != action.as_str() {
+                continue;
+            }
+            let op = op.as_object_mut().unwrap();
+            let (t, q) = (
+                op.remove("tokenAmount").unwrap(),
+                op.remove("quoteAmount").unwrap(),
+            );
+            op.insert("action".into(), "changeLiquidity".into());
+            op.insert("tokenChange".into(), signed(&t));
+            op.insert("quoteChange".into(), signed(&q));
+        }
+        let mut copy = r.clone();
+        // The copy with its liquidity operations only: a trade repeated in it would be
+        // read twice, the copy's operations being kept).
+        copy["breakdown"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|op| op["action"] == action.as_str());
+        copy["serviceMessage"] = "'add' and 'remove' events will be turned off on December 1, 2026. Switch to 'changeLiquidity' (already available)".into();
+        copy["txIndex"] = 312.into();
+        copy["_archiveLine"] = (r["_archiveLine"].as_u64().unwrap() + 1000).into();
+        out.push(c);
+        copies.push(copy);
+    }
+    if twins {
+        out.extend(copies);
+    }
+    out
+}
+
+/// A `changeLiquidity` row reads as the `add` / `remove` row it replaces:
+/// the same batches (events, amounts, reserves, chain flags, rejected
+/// counts) for every flag combination, sealed (blocks and wallet copies)
+/// and open (journal), with or without the old copy beside it, in an hour
+/// of each format; the live publication gives the kinds `add` / `remove`
+/// with the same amounts.
+#[test]
+fn change_liquidity_rows_read_as_add_and_remove() -> Result<()> {
+    let store = |new: [bool; 2], twins: bool| -> Result<(Built, ColumnsReader)> {
+        let hours: BTreeMap<i64, Vec<Value>> = [
+            (H0, liquidity_rows(H0, new[0], twins)),
+            (H0 + 1, liquidity_rows(H0 + 1, new[1], twins)),
+        ]
+        .into();
+        let built = build(&hours, 7, 64)?;
+        let dir = built.dir.path();
+        let rows: Vec<Value> = liquidity_rows(OPEN, new[1], twins)
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| live(r, i as u64 + 1))
+            .collect();
+        append(dir, OPEN, &rows)?;
+        set_rx(dir, OPEN * H + 3_000_000)?;
+        let open = Arc::new(OpenHours::new());
+        open.tick(dir, now_ms())?;
+        let reader = ColumnsReader::open(dir, Live::Shared(open))?;
+        Ok((built, reader))
+    };
+    let (_old, old) = store([false, false], false)?;
+    let scopes = [
+        Scope::Token(mint()),
+        Scope::Wallet(bot()),
+        Scope::Wallet(lp()),
+    ];
+    let expected: Vec<Vec<HourBatch>> = scopes
+        .iter()
+        .flat_map(|s| every_flag(s, H0 * H, (OPEN + 1) * H))
+        .map(|r| read(&old, r))
+        .collect();
+    // The old rows themselves: complete, the one-sided changes as events.
+    let events: Vec<Value> = market_rows(&read(&old, req(Scope::Token(mint()), true, true)))
+        .into_iter()
+        .filter(|r| {
+            r["hour"] == H0 && (r["event"] == mf::EVENT_ADD || r["event"] == mf::EVENT_REMOVE)
+        })
+        .map(|r| {
+            json!([
+                r["line"],
+                r["event"],
+                r["tokenRaw"],
+                r["quoteRaw"],
+                r["trader"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            json!([51, mf::EVENT_ADD, 500_000_000u64, 200_000_000u64, lp()]),
+            json!([54, mf::EVENT_REMOVE, 300_000_000u64, 120_000_000u64, lp()]),
+            json!([56, mf::EVENT_ADD, 0, 300_000_000u64, lp()]),
+            json!([57, mf::EVENT_REMOVE, 250_000_000u64, 0, lp()]),
+            json!([58, mf::EVENT_REMOVE, 8_887_258_770u64, 398_672u64, lp()]),
+            json!([59, mf::EVENT_ADD, 1_463_069_788u64, 0, lp()]),
+            // The zap: the total of its two deposits.
+            json!([60, mf::EVENT_ADD, 150_500_000u64, 4_000_000u64, lp()]),
+            // Two providers after a trade: a remove, their total, no trader.
+            json!([61, mf::EVENT_REMOVE, 25_000_000u64, 1_500_000u64, null]),
+        ]
+    );
+    for (new, twins) in [
+        ([true, true], false),
+        ([true, true], true),
+        ([false, true], true),
+    ] {
+        let (_b, reader) = store(new, twins)?;
+        let got: Vec<Vec<HourBatch>> = scopes
+            .iter()
+            .flat_map(|s| every_flag(s, H0 * H, (OPEN + 1) * H))
+            .map(|r| read(&reader, r))
+            .collect();
+        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g.len(), e.len(), "request {i}, new {new:?} twins {twins}");
+            for (a, b) in g.iter().zip(e) {
+                let d = history_columns::batch_difference(a, b);
+                assert!(d.is_none(), "request {i}, new {new:?} twins {twins}: {d:?}");
+            }
+        }
+        // Nothing rejected; the sealed hours complete (an open one never is).
+        for b in got.iter().flatten() {
+            assert_eq!(
+                (b.skipped, b.complete),
+                (0, b.hour < OPEN),
+                "hour {}",
+                b.hour
+            );
+        }
+    }
+    // The live publication (`journal::Stream`, the `poolEvent` triggers of
+    // funrun): `add` / `remove`, the copies not published.
+    let publish = |rows: Vec<Value>| -> Result<Vec<Value>> {
+        let mut stream = token_history::serve::journal::Stream::new(0);
+        for (i, r) in rows.into_iter().enumerate() {
+            stream.publish_row(&live(r, i as u64 + 1), OPEN, now_ms(), 30_000)?;
+        }
+        let page = stream.page(
+            0,
+            100,
+            now_ms(),
+            Some(token_history::serve::journal::Filter::Pool),
+        );
+        Ok(page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                json!([
+                    e["kind"],
+                    e["code"],
+                    e["ord"],
+                    e["order"]["ord"],
+                    e["trader"],
+                    e["token"],
+                    e["quote"],
+                    e["market"]
+                ])
+            })
+            .collect())
+    };
+    let published = publish(liquidity_rows(OPEN, false, false))?;
+    let kinds: Vec<&str> = published.iter().filter_map(|e| e[0].as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "create",
+            "create",
+            "migrate",
+            "add",
+            "remove",
+            "createPool",
+            "add",
+            "remove",
+            "remove",
+            "add",
+            "add",
+            "remove"
+        ]
+    );
+    assert_eq!(publish(liquidity_rows(OPEN, true, true))?, published);
     Ok(())
 }

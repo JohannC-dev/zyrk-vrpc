@@ -24,7 +24,7 @@
 //! blocks), the block time of each slot of the source range, and the
 //! [`order_revision`] of the rows it was computed for.
 use crate::{
-    serve::ops::{Op, Side, row_ops},
+    serve::ops::{Op, Side, row_ops_provider},
     thp2::{decompress_frame, rename_durable, sync_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -211,10 +211,37 @@ pub fn event_keys(program: &pump_decode::Program, name: &str, f: &Value) -> Opti
     Some(match (program, name) {
         (PumpFun, "TradeEvent") => {
             let side = if f["is_buy"].as_bool()? { 0 } else { 1 };
+            // The amount in or out of the curve (the provider's before
+            // 2026-11-21 14:44:57 UTC), then what the trader really paid or
+            // got, fees included (the provider's since: `serve::amounts`).
+            let mut quotes = nums(f, &["sol_amount", "quote_amount"]);
+            let fees: u64 = ["fee", "creator_fee"]
+                .iter()
+                .filter_map(|n| num(&f[*n]))
+                .sum();
+            let all = fees
+                + ["buyback_fee", "holder_rewards"]
+                    .iter()
+                    .filter_map(|n| num(&f[*n]))
+                    .sum::<u64>();
+            for &base in &quotes.clone() {
+                for fee in [fees, all] {
+                    let real = if side == 0 {
+                        base.checked_add(fee)
+                    } else {
+                        base.checked_sub(fee)
+                    };
+                    if fee > 0
+                        && let Some(r) = real.filter(|r| *r > 0 && !quotes.contains(r))
+                    {
+                        quotes.push(r);
+                    }
+                }
+            }
             let t = TradeKey {
                 side,
                 tokens: nums(f, &["token_amount"]),
-                quotes: nums(f, &["sol_amount", "quote_amount"]),
+                quotes,
             };
             let mint = key(&f["mint"])?;
             (Kind::Trade, 0, mint, Some(mint), user, vec![t])
@@ -381,8 +408,23 @@ impl RowKeys {
             Some("create") => Some(Kind::Create),
             Some("createPool") => Some(Kind::CreatePool),
             Some("migrate") => Some(Kind::Migrate),
+            // The old copy of a `changeLiquidity` row: that row stands for
+            // the transaction's event (`ops::liquidity_twin`).
+            Some(a @ ("add" | "remove"))
+                if crate::serve::ops::liquidity_twin(
+                    Some(a),
+                    row.get(crate::serve::ops::SERVICE_MESSAGE).is_some(),
+                ) =>
+            {
+                None
+            }
             Some("add") => Some(Kind::Deposit),
             Some("remove") => Some(Kind::Withdraw),
+            // Signed changes: a deposit or a withdrawal by their sign.
+            Some("changeLiquidity") => match crate::serve::ops::pool_event_code(row) {
+                Some(funrun_proto::columns::market_flags::EVENT_REMOVE) => Some(Kind::Withdraw),
+                _ => Some(Kind::Deposit),
+            },
             Some("distributeFees") => Some(Kind::Fees),
             _ => None,
         };
@@ -402,7 +444,7 @@ impl RowKeys {
             kind
         };
         let mut ops: Vec<Op> = Vec::new();
-        row_ops(row, &mut ops);
+        row_ops_provider(row, &mut ops);
         let ops = ops
             .iter()
             .map(|o| OpKey {

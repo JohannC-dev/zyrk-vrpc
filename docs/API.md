@@ -190,6 +190,21 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
 
+**Montants : une seule règle.** `quote.raw` / `quote.amount` (et `usdValue`)
+sont ce que le trader a **vraiment payé** (achat) ou **reçu** (vente), **frais
+compris**, sur tous les pools ; `token` ce qu'il a reçu ou donné (achat sur un
+pool PumpSwap inversé : tokens nets des frais en tokens). `quote / token` est
+donc le prix d'exécution réel. **Changé le 2026-11-21** : depuis 14:44:57 UTC
+le fournisseur envoie ces montants réels ; les données plus anciennes (montants
+avant frais sur la courbe pump.fun, ventes PumpSwap brutes, achats PumpSwap
+souvent avant frais) sont **converties à la lecture**. Erreur résiduelle :
+courbe exacte pour 99 % des trades (±1 unité brute sinon ; 0,30 % sur les
+≈ 0,1 % de trades qui ne paient que les frais protocole), ventes PumpSwap à
+±2 lamports, achats PumpSwap faux des frais du pool quand l'instruction,
+devinée depuis les réserves de la ligne, est fausse (< 0,5 point de base pour
+90 % des achats). Les pools Meteora envoyaient déjà les montants réels : non
+convertis.
+
 **`market=true`** (listes d'un token, achats et opérations d'un wallet) ajoute
 à chaque opération `market` : réserves du pool après la ligne du fournisseur
 (entiers bruts en texte), taux de frais en points de base, signataire et frais
@@ -271,6 +286,11 @@ publication en direct (`publishSeq: null`), de 1 à 100 tokens (`mints=a,b`)
 ou de tous les tokens (sans `mints`), fusionnés : heure par heure, ordre
 on-chain dans l'heure si son `order.t2` est courant (sinon ordre
 fournisseur), événement de pool (`op` 65535) après les trades de sa ligne.
+Une ligne `changeLiquidity` du fournisseur (montants signés, depuis
+novembre 2026) est un événement `add` ou `remove` selon le signe de la somme
+de ses opérations de liquidité, montants le total non signé de ces opérations
+(`trader` `null` si elles en ont plusieurs) ; l'ancienne ligne `add`/`remove` de la même transaction, envoyée
+en plus jusqu'au 1er décembre 2026, n'en est pas un.
 Fenêtre de 7 jours au plus, `limit` ≤ 1000 (500 par défaut). Les trades d'une
 ligne `create` portent `replayCreate: true`. Réponse `200` : `items`,
 `nextCursor` (lié à la portée et à la fenêtre ; `409 cursor_expired` si

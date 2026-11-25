@@ -7,7 +7,8 @@
 //! * an operation without a string `trader` is counted as non-attributable;
 //! * a `create` without breakdown but with a non-zero `initialBuy` is non-attributable
 //!   (the buyer is not stated by the provider row);
-//! * the quote currency is the row `quoteMint`; amounts are never converted.
+//! * the quote currency is the row `quoteMint` (never converted to another
+//!   currency); amounts follow the one real-amount rule (`serve::amounts`).
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -245,19 +246,34 @@ impl Curves {
             .unwrap_or("")
             .to_owned();
         let minute = (ts / 60_000) as u32;
-        for op in ops {
+        // Rows sent before the real-amount rule: the amounts of their
+        // normalized operations, converted (`serve::amounts`).
+        let real = if crate::serve::amounts::legacy(ts as i64) {
+            crate::serve::ops::row_amounts(row)
+        } else {
+            Vec::new()
+        };
+        for (i, op) in ops.iter().enumerate() {
             let buy = match op.get("action").and_then(Value::as_str) {
                 Some("buy") => true,
                 Some("sell") => false,
                 _ => continue,
             };
-            let (Some((q, qs)), Some((t, tsc))) = (
+            let (Some((mut q, mut qs)), Some((mut t, mut tsc))) = (
                 op.get("quoteAmount").and_then(dec),
                 op.get("tokenAmount").and_then(dec),
             ) else {
                 self.skipped_ops += 1;
                 continue;
             };
+            if let Some(&(_, token, quote, dt, dq)) = real.iter().find(|o| o.0 as usize == i) {
+                if rescale(q, qs, dq.into()) != Some(quote.into()) {
+                    (q, qs) = (quote.into(), dq.into());
+                }
+                if rescale(t, tsc, dt.into()) != Some(token.into()) {
+                    (t, tsc) = (token.into(), dt.into());
+                }
+            }
             let (Some(q18), Some(t18)) = (rescale(q, qs, AGG_SCALE), rescale(t, tsc, AGG_SCALE))
             else {
                 self.skipped_ops += 1;

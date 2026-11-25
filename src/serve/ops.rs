@@ -279,7 +279,120 @@ fn row_head(row: &Value) -> Result<RowHead<'_>, u64> {
 /// `rejected_ops` (`hours.norm_skips`), `Row::ops` and its fast path in the
 /// columns crate, `Curves::add_row`.
 pub fn pool_event_op(action: Option<&str>) -> bool {
-    matches!(action, Some("add" | "remove" | "migrate" | "createPool"))
+    matches!(
+        action,
+        Some("add" | "remove" | "changeLiquidity" | "migrate" | "createPool")
+    )
+}
+
+/// The field the provider adds to the old `add` / `remove` rows it still
+/// sends, from November 2026 until 2026-12-01, next to the `changeLiquidity`
+/// row of the same transaction (same signature, pool, reserves; it comes
+/// first): "'add' and 'remove' events will be turned off on December 1".
+pub const SERVICE_MESSAGE: &str = "serviceMessage";
+
+/// An old `add` / `remove` row sent beside its `changeLiquidity` row
+/// ([`SERVICE_MESSAGE`]): not a pool event (the `changeLiquidity` row is
+/// that event), its operations not rejected either ([`pool_event_op`]).
+/// One rule for every reader (`query::pool_event`, `Row::event`,
+/// `order::RowKeys`); the live ingester also drops these copies
+/// (`pumpapi::LiquidityTwins`), this rule reads the hours stored with them.
+pub fn liquidity_twin(action: Option<&str>, service_message: bool) -> bool {
+    service_message && matches!(action, Some("add" | "remove"))
+}
+
+/// The operations a pool event reports: for a `changeLiquidity` row its
+/// `changeLiquidity` operations, for an old `add` / `remove` row its
+/// operations of that action (a liquidity event reports their total; trades
+/// listed in the same breakdown are not part of it); for other events the
+/// first operation. Same rule as `Row::event`.
+pub fn event_ops(row: &Value) -> impl Iterator<Item = &Value> {
+    let ops = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let liquidity = row
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|a| matches!(*a, "add" | "remove" | "changeLiquidity"));
+    let n = if liquidity.is_some() { ops.len() } else { 1 };
+    ops.iter().take(n).filter(move |o| {
+        liquidity.is_none() || o.get("action").and_then(Value::as_str) == liquidity
+    })
+}
+
+/// The sign of the exact sum of provider decimals (mantissa, scale): the
+/// kind of a liquidity total. Saturating when a term cannot be aligned.
+pub fn dec_sum_sign(terms: impl Iterator<Item = (i128, u32)>) -> std::cmp::Ordering {
+    let (mut sum, mut scale) = (0i128, 0u32);
+    for (n, s) in terms {
+        let up = |v: i128, by: u32| {
+            10i128
+                .checked_pow(by)
+                .and_then(|p| v.checked_mul(p))
+                .unwrap_or(if v < 0 { i128::MIN } else { i128::MAX })
+        };
+        let (a, b) = if s > scale {
+            let a = up(sum, s - scale);
+            scale = s;
+            (a, n)
+        } else {
+            (sum, up(n, scale - s))
+        };
+        sum = a.saturating_add(b);
+    }
+    sum.cmp(&0)
+}
+
+/// The trader of a liquidity total: the one of its first operation when
+/// every operation has it, otherwise none (as a fee distribution to several
+/// wallets).
+pub fn shared_trader<'a>(mut traders: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    let first = traders.next()??;
+    traders.all(|t| t == Some(first)).then_some(first)
+}
+
+/// The trader and unsigned raw amounts of a pool event: the totals of its [`event_ops`] (signed `tokenChange` / `quoteChange`
+/// summed then made absolute, or `tokenAmount` / `quoteAmount` summed),
+/// saturating; unreadable amounts count 0.
+pub fn event_total(row: &Value, dec_t: u8, dec_q: u8) -> (Option<&str>, i64, i64) {
+    let side = |o: &Value, token: bool, d: u8| {
+        let (c, a) = if token {
+            ("tokenChange", "tokenAmount")
+        } else {
+            ("quoteChange", "quoteAmount")
+        };
+        match o.get(c) {
+            Some(v) => signed_raw_units(v, d),
+            None => o.get(a).and_then(|v| raw_units(v, d)),
+        }
+        .unwrap_or(0)
+    };
+    let (mut t, mut q) = (0i64, 0i64);
+    for o in event_ops(row) {
+        t = t.saturating_add(side(o, true, dec_t));
+        q = q.saturating_add(side(o, false, dec_q));
+    }
+    let trader = shared_trader(event_ops(row).map(|o| o.get("trader").and_then(Value::as_str)));
+    (trader, t.saturating_abs(), q.saturating_abs())
+}
+
+/// The pool event value of a row (`market_flags`): its `action`, or for a
+/// `changeLiquidity` row the kind the summed changes of its
+/// [`event_ops`] give (`market_flags::liquidity_kind`; `add` without
+/// operation, as its amounts are then 0).
+/// `None` for a trade, an unknown action or a [`liquidity_twin`].
+pub fn pool_event_code(row: &Value) -> Option<u8> {
+    use funrun_proto::columns::market_flags as mf;
+    let action = row.get("action")?.as_str()?;
+    if liquidity_twin(Some(action), row.get(SERVICE_MESSAGE).is_some()) {
+        return None;
+    }
+    if action != mf::CHANGE_LIQUIDITY {
+        return mf::event_kind(action);
+    }
+    let side = |k: &str| dec_sum_sign(event_ops(row).filter_map(|o| o.get(k).and_then(dec)));
+    Some(mf::liquidity_kind(side("tokenChange"), side("quoteChange")))
 }
 
 /// Sens et montants bruts d'une opération, `None` si elle est rejetée.
@@ -312,8 +425,119 @@ pub fn rejected_ops(row: &Value) -> u64 {
     }
 }
 
-/// Normalizes provider operations, including hours whose signature sidecar expired.
+/// Normalizes provider operations, including hours whose signature sidecar
+/// expired, their amounts under the one real-amount rule
+/// ([`super::amounts`]: rows sent before the provider's switch converted).
 pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
+    let start = out.len();
+    let o = row_ops_provider(row, out);
+    if let Some(first) = out.get(start)
+        && super::amounts::legacy(first.ts_ms)
+    {
+        real_amounts(row, &mut out[start..]);
+    }
+    o
+}
+
+/// The [`super::amounts::Legacy`] facts of a row (`protocol` its code).
+pub fn legacy_facts(row: &Value, protocol: u8, dec_t: u8, dec_q: u8) -> super::amounts::Legacy {
+    let bps = row
+        .get("poolFeeRate")
+        .and_then(dec)
+        .and_then(|(n, s)| super::amounts::fee_bps(n, s));
+    let inverted = protocol == 1
+        && row.get("virtualTokensInPool").is_some()
+        && row.get("virtualQuoteInPool").is_none();
+    let raw = |k: &str, d: u8| row.get(k).and_then(|v| raw_units(v, d));
+    let vq = row
+        .get("virtualQuoteInPool")
+        .and_then(|v| signed_raw_units(v, dec_q));
+    super::amounts::Legacy {
+        protocol,
+        pool_fee_bps: bps,
+        inverted,
+        reserves: legacy_reserves(raw("tokensInPool", dec_t), raw("quoteInPool", dec_q), vq),
+    }
+}
+
+/// PumpSwap reserves for [`super::amounts::convert`]: token reserve, quote
+/// reserve plus virtual quote reserve.
+pub fn legacy_reserves(
+    token: Option<i64>,
+    quote: Option<i64>,
+    virtual_quote: Option<i64>,
+) -> Option<(f64, f64)> {
+    Some((
+        token? as f64,
+        (i128::from(quote?) + i128::from(virtual_quote.unwrap_or(0))) as f64,
+    ))
+}
+
+/// [`super::amounts::convert`] of the operations of one old-rule row, its
+/// USD value recomputed from the converted quote amount.
+fn real_amounts(row: &Value, ops: &mut [Op]) {
+    use super::amounts::{Amounts, MAYHEM_AGENT, convert};
+    let first = &ops[0];
+    let Some(protocol) = crate::pumpapi::protocol_code(&first.protocol) else {
+        return;
+    };
+    let facts = legacy_facts(row, protocol, first.decimals, first.quote_decimals);
+    let mut v: Vec<Amounts> = ops
+        .iter()
+        .map(|o| Amounts {
+            side: o.side as u8,
+            agent: o.trader.as_deref() == Some(MAYHEM_AGENT),
+            token_raw: o.token_raw as u64,
+            quote_raw: o.quote_raw as u64,
+        })
+        .collect();
+    convert(&facts, &mut v);
+    let qpu = row.get("quotePriceUsd").and_then(dec).filter(|x| x.0 > 0);
+    for (o, a) in ops.iter_mut().zip(v) {
+        o.token_raw = a.token_raw as i64;
+        if a.quote_raw as i64 != o.quote_raw {
+            o.quote_raw = a.quote_raw as i64;
+            o.usd_micro =
+                qpu.and_then(|p| super::amounts::mul_micro_raw(a.quote_raw, o.quote_decimals, p));
+        }
+    }
+}
+
+/// The raw amounts of a row's normalized operations under the one rule
+/// (`row_ops`' `(op_index, token_raw, quote_raw, decimals, quote_decimals)`),
+/// without building the operations (index curves).
+pub fn row_amounts(row: &Value) -> Vec<(u32, i64, i64, u8, u8)> {
+    use super::amounts::{Amounts, MAYHEM_AGENT, convert};
+    let Ok(h) = row_head(row) else {
+        return Vec::new();
+    };
+    let mut idx = Vec::new();
+    let mut v = Vec::new();
+    for (i, op) in h.ops.iter().enumerate() {
+        if let Some((side, t, q)) = op_parts(op, h.dec_t, h.dec_q) {
+            idx.push(i as u32);
+            v.push(Amounts {
+                side: side as u8,
+                agent: op.get("trader").and_then(Value::as_str) == Some(MAYHEM_AGENT),
+                token_raw: t as u64,
+                quote_raw: q as u64,
+            });
+        }
+    }
+    if super::amounts::legacy(h.ts)
+        && let Some(protocol) = crate::pumpapi::protocol_code(h.protocol)
+    {
+        convert(&legacy_facts(row, protocol, h.dec_t, h.dec_q), &mut v);
+    }
+    idx.into_iter()
+        .zip(v)
+        .map(|(i, a)| (i, a.token_raw as i64, a.quote_raw as i64, h.dec_t, h.dec_q))
+        .collect()
+}
+
+/// [`row_ops`] with the provider's amounts as sent (`order`: they are what
+/// the chain events are matched on).
+pub fn row_ops_provider(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
     let mut o = RowOutcome::default();
     let h = match row_head(row) {
         Ok(h) => h,
@@ -429,6 +653,45 @@ mod tests {
     /// `rejected_ops` counts what `row_ops` rejects, on every way a row or an
     /// operation is rejected.
     #[test]
+    fn old_rows_get_real_amounts_and_their_usd_value() {
+        // 2026-11-21 14:00 UTC, before the provider's switch: a curve buy
+        // and sell of 1 SOL before fees, at 1.25 %.
+        let row = serde_json::json!({"mint":"M","pool":"pump","quoteMint":SOL_MINT,"decimals":6,
+            "timestamp":1_795_269_600_000i64,"block":1,"poolFeeRate":0.0125,"quotePriceUsd":200,
+            "breakdown":[{"action":"buy","trader":"T","tokenAmount":"5","quoteAmount":"1"},
+                         {"action":"sell","trader":"T","tokenAmount":"5","quoteAmount":"1"}]});
+        let mut out = Vec::new();
+        row_ops(&row, &mut out);
+        assert_eq!(
+            out.iter()
+                .map(|o| (o.quote_raw, o.usd_micro))
+                .collect::<Vec<_>>(),
+            [
+                (1_012_500_000, Some(202_500_000)),
+                (987_500_000, Some(197_500_000))
+            ]
+        );
+        assert_eq!(
+            row_amounts(&row),
+            [
+                (0, 5_000_000, 1_012_500_000, 6, 9),
+                (1, 5_000_000, 987_500_000, 6, 9)
+            ]
+        );
+        // The provider's amounts for the chain matching.
+        let mut raw = Vec::new();
+        row_ops_provider(&row, &mut raw);
+        assert_eq!(raw[0].quote_raw, 1_000_000_000);
+        // The same row under the new rule: as sent.
+        let mut new = row.clone();
+        new["timestamp"] = serde_json::json!(1_795_276_800_000i64);
+        let mut out = Vec::new();
+        row_ops(&new, &mut out);
+        assert_eq!(out[0].quote_raw, 1_000_000_000);
+        assert_eq!(row_amounts(&new)[0].2, 1_000_000_000);
+    }
+
+    #[test]
     fn rejected_ops_counts_what_row_ops_rejects() {
         use serde_json::json;
         let base = json!({"pool":"pump","mint":"M","timestamp":5,"block":1,
@@ -518,8 +781,10 @@ mod tests {
 
     #[test]
     fn multi_op_row_counts_each_operation_not_net() {
+        // The provider's amounts (a row of 2026-10-14, before the real-amount
+        // rule; `row_ops` converts each operation on its own).
         let mut v = Vec::new();
-        let o = row_ops(&example(), &mut v);
+        let o = row_ops_provider(&example(), &mut v);
         assert_eq!(o.skipped_ops, 0);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].side, Side::Buy);
@@ -533,6 +798,16 @@ mod tests {
         assert!(v[0].price_sol.is_none() && v[0].usd_micro.is_none());
         assert!(v[0].price.is_some());
         assert_ne!(v[0].op_index, v[1].op_index);
+        let mut real = Vec::new();
+        row_ops(&example(), &mut real);
+        assert_eq!(real.len(), 2);
+        // An inverted pool: the buyer gets the tokens net of the token fee
+        // (0.30 %), the SOL side is real already.
+        assert_eq!(real[0].token_raw, 5_657_486_472_431 - 16_972_459_419);
+        assert_eq!(
+            (real[0].quote_raw, real[1].quote_raw, real[1].token_raw),
+            (v[0].quote_raw, v[1].quote_raw, v[1].token_raw)
+        );
     }
 
     #[test]
@@ -554,6 +829,64 @@ mod tests {
         // 5.677595567 * 150.5 = 854.478132833...
         assert_eq!(v[0].usd_micro, Some(854_478_133));
         assert_eq!(v[0].quote_price_sol.as_deref(), Some("0.00675"));
+    }
+
+    #[test]
+    fn a_withdrawal_after_a_trade_in_its_breakdown_stays_a_remove() {
+        use funrun_proto::columns::market_flags as mf;
+        let row = serde_json::json!({
+            "action": "changeLiquidity",
+            "pool": "pump-amm",
+            "breakdown": [
+                {"action": "buy", "trader": "B", "tokenAmount": 10.0, "quoteAmount": 1.0},
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": -5.0, "quoteChange": -0.5}
+            ]
+        });
+        assert_eq!(pool_event_code(&row), Some(mf::EVENT_REMOVE));
+        assert_eq!(event_total(&row, 0, 1), (Some("L"), 5, 5));
+        let other = serde_json::json!({"action": "remove", "breakdown": [{"action": "remove", "trader": "R", "tokenAmount": 3, "quoteAmount": 0.2}]});
+        assert_eq!(event_total(&other, 0, 1), (Some("R"), 3, 2));
+    }
+
+    #[test]
+    fn a_liquidity_event_reports_the_total_of_its_operations() {
+        use funrun_proto::columns::market_flags as mf;
+        // A Meteora DAMM v2 zap: two deposits by one provider, beside a swap.
+        let zap = serde_json::json!({
+            "action": "changeLiquidity",
+            "breakdown": [
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": 10, "quoteChange": 0},
+                {"action": "sell", "trader": "L", "tokenAmount": 7, "quoteAmount": 0.5},
+                {"action": "changeLiquidity", "trader": "L", "tokenChange": 4, "quoteChange": 0.3}
+            ]
+        });
+        assert_eq!(pool_event_code(&zap), Some(mf::EVENT_ADD));
+        assert_eq!(event_total(&zap, 0, 1), (Some("L"), 14, 3));
+        // Two providers: no trader. The summed signs decide the kind.
+        let mixed = serde_json::json!({
+            "action": "changeLiquidity",
+            "breakdown": [
+                {"action": "changeLiquidity", "trader": "A", "tokenChange": 2, "quoteChange": 0.1},
+                {"action": "changeLiquidity", "trader": "B", "tokenChange": -5, "quoteChange": -0.4}
+            ]
+        });
+        assert_eq!(pool_event_code(&mixed), Some(mf::EVENT_REMOVE));
+        assert_eq!(event_total(&mixed, 0, 1), (None, 3, 3));
+        // Old rows: all operations of the row's action.
+        let old = serde_json::json!({"action": "add", "breakdown": [
+            {"action": "add", "trader": "A", "tokenAmount": 1, "quoteAmount": 0.1},
+            {"action": "add", "trader": "A", "tokenAmount": 2, "quoteAmount": 0.2}]});
+        assert_eq!(event_total(&old, 0, 1), (Some("A"), 3, 3));
+        // Saturating, never wrapping.
+        let huge = serde_json::json!({"action": "add", "breakdown": [
+            {"action": "add", "tokenAmount": 9e18, "quoteAmount": 0},
+            {"action": "add", "tokenAmount": 9e18, "quoteAmount": 0}]});
+        assert_eq!(event_total(&huge, 0, 0), (None, i64::MAX, 0));
+        // Other events: the first operation.
+        let migrate = serde_json::json!({"action": "migrate", "breakdown": [
+            {"action": "migrate", "trader": "M", "tokenAmount": 1, "quoteAmount": 0},
+            {"action": "buy", "trader": "X", "tokenAmount": 5, "quoteAmount": 0}]});
+        assert_eq!(event_total(&migrate, 0, 0), (Some("M"), 1, 0));
     }
 
     #[test]

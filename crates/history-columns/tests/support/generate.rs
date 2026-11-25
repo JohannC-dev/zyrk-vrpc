@@ -341,7 +341,7 @@ fn field(
     }
 }
 
-const EVENTS: &[&str] = &["add", "remove", "migrate", "createPool"];
+const EVENTS: &[&str] = &["add", "remove", "changeLiquidity", "migrate", "createPool"];
 
 /// Extreme timestamps (beyond any hour): the debug overflows of the old path.
 pub const EXTREME_TS: &[i128] = &[
@@ -460,6 +460,11 @@ pub fn row(g: &mut Rng, w: &World, hour: i64, knobs: Knobs) -> G {
     if action == "create" || g.chance(5) {
         field(g, &mut o, "initialBuy", 20, amount);
     }
+    // The old copy of a `changeLiquidity` row (`ops::liquidity_twin`).
+    if matches!(action.as_str(), "add" | "remove") && g.chance(2) || g.chance(60) {
+        let m = "'add' and 'remove' events will be turned off on December 1, 2026.";
+        field(g, &mut o, "serviceMessage", 10, |_| G::str(m));
+    }
     field(g, &mut o, "txSigner", 12, |g| G::Str(w.wallet(g)));
     field(g, &mut o, "quoteAmount", 15, amount);
     field(g, &mut o, "tokenAmount", 15, amount);
@@ -528,7 +533,7 @@ fn op(g: &mut Rng, w: &World, row: &G) -> G {
     }
     let mut o = G::Obj(Vec::new());
     let mut action = || match g.below(12) {
-        0 => G::str(g.pick(&["add", "create", "weird"])),
+        0 => G::str(g.pick(&["add", "remove", "changeLiquidity", "create", "weird"])),
         1 => anything(g, 3),
         _ => G::str(g.pick(&["buy", "sell"])),
     };
@@ -542,6 +547,16 @@ fn op(g: &mut Rng, w: &World, row: &G) -> G {
     }
     if !g.chance(8) {
         o.set("quoteAmount", amount(g));
+    }
+    // Signed changes (`changeLiquidity`), on any operation now and then.
+    for k in ["tokenChange", "quoteChange"] {
+        if o.get("action") == Some(&G::str("changeLiquidity")) || g.chance(30) {
+            let v = match amount(g) {
+                G::Dec(n, s) if g.chance(2) => G::Dec(-n, s),
+                v => v,
+            };
+            o.set(k, v);
+        }
     }
     if g.chance(5) {
         o.set("other", anything(g, 3));
