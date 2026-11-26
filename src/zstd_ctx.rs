@@ -49,8 +49,9 @@ fn zstd_err(code: usize) -> anyhow::Error {
 /// `zstd::bulk::decompress(src, limit)` gives (same bytes, an error where it
 /// errs). A frame that records its size (every frame `zstd::bulk::compress`
 /// writes) is decoded into a buffer of exactly that size, refused above
-/// `limit` (a corrupt header reserves no more than `limit`). Callers check
-/// their chunk's CRC before, so a header is trusted only once its bytes are.
+/// `limit`, so a corrupt or hostile header never reserves more than `limit`.
+/// Some callers check a CRC first, others (token_meta, wallet_day_index,
+/// thp2::decompress_within users) have none: the cap is what bounds them.
 pub fn decompress(src: &[u8], limit: usize) -> Result<Vec<u8>> {
     with(&ONE_SHOT, |ctx| {
         if let Ok(Some(n)) = zstd::zstd_safe::get_frame_content_size(src) {
