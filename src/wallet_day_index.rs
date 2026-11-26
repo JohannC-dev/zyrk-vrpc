@@ -290,7 +290,7 @@ fn decompress_chunk(c: &[u8], n: u32) -> Result<Vec<u8>> {
         .flatten()
         .filter(|&s| s <= limit)
         .context("wallet day chunk size")?;
-    let d = zstd::bulk::decompress(c, size as usize)?;
+    let d = crate::zstd_ctx::decompress(c, size as usize)?;
     ensure!(d.len() as u64 == size, "wallet day chunk size");
     Ok(d)
 }

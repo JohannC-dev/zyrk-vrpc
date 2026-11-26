@@ -261,7 +261,7 @@ pub fn decode(b: &[u8]) -> Result<(i64, Deps, HourSignals), Unusable> {
     let raw = u32::from_le_bytes(b[o + 4..o + 8].try_into().unwrap()) as usize;
     let read = (|| -> Result<HourSignals> {
         ensure!(raw <= 64 << 20 && count <= raw, "lengths");
-        let payload = zstd::bulk::decompress(&b[o + 8..n - 4], raw)?;
+        let payload = token_history::zstd_ctx::decompress(&b[o + 8..n - 4], raw)?;
         ensure!(payload.len() == raw, "payload length");
         let mut p = payload.as_slice();
         let mut s = HourSignals {

@@ -279,7 +279,7 @@ impl TokenFile {
         let mut t = vec![0; tlen as usize];
         file.read_exact_at(&mut t, off)?;
         let raw: Vec<(String, u64, u32)> =
-            serde_json::from_slice(&zstd::bulk::decompress(&t, PART_LIMIT)?)?;
+            serde_json::from_slice(&crate::zstd_ctx::decompress(&t, PART_LIMIT)?)?;
         let mut end = 0u64;
         for (i, (m, o, l)) in raw.iter().enumerate() {
             ensure!(*o == end, "tokens.t2 chunk offsets");
@@ -298,7 +298,7 @@ impl TokenFile {
         };
         let mut c = vec![0; len as usize];
         self.file.read_exact_at(&mut c, off)?;
-        let raw = zstd::bulk::decompress(&c, PART_LIMIT)?;
+        let raw = crate::zstd_ctx::decompress(&c, PART_LIMIT)?;
         for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let e: Entry = serde_json::from_slice(line)?;
             if e.mint == mint {
@@ -314,7 +314,7 @@ impl TokenFile {
         for &(_, off, len) in &self.table {
             let mut c = vec![0; len as usize];
             self.file.read_exact_at(&mut c, off)?;
-            for line in zstd::bulk::decompress(&c, PART_LIMIT)?
+            for line in crate::zstd_ctx::decompress(&c, PART_LIMIT)?
                 .split(|b| *b == b'\n')
                 .filter(|l| !l.is_empty())
             {
