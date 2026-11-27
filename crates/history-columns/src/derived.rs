@@ -53,7 +53,7 @@
 //! Writers remove `derived/<name>/` with the hour's rows: seal and repair
 //! (`seal_hour`), `remove-hours`, retention, as they remove `order.t2`.
 use crate::allhours::{AllHours, Hour};
-use crate::compute::hour::{Create, EventRow, Key, Keys, NONE, Piece, Run};
+use crate::compute::hour::{Create, EventRow, FxMap, Key, Keys, NONE, Piece, Run};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -424,11 +424,75 @@ fn encode_virtual_smart(p: &Piece, is_quote: bool) -> Result<Vec<u8>> {
     Ok(s)
 }
 
+/// The last value of each pool while decoding a chunk: a map, and the
+/// pool of the row before held apart (a pool's rows come in runs, so most
+/// rows read it without hashing). Never iterated: order does not matter.
+struct PerPool<V: Copy> {
+    map: FxMap<u32, V>,
+    last: Option<(u32, V)>,
+}
+
+impl<V: Copy> PerPool<V> {
+    fn new() -> Self {
+        PerPool {
+            map: FxMap::default(),
+            last: None,
+        }
+    }
+    #[inline]
+    fn get(&self, pool: u32) -> Option<V> {
+        match self.last {
+            Some((lp, lv)) if lp == pool => Some(lv),
+            _ => self.map.get(&pool).copied(),
+        }
+    }
+    #[inline]
+    fn set(&mut self, pool: u32, v: V) {
+        if let Some((lp, lv)) = self.last
+            && lp != pool
+        {
+            self.map.insert(lp, lv);
+        }
+        self.last = Some((pool, v));
+    }
+}
+
+/// The signed flow of rows `i..j` into the pool's reserve of the token
+/// (`is_quote` false) or of the quote, modulo 2^64. The encoders sum in
+/// `i128` then truncate to 64 bits: the `i128` sum is exact (at most 2^32
+/// terms below 2^64 each), and truncation to 64 bits is reduction modulo
+/// 2^64, which commutes with addition and subtraction; wrapping `u64`
+/// arithmetic gives that same residue for every input.
+#[inline]
+fn flow_mod64(p: &Piece, i: usize, j: usize, is_quote: bool) -> u64 {
+    let mut flow = 0u64;
+    if is_quote {
+        for k in i..j {
+            let q = p.quote_raw[k];
+            flow = if p.side[k] == 0 {
+                flow.wrapping_add(q)
+            } else {
+                flow.wrapping_sub(q)
+            };
+        }
+    } else {
+        for k in i..j {
+            let t = p.token_raw[k];
+            flow = if p.side[k] == 0 {
+                flow.wrapping_sub(t)
+            } else {
+                flow.wrapping_add(t)
+            };
+        }
+    }
+    flow
+}
+
 fn decode_virtual_smart(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<i64>> {
     let mut c = Cur(bytes);
     let n = p.time.len();
     let mut out = vec![0i64; n];
-    let mut last: HashMap<u32, i64> = HashMap::new();
+    let mut last = PerPool::<i64>::new();
     let mut i = 0;
     while i < n {
         let pool = p.pool[i];
@@ -438,30 +502,17 @@ fn decode_virtual_smart(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<i
         while j < n && p.pool[j] == pool && p.line[j] == line {
             j += 1;
         }
-        let pred = match last.get(&pool).copied() {
+        let pred = match last.get(pool) {
             None => 0i64,
+            // `(pv as i128 + flow) as i64` of the encoder (`flow_mod64`).
             Some(pv) if proto == 0 => {
-                let mut flow: i128 = 0;
-                for k in i..j {
-                    if is_quote {
-                        if p.side[k] == 0 {
-                            flow += p.quote_raw[k] as i128;
-                        } else {
-                            flow -= p.quote_raw[k] as i128;
-                        }
-                    } else if p.side[k] == 0 {
-                        flow -= p.token_raw[k] as i128;
-                    } else {
-                        flow += p.token_raw[k] as i128;
-                    }
-                }
-                (pv as i128).wrapping_add(flow) as i64
+                (pv as u64).wrapping_add(flow_mod64(p, i, j, is_quote)) as i64
             }
             Some(pv) => pv,
         };
         let v = pred.wrapping_add(unzz(c.uint()?));
         out[i..j].fill(v);
-        last.insert(pool, v);
+        last.set(pool, v);
         i = j;
     }
     ensure!(c.done(), "virtual_smart trailing");
@@ -518,7 +569,7 @@ fn decode_real_resid(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<u64>
     let mut c = Cur(bytes);
     let n = p.time.len();
     let mut out = vec![0u64; n];
-    let mut last: HashMap<u32, u64> = HashMap::new();
+    let mut last = PerPool::<u64>::new();
     let mut i = 0;
     while i < n {
         let pool = p.pool[i];
@@ -527,29 +578,14 @@ fn decode_real_resid(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<u64>
         while j < n && p.pool[j] == pool && p.line[j] == line {
             j += 1;
         }
-        let pred = match last.get(&pool).copied() {
+        let pred = match last.get(pool) {
             None => 0u64,
-            Some(pv) => {
-                let mut flow: i128 = 0;
-                for k in i..j {
-                    if is_quote {
-                        if p.side[k] == 0 {
-                            flow += p.quote_raw[k] as i128;
-                        } else {
-                            flow -= p.quote_raw[k] as i128;
-                        }
-                    } else if p.side[k] == 0 {
-                        flow -= p.token_raw[k] as i128;
-                    } else {
-                        flow += p.token_raw[k] as i128;
-                    }
-                }
-                (pv as i128).wrapping_add(flow) as u64
-            }
+            // `(pv as i128 + flow) as u64` of the encoder (`flow_mod64`).
+            Some(pv) => pv.wrapping_add(flow_mod64(p, i, j, is_quote)),
         };
         let v = pred.wrapping_add(unzz(c.uint()?) as u64);
         out[i..j].fill(v);
-        last.insert(pool, v);
+        last.set(pool, v);
         i = j;
     }
     ensure!(c.done(), "real_resid trailing");
@@ -577,20 +613,20 @@ fn encode_fees(p: &Piece) -> Vec<u8> {
 
 fn decode_fees(b: &[u8], pool: &[u32]) -> Result<(Vec<u64>, Vec<u64>)> {
     let mut at = 0;
-    let mut last: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut last = PerPool::<(u64, u64)>::new();
     let mut pf = Vec::with_capacity(pool.len());
     let mut rf = Vec::with_capacity(pool.len());
     for &pl in pool {
         let tag = *b.get(at).context("fees truncated")?;
         at += 1;
         let (a, c) = if tag == 0 {
-            *last.get(&pl).context("fees missing previous pool")?
+            last.get(pl).context("fees missing previous pool")?
         } else {
             ensure!(tag == 1 && at + 16 <= b.len(), "fees entry");
             let a = u64::from_le_bytes(b[at..at + 8].try_into()?);
             let c = u64::from_le_bytes(b[at + 8..at + 16].try_into()?);
             at += 16;
-            last.insert(pl, (a, c));
+            last.set(pl, (a, c));
             (a, c)
         };
         pf.push(a);
@@ -1163,7 +1199,7 @@ fn unusable(e: anyhow::Error) -> Unusable {
 
 /// The chunk table (zstd), offsets from the file's start.
 fn parse_table(z: &[u8], f: &Footer) -> Result<Vec<ChunkLoc>> {
-    let t = zstd::bulk::decompress(z, (f.chunks as usize) * 48 + 64)?;
+    let t = token_history::zstd_ctx::decompress(z, (f.chunks as usize) * 48 + 64)?;
     let mut c = Cur(&t);
     let mut chunks = Vec::with_capacity(f.chunks as usize);
     let mut offset = 0u64;
@@ -1356,7 +1392,7 @@ impl DerivedHour {
                 if crc32fast::hash(z) != c.crc {
                     return Err(Unusable::Corrupt(format!("chunk {i} CRC")));
                 }
-                let raw = zstd::bulk::decompress(z, MAX_CHUNK).map_err(|e| corrupt(e.into()))?;
+                let raw = token_history::zstd_ctx::decompress(z, MAX_CHUNK).map_err(corrupt)?;
                 chunk_ids(&raw, traders, &mut ids).map_err(corrupt)?;
                 // Held compressed (as a whole read holds its file): the
                 // memory of an hour stays under its file's size.
@@ -1582,7 +1618,7 @@ impl DerivedHour {
                 .and_then(Option::as_deref)
                 .context("chunk not read")?,
         };
-        let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
+        let raw = token_history::zstd_ctx::decompress(z, MAX_CHUNK)?;
         decode_piece(&raw, c, base, keys.len() as u64, self.f.version, extended)
     }
 }
@@ -1955,7 +1991,7 @@ impl Partial {
     /// too (when the file is v4).
     pub(crate) fn decode(&self, i: usize, z: &[u8], extended: bool) -> Result<Piece> {
         let c = self.meta.table.get(i).context("chunk")?;
-        let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
+        let raw = token_history::zstd_ctx::decompress(z, MAX_CHUNK)?;
         decode_piece(
             &raw,
             c,
@@ -2191,7 +2227,7 @@ fn layout_rows(
 
 /// The chunk table and texts of a file whose footer is `f`.
 fn read_table(table_z: &[u8], texts_b: &[u8], f: &Footer) -> Result<(Vec<ChunkLoc>, Vec<Key>)> {
-    let t = zstd::bulk::decompress(table_z, (f.chunks as usize) * 48 + 64)?;
+    let t = token_history::zstd_ctx::decompress(table_z, (f.chunks as usize) * 48 + 64)?;
     let mut c = Cur(&t);
     let mut table = Vec::with_capacity(f.chunks as usize);
     let mut offset = 0u64;
@@ -2253,7 +2289,7 @@ pub(crate) fn read_creates(
 }
 
 fn creates(z: &[u8], f: &Footer, keys: &mut Keys) -> Result<Vec<Create>> {
-    let raw = zstd::bulk::decompress(z, 64 << 20)?;
+    let raw = token_history::zstd_ctx::decompress(z, 64 << 20)?;
     let mut c = Cur(&raw);
     let n = c.uint()? as usize;
     ensure!(n <= raw.len(), "creates count");
@@ -2787,4 +2823,225 @@ fn read_hour(
     }
     let creates = d.creates(&mut keys).map_err(corrupt)?;
     Ok((keys, pieces, creates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decoders as they were (SipHash map, `i128` flow): the reference.
+    fn old_virtual(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<i64>> {
+        let mut c = Cur(bytes);
+        let n = p.time.len();
+        let mut out = vec![0i64; n];
+        let mut last: HashMap<u32, i64> = HashMap::new();
+        let mut i = 0;
+        while i < n {
+            let (pool, line, proto) = (p.pool[i], p.line[i], p.protocol[i]);
+            let mut j = i + 1;
+            while j < n && p.pool[j] == pool && p.line[j] == line {
+                j += 1;
+            }
+            let pred = match last.get(&pool).copied() {
+                None => 0i64,
+                Some(pv) if proto == 0 => {
+                    (pv as i128).wrapping_add(old_flow(p, i, j, is_quote)) as i64
+                }
+                Some(pv) => pv,
+            };
+            let v = pred.wrapping_add(unzz(c.uint()?));
+            out[i..j].fill(v);
+            last.insert(pool, v);
+            i = j;
+        }
+        ensure!(c.done(), "virtual_smart trailing");
+        Ok(out)
+    }
+
+    fn old_flow(p: &Piece, i: usize, j: usize, is_quote: bool) -> i128 {
+        let mut flow: i128 = 0;
+        for k in i..j {
+            if is_quote {
+                if p.side[k] == 0 {
+                    flow += p.quote_raw[k] as i128;
+                } else {
+                    flow -= p.quote_raw[k] as i128;
+                }
+            } else if p.side[k] == 0 {
+                flow -= p.token_raw[k] as i128;
+            } else {
+                flow += p.token_raw[k] as i128;
+            }
+        }
+        flow
+    }
+
+    fn old_real(bytes: &[u8], p: &Piece, is_quote: bool) -> Result<Vec<u64>> {
+        let mut c = Cur(bytes);
+        let n = p.time.len();
+        let mut out = vec![0u64; n];
+        let mut last: HashMap<u32, u64> = HashMap::new();
+        let mut i = 0;
+        while i < n {
+            let (pool, line) = (p.pool[i], p.line[i]);
+            let mut j = i + 1;
+            while j < n && p.pool[j] == pool && p.line[j] == line {
+                j += 1;
+            }
+            let pred = match last.get(&pool).copied() {
+                None => 0u64,
+                Some(pv) => (pv as i128).wrapping_add(old_flow(p, i, j, is_quote)) as u64,
+            };
+            let v = pred.wrapping_add(unzz(c.uint()?) as u64);
+            out[i..j].fill(v);
+            last.insert(pool, v);
+            i = j;
+        }
+        ensure!(c.done(), "real_resid trailing");
+        Ok(out)
+    }
+
+    fn old_fees(b: &[u8], pool: &[u32]) -> Result<(Vec<u64>, Vec<u64>)> {
+        let mut at = 0;
+        let mut last: HashMap<u32, (u64, u64)> = HashMap::new();
+        let (mut pf, mut rf) = (Vec::new(), Vec::new());
+        for &pl in pool {
+            let tag = *b.get(at).context("fees truncated")?;
+            at += 1;
+            let (a, c) = if tag == 0 {
+                *last.get(&pl).context("fees missing previous pool")?
+            } else {
+                ensure!(tag == 1 && at + 16 <= b.len(), "fees entry");
+                let a = u64::from_le_bytes(b[at..at + 8].try_into()?);
+                let c = u64::from_le_bytes(b[at + 8..at + 16].try_into()?);
+                at += 16;
+                last.insert(pl, (a, c));
+                (a, c)
+            };
+            pf.push(a);
+            rf.push(c);
+        }
+        ensure!(at == b.len(), "fees trailing");
+        Ok((pf, rf))
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A value near the edges of 64 bits as often as an ordinary one.
+    fn edge(r: &mut Rng) -> u64 {
+        match r.below(6) {
+            0 => u64::MAX - r.below(3),
+            1 => i64::MAX as u64 + r.below(3) - 1,
+            2 => r.below(3),
+            3 => r.next(),
+            _ => r.below(1 << 40),
+        }
+    }
+
+    fn piece(r: &mut Rng, n: usize, pools: u64) -> Piece {
+        let mut p = Piece::default();
+        let mut line = 0u32;
+        let mut pool = 0u32;
+        for _ in 0..n {
+            // Runs of one pool, some rows sharing a line.
+            if r.below(3) == 0 {
+                pool = r.below(pools) as u32;
+            }
+            if r.below(2) == 0 {
+                line += 1;
+            }
+            p.time.push(0);
+            p.pool.push(pool);
+            p.line.push(line);
+            p.protocol.push(r.below(2) as u8);
+            p.side.push(r.below(2) as u8);
+            p.token_raw.push(edge(r));
+            p.quote_raw.push(edge(r));
+            let v = edge(r);
+            p.vt_signed.push(v as i64);
+            p.vq_signed.push(edge(r) as i64);
+            p.tok_res.push(edge(r));
+            p.quo_res.push(v);
+            let f = if r.below(4) == 0 { edge(r) } else { 25 };
+            p.pool_fee.push(f);
+            p.route_fee.push(r.below(2));
+        }
+        // One value per (pool, line) row, as the provider gives.
+        for i in 1..n {
+            if p.pool[i] == p.pool[i - 1] && p.line[i] == p.line[i - 1] {
+                p.vt_signed[i] = p.vt_signed[i - 1];
+                p.vq_signed[i] = p.vq_signed[i - 1];
+                p.tok_res[i] = p.tok_res[i - 1];
+                p.quo_res[i] = p.quo_res[i - 1];
+            }
+        }
+        p
+    }
+
+    /// The decoders give what the old ones gave, on what the encoders write
+    /// and on any bytes (errors included), with values at the 64-bit edges.
+    #[test]
+    fn reserve_and_fee_decoders_match_the_reference() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..3000 {
+            let n = r.below(80) as usize;
+            let pools = 1 + r.below(6);
+            let p = piece(&mut r, n, pools);
+            for q in [false, true] {
+                let z = encode_virtual_smart(&p, q).unwrap();
+                let v = decode_virtual_smart(&z, &p, q).unwrap();
+                assert_eq!(
+                    v,
+                    if q { &p.vq_signed } else { &p.vt_signed }[..],
+                    "round {round}"
+                );
+                assert_eq!(v, old_virtual(&z, &p, q).unwrap());
+                let z = encode_real_resid(&p, q).unwrap();
+                let v = decode_real_resid(&z, &p, q).unwrap();
+                assert_eq!(
+                    v,
+                    if q { &p.quo_res } else { &p.tok_res }[..],
+                    "round {round}"
+                );
+                assert_eq!(v, old_real(&z, &p, q).unwrap());
+                // Any bytes: same values or both errors.
+                let junk: Vec<u8> = (0..r.below(3 * n as u64 + 2))
+                    .map(|_| r.next() as u8)
+                    .collect();
+                let ok = |a: Result<Vec<i64>>, b: Result<Vec<i64>>| assert_eq!(a.ok(), b.ok());
+                ok(
+                    decode_virtual_smart(&junk, &p, q),
+                    old_virtual(&junk, &p, q),
+                );
+                assert_eq!(
+                    decode_real_resid(&junk, &p, q).ok(),
+                    old_real(&junk, &p, q).ok()
+                );
+            }
+            let z = encode_fees(&p);
+            let (pf, rf) = decode_fees(&z, &p.pool).unwrap();
+            assert_eq!((&pf, &rf), (&p.pool_fee, &p.route_fee), "round {round}");
+            assert_eq!(old_fees(&z, &p.pool).unwrap(), (pf, rf));
+            let mut junk = z.clone();
+            if !junk.is_empty() {
+                let k = r.below(junk.len() as u64) as usize;
+                junk[k] = r.below(3) as u8;
+            }
+            assert_eq!(
+                decode_fees(&junk, &p.pool).ok(),
+                old_fees(&junk, &p.pool).ok()
+            );
+        }
+    }
 }

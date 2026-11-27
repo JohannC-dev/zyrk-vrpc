@@ -177,7 +177,7 @@ fn head(b: &[u8]) -> Result<Head> {
 }
 
 fn creates_of(z: &[u8]) -> Result<BTreeSet<Vec<u8>>> {
-    let raw = zstd::bulk::decompress(z, 64 << 20)?;
+    let raw = crate::zstd_ctx::decompress(z, 64 << 20)?;
     let mut c = Cursor { data: &raw };
     let mut out = BTreeSet::new();
     for _ in 0..c.uint()? {
@@ -248,7 +248,7 @@ impl Summary {
         let (body, crc) = data.split_at(data.len() - 4);
         ensure!(crc32fast::hash(body).to_le_bytes() == crc, "CRC");
         let creates = creates_of(&body[HEAD..HEAD + h.creates])?;
-        let raw = zstd::bulk::decompress(&body[HEAD + h.creates..], 256 << 20)?;
+        let raw = crate::zstd_ctx::decompress(&body[HEAD + h.creates..], 256 << 20)?;
         let mut c = Cursor { data: &raw };
         let key = |c: &mut Cursor| -> Result<Vec<u8>> {
             let n = c.uint()? as usize;

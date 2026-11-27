@@ -1670,3 +1670,197 @@ fn token_trades_many_checks_its_request() -> Result<()> {
     );
     Ok(())
 }
+
+// ---- `line` / `op` asked or not: same trades, same order ---------------------
+
+/// Column sets that ask `line` only, `op` only, neither or both, each over a
+/// backtest's few columns and over zyrkv2's (market columns listed). A
+/// reader that skips the provider-order sort or keys trades on columns not
+/// asked would lose or reorder trades in some of them.
+fn line_op_masks() -> Vec<u64> {
+    use column::*;
+    let few = TIME_MS | SIDE | TOKEN_RAW | QUOTE_RAW;
+    let wide = SLOT
+        | TIME_MS
+        | SIDE
+        | PROTOCOL
+        | MINT
+        | TRADER
+        | QUOTE_MINT
+        | TOKEN_RAW
+        | QUOTE_RAW
+        | POOL
+        | M_FLAGS
+        | M_EVENT
+        | M_TOKEN_RESERVE
+        | M_QUOTE_RESERVE
+        | M_VIRTUAL_TOKEN_RESERVE
+        | M_VIRTUAL_QUOTE_RESERVE
+        | M_VIRTUAL_TOKEN_RESERVE_SIGNED
+        | M_VIRTUAL_QUOTE_RESERVE_SIGNED
+        | M_POOL_FEE_BPS
+        | M_ROUTE_FEE_BPS;
+    let mut v = Vec::new();
+    for base in [few, wide, 0] {
+        for lo in [0, LINE, OP, LINE | OP] {
+            v.push(base | lo);
+        }
+    }
+    v
+}
+
+/// `tokenTrades` and `tokenTradesMany` of every mint of `mints`, with and
+/// without `withEvents`, each column set of [`line_op_masks`]: from the
+/// derived files (`with`) the same batches as from the blocks (`without`),
+/// rows, order and fields. Returns the hours `with` read from derived files.
+fn line_op_reads(
+    with: &ColumnsReader,
+    without: &ColumnsReader,
+    mints: &[String],
+    wins: &[(i64, i64)],
+) -> u64 {
+    let before = with.derived_hours();
+    let mut rows = 0usize;
+    for &with_events in &[false, true] {
+        for &mask in &line_op_masks() {
+            for m in mints {
+                for side in [SideFilter::Any, SideFilter::Sell] {
+                    for &(since, until) in wins {
+                        let mut r =
+                            request(&Scope::Token(m.clone()), side, since, until, true, false);
+                        r.with_events = with_events;
+                        r.with_market = with_events;
+                        r.columns = Some(mask);
+                        r.market_columns_listed = true;
+                        let a = exact(batches(with, r.clone()));
+                        let b = exact(batches(without, r.clone()));
+                        assert_eq!(a, b, "tokenTrades {r:?}");
+                        rows += batches(without, r).map_or(0, |bs| bs.iter().map(|b| b.len).sum());
+                    }
+                }
+            }
+            for side in [SideFilter::Any, SideFilter::Buy] {
+                for w in 0..wins.len() {
+                    let tokens: Vec<ManyToken> = mints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| ManyToken {
+                            mint: m.clone(),
+                            since_ms: wins[(w + i) % wins.len()].0,
+                            until_ms: wins[(w + i) % wins.len()].1,
+                        })
+                        .collect();
+                    let mut req = many_request(tokens, side, true, mask);
+                    req.with_events = with_events;
+                    req.with_market = with_events;
+                    let got = many(with, req.clone());
+                    // Each token's own read, from the blocks.
+                    let own: Vec<_> = (0..req.tokens.len())
+                        .map(|i| exact(batches(without, req.request(i, None))))
+                        .collect();
+                    if let Some(e) = own.iter().find_map(|o| o.as_ref().err()) {
+                        assert_eq!(got.err().map(|g| g.code), Some(e.code.clone()), "{req:?}");
+                        continue;
+                    }
+                    let got = got.unwrap_or_else(|e| panic!("{e:?} {req:?}"));
+                    for (i, own) in own.iter().enumerate() {
+                        let mine: Vec<HourBatch> = got
+                            .iter()
+                            .filter(|b| b.token == i)
+                            .map(|b| b.batch.clone())
+                            .collect();
+                        assert_eq!(
+                            &exact(Ok(mine)).unwrap(),
+                            own.as_ref().unwrap(),
+                            "tokenTradesMany token {i} {req:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(rows > 1000, "{rows}");
+    with.derived_hours() - before
+}
+
+/// Asking `line` alone, `op` alone, neither or both changes no trade, nor
+/// their order, of `tokenTrades` and `tokenTradesMany`, with or without
+/// `withEvents`: on tokens over several blocks an hour (with an on-chain
+/// order file), and on pool events, migrations and inverted pools.
+#[test]
+fn line_and_op_asked_or_not_keep_every_trade_in_order() -> Result<()> {
+    // Mint 0 spans several blocks an hour; H0 + 1 has an order file.
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    let (with, without) = readers(&f)?;
+    let used = line_op_reads(&with, &without, &every_mint(), &windows());
+    assert!(used > 500, "{used}");
+    assert_eq!(without.derived_hours(), 0);
+
+    // Market events, a migration, an inverted pool, order files.
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..H0 + 3).map(|h| (h, rich_rows(h, false))).collect();
+    let built = build(&hours, 8, 64)?;
+    let dir = built.dir.path().to_owned();
+    append(&dir, H0 + 3, &rich_rows(H0 + 3, true))?;
+    set_rx(&dir, (H0 + 3) * H + 50 * MIN)?;
+    order_file(&dir, H0)?;
+    order_file(&dir, H0 + 1)?;
+    let open = Arc::new(OpenHours::new());
+    open.tick(&dir, token_history::serve::query::now_ms())?;
+    let mut b = Builder::open(&dir)?;
+    for h in H0..H0 + 3 {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+    }
+    let with = ColumnsReader::open(&dir, Live::Shared(open.clone()))?;
+    let without = ColumnsReader::open(&dir, Live::Shared(open))?.with_options(ReadOptions {
+        derived_reads: false,
+        ..ReadOptions::default()
+    });
+    let wins = [
+        (H0 * H, (H0 + 4) * H),
+        (H0 * H + 7 * MIN, (H0 + 2) * H + 25 * MIN),
+        ((H0 + 1) * H - MIN, (H0 + 3) * H + 30 * MIN),
+    ];
+    let used = line_op_reads(&with, &without, &[mint(0), mint(1), mint(2)], &wins);
+    assert!(used > 100, "{used}");
+
+    // Provider lines not in the order the blocks file the rows: a token's
+    // runs, each in provider order, do not follow one another in it (as
+    // archives re-cut by token give), so only the sort puts them in order.
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..H0 + 3)
+        .map(|h| {
+            let mut v = rows(h, false);
+            let n = v.len() as u64;
+            for (i, r) in v.iter_mut().enumerate() {
+                // A permutation of 0..n (n is not a multiple of 7).
+                assert!(!n.is_multiple_of(7));
+                r["_archiveLine"] = ((i as u64 * 7 + 3) % n).into();
+            }
+            (h, v)
+        })
+        .collect();
+    let built = build(&hours, 8, 64)?;
+    let dir = built.dir.path().to_owned();
+    order_file(&dir, H0 + 1)?;
+    let mut b = Builder::open(&dir)?;
+    for h in H0..H0 + 3 {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+        assert_eq!(b.verify(h)?, Verified::Same, "hour {h}");
+    }
+    let open = Arc::new(OpenHours::new());
+    let with = ColumnsReader::open(&dir, Live::Shared(open.clone()))?;
+    let without = ColumnsReader::open(&dir, Live::Shared(open))?.with_options(ReadOptions {
+        derived_reads: false,
+        ..ReadOptions::default()
+    });
+    let wins = [
+        (H0 * H, (H0 + 3) * H),
+        (H0 * H + 20 * MIN, (H0 + 2) * H + 40 * MIN),
+    ];
+    let used = line_op_reads(&with, &without, &every_mint(), &wins);
+    assert!(used > 100, "{used}");
+    Ok(())
+}

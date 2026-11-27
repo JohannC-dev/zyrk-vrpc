@@ -287,10 +287,7 @@ impl Stream {
                 if n == 0 || off + n > buf.len() {
                     break;
                 }
-                let mut raw = Vec::new();
-                zstd::stream::read::Decoder::new(&buf[off..off + n])?
-                    .take(MAX_RAW + 1)
-                    .read_to_end(&mut raw)?;
+                let raw = crate::zstd_ctx::stream_take(&buf[off..off + n], MAX_RAW + 1, 27)?;
                 ensure!(raw.len() as u64 <= MAX_RAW, "journal frame decode limit");
                 // Parse a whole frame before publishing any row. A bad line must not partially replay.
                 let rows: Vec<Value> = raw

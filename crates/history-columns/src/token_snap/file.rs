@@ -296,7 +296,7 @@ fn z(b: &[u8]) -> Result<Vec<u8>> {
     Ok(zstd::bulk::compress(b, LEVEL)?)
 }
 fn unz(b: &[u8]) -> Result<Vec<u8>> {
-    Ok(zstd::bulk::decompress(b, MAX_SECTION)?)
+    token_history::zstd_ctx::decompress(b, MAX_SECTION)
 }
 
 /// Writes an hour's file at `path` (`toks` in any order).

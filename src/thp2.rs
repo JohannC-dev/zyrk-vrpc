@@ -8,7 +8,6 @@ use sha2::Digest;
 use std::{
     collections::HashMap,
     fs::File,
-    io::Read,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
@@ -830,19 +829,17 @@ pub fn decompress_frame(c: &[u8]) -> Result<Vec<u8>> {
 /// A zstd frame decompressed within `limit` bytes. A frame that records its
 /// size (recompressed blocks, `wallets.t2`) is decoded in one call into a
 /// buffer of that size: no window buffer, which a streaming decoder would
-/// allocate per frame (8 MiB at level 19).
+/// allocate per frame (8 MiB at level 19). Both ways reuse this thread's
+/// zstd contexts (`zstd_ctx`); the streaming one keeps its window buffer.
 pub fn decompress_within(c: &[u8], limit: u64) -> Result<Vec<u8>> {
     if let Ok(Some(n)) = zstd::zstd_safe::get_frame_content_size(c)
         && n <= limit
     {
-        let raw = zstd::bulk::decompress(c, n as usize)?;
+        let raw = crate::zstd_ctx::decompress(c, n as usize)?;
         ensure!(raw.len() as u64 == n, "zstd frame size");
         return Ok(raw);
     }
-    let mut d = zstd::stream::read::Decoder::new(c)?;
-    d.window_log_max(27)?;
-    let mut raw = Vec::new();
-    (&mut d).take(limit + 1).read_to_end(&mut raw)?;
+    let raw = crate::zstd_ctx::stream_take(c, limit + 1, 27)?;
     ensure!(raw.len() as u64 <= limit, "block decode limit");
     Ok(raw)
 }

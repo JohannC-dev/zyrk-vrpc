@@ -133,10 +133,7 @@ pub struct OpenHours {
 }
 
 fn decode_frame(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    zstd::stream::read::Decoder::new(bytes)?
-        .take(MAX_RAW + 1)
-        .read_to_end(&mut raw)?;
+    let raw = crate::zstd_ctx::stream_take(bytes, MAX_RAW + 1, 27)?;
     ensure!(raw.len() as u64 <= MAX_RAW, "journal frame decode limit");
     Ok(raw)
 }

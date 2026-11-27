@@ -24,3 +24,4 @@ pub mod tx;
 pub mod wallet_day_index;
 pub mod wallet_file;
 pub mod wallet_trades;
+pub mod zstd_ctx;

@@ -352,7 +352,7 @@ fn recompress_blocks(
         let frame = packed2::encode(&rows)?;
         let c = zc.compress(&frame)?;
         ensure!(
-            packed2::decode(&zstd::bulk::decompress(&c, frame.len())?)? == rows,
+            packed2::decode(&token_history::zstd_ctx::decompress(&c, frame.len())?)? == rows,
             "recompressed block differs"
         );
         out.write_all(&c)?;
