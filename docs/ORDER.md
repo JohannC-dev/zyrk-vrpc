@@ -187,7 +187,13 @@ réglages du pool, prix du quote et cours SOL/USD au moment du trade), et une
 seule demande de rescellement par heure, à la fin. `history2 chain-candidates
 --census gaps.csv --summary summary.json` convertit le recensement en
 candidats (les `sign_flip`, ligne de mauvais sens sans trade manquant, et les
-`reorder` sont ignorés).
+`reorder` sont ignorés). L'outil tourne sous l'utilisateur du collecteur
+(uid 10001, il le vérifie : il écrit des fichiers que le collecteur réécrit
+et supprime), garde son travail dans `live/chain-backfill` (jamais sous
+`tmp/`, vidé par le collecteur) et ses copies d'archives dans
+`live/archive-cache` (5 Go par défaut, balayées après 3 jours). Une heure
+rescellée perd son `order.t2` jusqu'au passage suivant de `order-hours
+--loop`, qui reprend à chaque tour toutes les heures sans ordre à jour.
 Ces lignes vont dans `live/relanded/<heure>.jsonl`, lu par **chaque** import
 d'archive de l'heure après ses lignes (`_archiveLine` = nombre de lignes de
 l'archive + 1, + 2, …) ; l'heure est rescellée (`live/repair_requests`, ligne

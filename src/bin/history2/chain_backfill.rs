@@ -2618,6 +2618,14 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
                     }
                     journal.write(&lines)?;
                 }
+                // A refused key stops the run (every candidate would fail).
+                Err(e)
+                    if ["HTTP 401", "HTTP 403"]
+                        .iter()
+                        .any(|c| format!("{e:#}").contains(c)) =>
+                {
+                    return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
+                }
                 Err(e) => {
                     failed += 1;
                     note(&mut notes, &key, json!({"error": format!("{e:#}")}));
