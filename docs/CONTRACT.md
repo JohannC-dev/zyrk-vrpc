@@ -163,6 +163,19 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
   partie antérieure au trou, lue quand elle était complète. Le client doit donc
   traiter `provisional` comme révisable et relire après `cursor_expired`.
+* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` ajoute à une
+  heure scellée des trades que PumpAPI n'a jamais envoyés (transactions
+  ré-atterries après un slot sauté, premier trade des mints froids au
+  redémarrage du 21 novembre ~14:44:57 UTC), au format exact des lignes
+  PumpAPI, avec `"_repairedFrom": "chain"` (aucun autre champ nouveau).
+  Elles viennent de `live/relanded/<heure>.jsonl`, lu par chaque import
+  d'archive de l'heure après ses lignes : leur `_archiveLine` suit la dernière
+  ligne de l'archive (stable tant que le fichier ne change pas ; il ne fait
+  que grandir). L'heure est rescellée par une demande `<heure> chain:<sha8>`
+  de `live/repair_requests` (faite une fois, dans `live/repaired`) : même
+  effet qu'une réparation (`ord`/`id` revus, `409 cursor_expired`). Le reçu
+  de l'heure porte `chain_patch: {rows, sha256}`. Les lignes fantômes à
+  l'origine restent, marquées `NOT_FINALIZED` par `order.t2`.
 * **Coût.** Les heures ouvertes n'ajoutent pas de requête SQLite : la lecture
   SQLite est la même que pour la seule fenêtre scellée. Chaque
   trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans

@@ -22,7 +22,7 @@ impl Prepared {
             files_published: false,
         };
         let (key, size) = archive_entry(hour)?.context("archive not published yet")?;
-        prepared.result = fetch_archive_hour(&prepared.stage, hour, &key, size, opts, dict)?;
+        prepared.result = fetch_archive_hour(&prepared.stage, dir, hour, &key, size, opts, dict)?;
         eprintln!(
             "{}",
             json!({"archive_prepared": prepared.result.name,

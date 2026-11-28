@@ -592,6 +592,21 @@ Ce qui est garanti :
 - `notFinalized` : la chaîne finalisée n'a **aucun bloc** à ce slot (slot
   sauté, fork abandonné). Le fournisseur a publié un trade qui n'a pas eu
   lieu : écartez-le d'un backtest (74 lignes sur l'heure du 7 novembre 13 h).
+  Souvent, la même transaction a atterri pour de bon quelques slots plus
+  loin sans que le fournisseur l'envoie : le service la rajoute depuis la
+  chaîne (ci-dessous), à son vrai slot. Écarter `notFinalized` ne fait donc
+  pas perdre le trade réel.
+- **Trades réparés depuis la chaîne.** Quelques trades que le fournisseur n'a
+  jamais envoyés (transactions ré-atterries après un slot sauté, premier
+  trade de chaque mint froid au redémarrage du fournisseur du 21 novembre
+  ~14:44:57 UTC) sont reconstruits depuis la chaîne et ajoutés à leur heure.
+  Ils se lisent comme les autres : mêmes champs, mêmes montants, même ordre
+  (`txIndex`/`eventIndex` une fois l'heure ordonnée). Leur ligne brute porte
+  `"_repairedFrom": "chain"`. Leur `timestamp` est estimé depuis les autres
+  trades du même bloc (quelques dizaines de ms près) et leur `priceUsd` sur le
+  cours SOL/USD d'un trade voisin. Quand une heure reçoit de tels trades elle
+  est rescellée : un curseur sur elle reçoit `409 cursor_expired`, comme pour
+  toute réparation.
 - Un trade d'ordre inconnu garde son slot et passe **après** les trades connus
   de son slot. L'heure ouverte (`source: "live"`) et une heure pas encore
   ordonnée ont `unknownNotCovered` : l'ordre arrive quelques minutes après le

@@ -40,6 +40,9 @@ mod maintenance;
 #[path = "history2/order.rs"]
 mod order;
 
+#[path = "history2/chain_backfill.rs"]
+mod chain_backfill;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
 /// Rows of one mint per block at most: a wallet's row in a big token costs the
@@ -1758,7 +1761,7 @@ fn import_archive(
     o: &Opts,
 ) -> Result<()> {
     let t0 = Instant::now();
-    let r = fetch_archive_hour(dir, hour, key, size, o, dict)?;
+    let r = fetch_archive_hour(dir, dir, hour, key, size, o, dict)?;
     let (name, rows) = (r.name.clone(), r.rows);
     let t1 = Instant::now();
     append_hour(dir, db, dict, persisted, &r)?;
@@ -1771,10 +1774,12 @@ fn import_archive(
     Ok(())
 }
 
-/// Downloads and seals one archive hour (files only; the index is untouched).
+/// Downloads and seals one archive hour (files only; the index is untouched),
+/// with the chain patch of the hour in store `patch_dir` if any.
 /// Safe to run in parallel: the dictionary is shared.
 fn fetch_archive_hour(
     dir: &Path,
+    patch_dir: &Path,
     hour: i64,
     key: &str,
     size: u64,
@@ -1787,9 +1792,16 @@ fn fetch_archive_hour(
     let part = tmp.join(format!("{name}.archive"));
     let url = format!("{ARCHIVE_ORIGIN}{key}");
     let sha = download_archive(&part, &url, size)?;
-    let receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
-        "provider_order_only": true, "projection": "pumpapi-economic-v2"})
-    .to_string();
+    // Trades the provider never sent, recovered from the chain
+    // (`chain-backfill`): read after the archive lines, as lines
+    // `lines + 1 ..`, by every import of the hour.
+    let patch = chain_backfill::read_patch(patch_dir, &name)?;
+    let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
+        "provider_order_only": true, "projection": "pumpapi-economic-v2"});
+    if let Some((rows, sha)) = &patch {
+        receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
+    }
+    let receipt = receipt.to_string();
     let mut lines = 0u64;
     let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
     let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
@@ -1809,6 +1821,11 @@ fn fetch_archive_hour(
                 }
             } else {
                 raw_transfers.extend(token_history::transfers::extract_pumpapi_transfers(&v));
+            }
+        }
+        if let Some((rows, _)) = &patch {
+            for row in chain_backfill::patch_rows(rows, lines)? {
+                emit(row)?;
             }
         }
         Ok(())
@@ -2088,18 +2105,30 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
     t.commit()?;
     // Only acknowledge requests already recorded by the collector. A future
     // reconnect can still report a gap starting before this publication.
-    let requested = fs::read_to_string(dir.join("live/repair_requests"))
-        .unwrap_or_default()
-        .lines()
-        .any(|line| line.trim().parse::<i64>().ok() == Some(h));
-    if !requested {
+    // Every request of the hour (a gap's, a chain patch's) is answered.
+    let lv = dir.join("live");
+    let done =
+        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
+    let todo: Vec<(i64, String)> = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    )
+    .into_iter()
+    .filter(|k| k.0 == h && !done.contains(k))
+    .collect();
+    if todo.is_empty() {
         return Ok(());
     }
     let mut fd = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("live/repaired"))?;
-    writeln!(fd, "{h}")?;
+        .open(lv.join("repaired"))?;
+    for (h, tag) in todo {
+        if tag.is_empty() {
+            writeln!(fd, "{h}")?;
+        } else {
+            writeln!(fd, "{h} {tag}")?;
+        }
+    }
     fd.sync_all()?;
     Ok(())
 }
@@ -2297,22 +2326,31 @@ fn writer_pass(
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
     let lv = dir.join("live");
-    let req: std::collections::BTreeSet<i64> = fs::read_to_string(lv.join("repair_requests"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let done: std::collections::BTreeSet<i64> = fs::read_to_string(lv.join("repaired"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    for &h in req.iter().rev().filter(|h| !done.contains(h)) {
+    // A request is `<hour>` (a gap) or `<hour> chain:<sha8>` (a chain
+    // patch, `chain-backfill`): each is done once, an hour may be asked again.
+    let req = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    );
+    let done =
+        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
+    for (h, tag) in req.iter().rev().filter(|k| !done.contains(*k)) {
+        let h = *h;
         let name = hour_name(h * HOUR_MS);
         if open.contains(&h)
             || lv.join(format!("{name}.jsonl.zst")).exists()
             || now_ms() < (h + 1) * HOUR_MS + 60_000
         {
+            continue;
+        }
+        // A chain patch of an hour gone meanwhile (retention): nothing to
+        // seal again, never an old hour brought back.
+        if !tag.is_empty() && !hour_present(db, h)? {
+            let mut fd = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(lv.join("repaired"))?;
+            writeln!(fd, "{h} {tag}")?;
+            fd.sync_all()?;
             continue;
         }
         let Some((key, size)) = archive_entry(h)? else {
@@ -3070,6 +3108,7 @@ fn main() -> Result<()> {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
         Some("recurve-hours") if v.len() >= 3 => maintenance::recurve_hours(Path::new(&v[2]), &a),
+        Some("chain-backfill") if v.len() >= 3 => chain_backfill::run(Path::new(&v[2]), &a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3087,7 +3126,9 @@ fn main() -> Result<()> {
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
              | drop-wallet-tables OUT [--force]\n\
-             | recurve-hours OUT [--wait-lock-secs S]"
+             | recurve-hours OUT [--wait-lock-secs S]\n\
+             | chain-backfill OUT (--candidates FILE | --from-order HOURS) [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--archive-files NAME=PATH,..]\n\
+             | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
         ),
     }
 }
