@@ -597,10 +597,7 @@ impl Calls {
             return Ok(Some(&self.blocks[i].1));
         }
         let sigs: Vec<String> = match self.disk_read("blocks", &slot.to_string()) {
-            Some(raw) => String::from_utf8(raw)?
-                .lines()
-                .map(str::to_owned)
-                .collect(),
+            Some(raw) => String::from_utf8(raw)?.lines().map(str::to_owned).collect(),
             None => {
                 let k = format!("getBlock {slot} signatures");
                 let v = self.live(&k)?.call(
@@ -1050,6 +1047,13 @@ pub(super) fn rows_from_tx(
 
 // ---- archive hours ---------------------------------------------------------------
 
+/// A block of an archive hour and its earliest row time.
+type SlotTime = (u64, i64);
+/// A decoded transaction and its (pool, token mint) pairs.
+type Decoded = (Value, Vec<(String, String)>);
+/// Patch rows by hour, and the transactions turned into rows.
+type Built = (BTreeMap<i64, Vec<Value>>, BTreeSet<String>);
+
 fn pair_hash(sig: &str, pool: &str, slot: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (sig, pool, slot).hash(&mut h);
@@ -1159,8 +1163,10 @@ impl ArchiveHour {
     }
     /// The nearest blocks of the hour below and above `slot` with their
     /// earliest row time (a block the provider never sent is timed between).
-    fn around(&self, slot: u64) -> (Option<(u64, i64)>, Option<(u64, i64)>) {
-        let t = |(s, v): (&u64, &Vec<(Option<u64>, i64)>)| (*s, v.iter().map(|e| e.1).min().unwrap_or(0));
+    fn around(&self, slot: u64) -> (Option<SlotTime>, Option<SlotTime>) {
+        let t = |(s, v): (&u64, &Vec<(Option<u64>, i64)>)| {
+            (*s, v.iter().map(|e| e.1).min().unwrap_or(0))
+        };
         (
             self.slots.range(..slot).next_back().map(t),
             self.slots.range(slot + 1..).next().map(t),
@@ -1225,8 +1231,7 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
         let s = |k: &str| v[k].as_str().unwrap_or("");
         let slot = v["block"].as_u64().unwrap_or(0);
         let ts = v["timestamp"].as_i64();
-        h.pairs
-            .insert(pair_hash(s("signature"), s("poolId"), slot));
+        h.pairs.insert(pair_hash(s("signature"), s("poolId"), slot));
         if let Some(ts) = ts {
             h.slots
                 .entry(slot)
@@ -1278,7 +1283,8 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
             let pool = s("poolId").to_owned();
             trades += 1;
             if trades.is_multiple_of(want.sample_every) && h.samples.len() < want.sample_max {
-                h.samples.push((v.clone(), last_of_pool.get(&pool).cloned()));
+                h.samples
+                    .push((v.clone(), last_of_pool.get(&pool).cloned()));
             }
             last_of_pool.insert(pool, slim(v));
         }
@@ -1303,6 +1309,8 @@ struct Archives<'a> {
     work: &'a Path,
     local: HashMap<String, std::path::PathBuf>,
     cap: u64,
+    /// No downloads (tests, `--offline`): only local copies and the cache.
+    offline: bool,
     /// Hours read by this run whose cached copy no seal will use.
     unused: BTreeSet<i64>,
 }
@@ -1325,6 +1333,9 @@ impl Archives<'_> {
         let name = hour_name(hour * HOUR_MS);
         if let Some(p) = self.local.get(&name) {
             return load_archive(p, hour, want).map(Some);
+        }
+        if self.offline {
+            return Ok(None);
         }
         let Some((key, size)) = archive_entry(hour)? else {
             return Ok(None);
@@ -1385,7 +1396,13 @@ impl Templates {
     /// The store's buy/sell row of `pool` (token `mint`) at block `slot` if
     /// given, else the last one at or before `at_ms` (the first after when
     /// none is before), within [`TEMPLATE_DAYS`].
-    fn find(&mut self, mint: &str, pool: &str, at_ms: i64, slot: Option<u64>) -> Result<Option<Value>> {
+    fn find(
+        &mut self,
+        mint: &str,
+        pool: &str,
+        at_ms: i64,
+        slot: Option<u64>,
+    ) -> Result<Option<Value>> {
         let Some(s) = self.store.as_mut() else {
             return Ok(None);
         };
@@ -1393,16 +1410,21 @@ impl Templates {
             return Ok(None);
         };
         let at_hour = at_ms.div_euclid(HOUR_MS);
-        if !self.entries.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
             let day = at_hour.div_euclid(24);
             let mut es = Vec::new();
             for (d, blob) in s.token_days(id, TokenCol::Blocks, day - TEMPLATE_DAYS, day + 1)? {
                 for e in parse_entries(&blob, 4)? {
-                    es.push((d * 24 + e[0] as i64, e[1] as u32, e[2] as usize, e[3] as usize));
+                    es.push((
+                        d * 24 + e[0] as i64,
+                        e[1] as u32,
+                        e[2] as usize,
+                        e[3] as usize,
+                    ));
                 }
             }
             es.sort_unstable_by(|a, b| b.cmp(a));
-            self.entries.insert(id, es);
+            slot.insert(es);
         }
         let mut before: Option<Value> = None;
         let mut after: Option<Value> = None;
@@ -1520,9 +1542,15 @@ pub(super) fn parse_candidate(v: &Value) -> Result<Candidate> {
         },
         Some("break") => {
             let (prev_slot, next_slot) = (u("prevSlot")?, u("nextSlot")?);
-            ensure!(prev_slot <= next_slot, "break candidate: prevSlot after nextSlot: {v}");
+            ensure!(
+                prev_slot <= next_slot,
+                "break candidate: prevSlot after nextSlot: {v}"
+            );
             let (prev_sig, next_sig) = (s("prevSig")?, s("nextSig")?);
-            ensure!(prev_sig != next_sig, "break candidate: same bounding signature: {v}");
+            ensure!(
+                prev_sig != next_sig,
+                "break candidate: same bounding signature: {v}"
+            );
             Candidate::Break {
                 hour: hour_of(v)?,
                 mint: s("mint")?,
@@ -1549,11 +1577,17 @@ fn from_order(dir: &Path, names: &[&str]) -> Result<Vec<Candidate>> {
     for name in names {
         let hour = hour_id(name)?;
         let Some(loaded) = token_history::order::hour::load_hour(dir, hour)? else {
-            eprintln!("{}", json!({"chain_backfill_skip": name, "reason": "hour not stored"}));
+            eprintln!(
+                "{}",
+                json!({"chain_backfill_skip": name, "reason": "hour not stored"})
+            );
             continue;
         };
         let Some(file) = token_history::order::OrderFile::open_hour(dir, name)? else {
-            eprintln!("{}", json!({"chain_backfill_skip": name, "reason": "no order.t2"}));
+            eprintln!(
+                "{}",
+                json!({"chain_backfill_skip": name, "reason": "no order.t2"})
+            );
             continue;
         };
         ensure!(
@@ -1688,7 +1722,12 @@ fn collect_relanded(
             .filter(|p| !templates.contains_key(&p.0))
             .cloned()
             .collect();
-        templates.extend(templates_for(t, &missing, (hour + 1) * HOUR_MS, Some(skipped_slot))?);
+        templates.extend(templates_for(
+            t,
+            &missing,
+            (hour + 1) * HOUR_MS,
+            Some(skipped_slot),
+        )?);
         out.found.push(Found {
             key: key.to_owned(),
             sig: sig.clone(),
@@ -1746,7 +1785,12 @@ fn collect_break(
         }
     }
     let at = prev_ms.unwrap_or((hour + 1) * HOUR_MS - 1);
-    let template = templates_for(t, &[(pool.to_owned(), mint.to_owned())], at, Some(prev_slot))?;
+    let template = templates_for(
+        t,
+        &[(pool.to_owned(), mint.to_owned())],
+        at,
+        Some(prev_slot),
+    )?;
     if template.is_empty() {
         out.notes
             .push(json!({"pool": pool, "note": "no row of the pool in the store: template from the archive"}));
@@ -1755,7 +1799,8 @@ fn collect_break(
         let sig = s["signature"].as_str().unwrap_or("").to_owned();
         let slot = s["slot"].as_u64().context("slot")?;
         let Some(tx) = calls.transaction(&sig)? else {
-            out.notes.push(json!({"signature": sig, "skipped": "not found"}));
+            out.notes
+                .push(json!({"signature": sig, "skipped": "not found"}));
             continue;
         };
         let tx_index = match s["transactionIndex"].as_u64() {
@@ -1811,7 +1856,10 @@ fn collect_missed_block(
                 continue;
             }
         };
-        let Some(sig) = tx["transaction"]["signatures"][0].as_str().map(str::to_owned) else {
+        let Some(sig) = tx["transaction"]["signatures"][0]
+            .as_str()
+            .map(str::to_owned)
+        else {
             continue;
         };
         // Same shape as `getTransaction`.
@@ -1834,9 +1882,9 @@ fn collect_missed_block(
 // ---- phase 2: rows, patches, seals --------------------------------------------
 
 /// A found transaction near the end of its block's hour may be filed by
-/// the provider in the next hour (and one at the start, in the previous):
-/// both hours are read for it.
-const HOUR_EDGE_MS: i64 = 30_000;
+/// the provider in the next hour (its time is the block's plus up to ~1.5 s,
+/// never before the block's second): that hour is read for it too.
+const HOUR_EDGE_MS: i64 = 5_000;
 
 /// What the archive hours say about one found transaction.
 #[derive(Default)]
@@ -1857,10 +1905,7 @@ fn hours_of(f: &Found) -> Vec<i64> {
     let ms = f.block_time * 1000;
     let h = ms.div_euclid(HOUR_MS);
     let mut v = vec![h];
-    if ms - h * HOUR_MS < HOUR_EDGE_MS {
-        v.push(h - 1);
-    }
-    if (h + 1) * HOUR_MS - ms < HOUR_EDGE_MS + 2_000 {
+    if (h + 1) * HOUR_MS - ms <= HOUR_EDGE_MS {
         v.push(h + 1);
     }
     v
@@ -1868,7 +1913,11 @@ fn hours_of(f: &Found) -> Vec<i64> {
 
 fn closer(a: Option<(i64, Value)>, b: Option<(i64, Value)>, ts: i64) -> Option<(i64, Value)> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(if (x.0 - ts).abs() <= (y.0 - ts).abs() { x } else { y }),
+        (Some(x), Some(y)) => Some(if (x.0 - ts).abs() <= (y.0 - ts).abs() {
+            x
+        } else {
+            y
+        }),
         (x, y) => x.or(y),
     }
 }
@@ -1948,9 +1997,9 @@ fn build_found(
     found: &[Found],
     seen: &mut HashSet<(String, String)>,
     notes: &mut Vec<Value>,
-) -> Result<(BTreeMap<i64, Vec<Value>>, BTreeSet<String>)> {
+) -> Result<Built> {
     // Transactions and their pools (decoded once).
-    let mut txs: Vec<Option<(Value, Vec<(String, String)>)>> = Vec::with_capacity(found.len());
+    let mut txs: Vec<Option<Decoded>> = Vec::with_capacity(found.len());
     for f in found {
         let tx = match &f.tx {
             Some(t) => Some(t.clone()),
@@ -1992,7 +2041,8 @@ fn build_found(
     let mut published: Vec<bool> = vec![false; found.len()];
     for (h, w) in wants {
         let Some(a) = arch.load(h, &w)? else {
-            notes.push(json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}));
+            notes
+                .push(json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}));
             continue;
         };
         for &i in &by_hour[&h] {
@@ -2009,10 +2059,9 @@ fn build_found(
                 }
                 if let Some(r) = a.pool_row(p, ts, Some(&f.sig)) {
                     let rt = r["timestamp"].as_i64().unwrap_or(0);
-                    let better = e
-                        .pool_rows
-                        .get(p)
-                        .is_none_or(|o| (o["timestamp"].as_i64().unwrap_or(0) - ts).abs() > (rt - ts).abs());
+                    let better = e.pool_rows.get(p).is_none_or(|o| {
+                        (o["timestamp"].as_i64().unwrap_or(0) - ts).abs() > (rt - ts).abs()
+                    });
                     if better {
                         e.pool_rows.insert(p.clone(), r.clone());
                     }
@@ -2089,7 +2138,9 @@ fn build_found(
                 continue;
             }
             if e.sent.contains(&pool) {
-                notes.push(json!({"signature": f.sig, "pool": pool, "skipped": "already in the archive"}));
+                notes.push(
+                    json!({"signature": f.sig, "pool": pool, "skipped": "already in the archive"}),
+                );
                 continue;
             }
             if !seen.insert((f.sig.clone(), pool.clone())) {
@@ -2179,13 +2230,19 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     } else {
         Some(Rpc::from_env(interval)?)
     };
-    let mut calls = Calls::open(&fixture_refs, Some(&work.join("rpc.jsonl")), Some(&work), live)?;
+    let mut calls = Calls::open(
+        &fixture_refs,
+        Some(&work.join("rpc.jsonl")),
+        Some(&work),
+        live,
+    )?;
     let cap_gb: f64 = a.num("--archive-cache-gb", 30.0)?;
     let mut arch = Archives {
         store: dir,
         work: &work,
         local: local_archives(a),
         cap: (cap_gb * (1u64 << 30) as f64) as u64,
+        offline: flag("--offline"),
         unused: BTreeSet::new(),
     };
     if let Some(n) = a.opt("--validate") {
@@ -2280,7 +2337,10 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
                     skipped_slot,
                     signatures,
                 } => {
-                    let ph = phantoms.get(&(*hour, *skipped_slot)).cloned().unwrap_or_default();
+                    let ph = phantoms
+                        .get(&(*hour, *skipped_slot))
+                        .cloned()
+                        .unwrap_or_default();
                     let sigs: Vec<String> = match signatures {
                         Some(s) => s.clone(),
                         None => {
@@ -2291,7 +2351,15 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
                                 .collect()
                         }
                     };
-                    collect_relanded(&mut calls, &mut templates, &key, *hour, *skipped_slot, &sigs, &ph)
+                    collect_relanded(
+                        &mut calls,
+                        &mut templates,
+                        &key,
+                        *hour,
+                        *skipped_slot,
+                        &sigs,
+                        &ph,
+                    )
                 }
                 Candidate::Break {
                     hour,
@@ -2415,13 +2483,20 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             note(&mut notes, &name, json!({"refused_row": r}));
         }
         sealed.insert(*h);
-        hours.push(json!({"hour": name, "rows": rows.len(), "added": added, "patch_sha256": sha,
-            "stored": store.as_ref().is_some_and(|s| s.hours.contains_key(h))}));
+        hours.push(
+            json!({"hour": name, "rows": rows.len(), "added": added, "patch_sha256": sha,
+            "stored": store.as_ref().is_some_and(|s| s.hours.contains_key(h))}),
+        );
     }
     if !dry {
         // Applied once their rows are in the patches (a crash before leaves
         // them for the next run, which adds nothing twice).
-        journal.write(&done.iter().map(|s| json!({"applied": s})).collect::<Vec<_>>())?;
+        journal.write(
+            &done
+                .iter()
+                .map(|s| json!({"applied": s}))
+                .collect::<Vec<_>>(),
+        )?;
         // One request per patched hour, at the end: every hour asked once,
         // stored or not yet (the writer seals it once it is).
         let mut asked = 0;
@@ -2438,10 +2513,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     arch.tidy(&sealed);
     fs::write(
         work.join("notes.jsonl"),
-        notes
-            .iter()
-            .map(|n| format!("{n}\n"))
-            .collect::<String>(),
+        notes.iter().map(|n| format!("{n}\n")).collect::<String>(),
     )?;
     summary["transactions_built"] = done.len().into();
     summary["hours"] = hours.into();
@@ -2464,10 +2536,17 @@ pub fn candidates(a: &Args) -> Result<()> {
     let census = a.opt("--census").context("--census gaps.csv")?;
     let text = fs::read_to_string(census)?;
     let mut out = BufWriter::new(std::io::stdout().lock());
-    let n = census_candidates(&text, a.opt("--summary").map(fs::read_to_string).transpose()?.as_deref(), &mut |v| {
-        writeln!(out, "{v}")?;
-        Ok(())
-    })?;
+    let n = census_candidates(
+        &text,
+        a.opt("--summary")
+            .map(fs::read_to_string)
+            .transpose()?
+            .as_deref(),
+        &mut |v| {
+            writeln!(out, "{v}")?;
+            Ok(())
+        },
+    )?;
     out.flush()?;
     eprintln!("{}", json!({"chain_candidates": n}));
     Ok(())
@@ -2479,7 +2558,10 @@ fn iso_ms(s: &str) -> Option<i64> {
     let mut dp = d.split('-').map(|x| x.parse::<i64>().ok());
     let (y, m, day) = (dp.next()??, dp.next()??, dp.next()??);
     let mut tp = t.split(':');
-    let (hh, mm) = (tp.next()?.parse::<i64>().ok()?, tp.next()?.parse::<i64>().ok()?);
+    let (hh, mm) = (
+        tp.next()?.parse::<i64>().ok()?,
+        tp.next()?.parse::<i64>().ok()?,
+    );
     let sec: f64 = tp.next()?.parse().ok()?;
     // Days from the civil date (Howard Hinnant's algorithm).
     let y2 = if m <= 2 { y - 1 } else { y };
@@ -2499,7 +2581,11 @@ fn census_candidates(
 ) -> Result<BTreeMap<String, u64>> {
     let mut lines = csv.lines();
     let head: Vec<&str> = lines.next().context("empty census")?.split(',').collect();
-    let col = |n: &str| head.iter().position(|h| *h == n).with_context(|| format!("census column {n}"));
+    let col = |n: &str| {
+        head.iter()
+            .position(|h| *h == n)
+            .with_context(|| format!("census column {n}"))
+    };
     let (c_mint, c_pool, c_class) = (col("mint")?, col("pool")?, col("class")?);
     let (c_pt, c_ps, c_pg) = (col("prev_time")?, col("prev_slot")?, col("prev_sig")?);
     let (c_nt, c_ns, c_ng) = (col("next_time")?, col("next_slot")?, col("next_sig")?);
@@ -2516,21 +2602,32 @@ fn census_candidates(
         let class = f[c_class];
         match class {
             "restart" | "isolated" => {
-                let (Some(h), Ok(ps), Ok(ns)) = (hour(f[c_pt]), f[c_ps].parse::<u64>(), f[c_ns].parse::<u64>()) else {
+                let (Some(h), Ok(ps), Ok(ns)) = (
+                    hour(f[c_pt]),
+                    f[c_ps].parse::<u64>(),
+                    f[c_ns].parse::<u64>(),
+                ) else {
                     continue;
                 };
-                emit(json!({"kind": "break", "hour": hour_name(h * HOUR_MS), "mint": f[c_mint],
+                emit(
+                    json!({"kind": "break", "hour": hour_name(h * HOUR_MS), "mint": f[c_mint],
                     "pool": f[c_pool], "prevSlot": ps, "nextSlot": ns, "prevSig": f[c_pg],
-                    "nextSig": f[c_ng], "prevMs": iso_ms(f[c_pt]), "class": class}))?;
+                    "nextSig": f[c_ng], "prevMs": iso_ms(f[c_pt]), "class": class}),
+                )?;
             }
             "dropped_slot" => {
-                let dropped: BTreeSet<u64> =
-                    f[c_drop].split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                let dropped: BTreeSet<u64> = f[c_drop]
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
                 for (t, s, g) in [(c_pt, c_ps, c_pg), (c_nt, c_ns, c_ng)] {
                     if let (Some(h), Ok(slot)) = (hour(f[t]), f[s].parse::<u64>())
                         && dropped.contains(&slot)
                     {
-                        relanded.entry((h, slot)).or_default().insert(f[g].to_owned());
+                        relanded
+                            .entry((h, slot))
+                            .or_default()
+                            .insert(f[g].to_owned());
                     }
                 }
             }
@@ -2544,12 +2641,17 @@ fn census_candidates(
         *counts.entry(class.to_owned()).or_default() += 1;
     }
     for ((h, slot), sigs) in relanded {
-        emit(json!({"kind": "relanded", "hour": hour_name(h * HOUR_MS), "skippedSlot": slot,
-            "signatures": sigs}))?;
+        emit(
+            json!({"kind": "relanded", "hour": hour_name(h * HOUR_MS), "skippedSlot": slot,
+            "signatures": sigs}),
+        )?;
     }
     if let Some(s) = summary {
         let v: Value = serde_json::from_str(s)?;
-        for b in v["missed_blocks"].as_array().context("summary missed_blocks")? {
+        for b in v["missed_blocks"]
+            .as_array()
+            .context("summary missed_blocks")?
+        {
             let slot = b["slot"].as_u64().context("missed block slot")?;
             missed.insert(slot, b["time_utc"].as_str().and_then(iso_ms));
         }
@@ -2605,7 +2707,8 @@ fn validate(
     let samples = first.samples.clone();
     drop(first);
     for (r, _) in &samples {
-        want.pools.insert(r["poolId"].as_str().unwrap_or("").to_owned());
+        want.pools
+            .insert(r["poolId"].as_str().unwrap_or("").to_owned());
         if let Some(q) = r["quoteMint"].as_str().filter(|q| *q != WSOL) {
             want.quotes.insert(q.to_owned());
         }
@@ -2748,7 +2851,7 @@ mod tests {
     }
 
     fn calls() -> Calls {
-        Calls::open(&[&fixture("rpc.jsonl.zst")], None, None).unwrap()
+        Calls::open(&[&fixture("rpc.jsonl.zst")], None, None, None).unwrap()
     }
 
     /// Real provider rows (2026-11-27 10h, real amounts with `txIndex`;
@@ -2813,7 +2916,7 @@ mod tests {
             };
             let pool = p["poolId"].as_str().unwrap();
             let t = c["template"].clone();
-            let mut template = |q: &str| (q == pool).then(|| t.clone());
+            let mut template = |q: &str, _: &str| (q == pool).then(|| t.clone());
             let (rows, _) = rows_from_tx(&tx, &at, &mut template).unwrap();
             let built = rows
                 .iter()
@@ -2890,63 +2993,186 @@ mod tests {
         fs::write(p, s).unwrap();
     }
 
+    fn opts() -> Opts {
+        Opts {
+            block_rows: 4,
+            max_block_rows: MAX_BLOCK_ROWS,
+            level: 1,
+            sig_bytes: SIG,
+            workers: 1,
+            hours: usize::MAX,
+        }
+    }
+
+    /// Seals `rows` (raw provider rows, numbered from 1) as hour `hour`.
+    fn store_hour(d: &Path, hour: i64, rows: &[Value]) -> Result<()> {
+        let stored: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| project_archive(i as u64 + 1, r.clone()).unwrap())
+            .collect();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let r = seal_hour(
+            d,
+            &hour_name(hour * HOUR_MS),
+            "archive".into(),
+            None,
+            &opts(),
+            &dict,
+            &mut |emit| {
+                for row in &stored {
+                    emit(row.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        Ok(())
+    }
+
+    const BREAK_POOL: &str = "GkJyDHcMr4hpnyFzC4pGyj6U2R8viaUuKZyK29Ah9hm8";
+    const BREAK_PREV: &str =
+        "ibLCbwexMTEw6zNw6A5jkyxTWP88yj2NqnKkugQP28ezaGX63rYWMs5QqcAcYmVZTmG64dcatEv6FJAoGB5dJSL";
+    const BREAK_NEXT: &str =
+        "3oe62ynYD3zWssPfEn33DfRy4fRmjpzooZhB8iuxQ4gcXUuPbcPMPYc4ztyiPekjzGh8E8GS4i6sgn1nRsgFHXMF";
+    const BREAK_FOUND: &str =
+        "5zF2Livu4CYPfNdVCKAQHVSQY5xmU1tmYjz2yjRppQYLJeQcyFky8inH2Qj6VSHz5F7sSayTMXq6PufxMU6MC8An";
+
+    fn break_candidate(hour: &str) -> Value {
+        json!({"kind": "break", "hour": hour,
+            "mint": "11X75aTURtQ7o5VQLnPmSnHJVJr24Q5A3E3CTeCpump", "pool": BREAK_POOL,
+            "prevSlot": 472173938, "nextSlot": 472177283, "prevSig": BREAK_PREV, "nextSig": BREAK_NEXT})
+    }
+
+    fn run_args<'a>(d: &'a str, cands: &'a str, fixtures: &'a str, files: &'a str) -> Vec<&'a str> {
+        vec![
+            "chain-backfill",
+            d,
+            "--candidates",
+            cands,
+            "--offline",
+            "--fixtures",
+            fixtures,
+            "--archive-files",
+            files,
+            "--archive-cache-gb",
+            "0",
+        ]
+    }
+
     /// The first trade of a cold mint, swallowed by the provider restart of
-    /// 2026-11-21 14:44:57: found between the two rows of the pool, built,
-    /// written to the patch once (a rerun adds nothing).
+    /// 2026-11-21 14:44:57: found between the two rows of the pool (never
+    /// one of them), built, written to its block's hour once, that hour
+    /// asked to be sealed again once (a rerun adds and asks nothing).
     #[test]
     fn a_break_finds_the_missing_trade_between_two_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
+        // The recorded answer, with the two bounding rows added: a node
+        // that returns them must not duplicate them.
+        let rpc = zstd::stream::decode_all(&fs::read(fixture("rpc.jsonl.zst"))?[..])?;
+        let mut lines: Vec<Value> = rpc
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        for l in &mut lines {
+            if l["k"]
+                .as_str()
+                .unwrap()
+                .starts_with("getSignaturesForAddress")
+                && let Some(a) = l["r"].as_array_mut()
+            {
+                a.insert(
+                    0,
+                    json!({"signature": BREAK_NEXT, "slot": 472177283, "err": null}),
+                );
+                a.push(json!({"signature": BREAK_PREV, "slot": 472173938, "err": null}));
+            }
+        }
+        let fixtures = d.join("rpc.jsonl");
+        write_lines(&fixtures, &lines);
         let cands = d.join("candidates.jsonl");
-        write_lines(
-            &cands,
-            &[json!({"kind": "break", "hour": "2026-11-21-14",
-                "mint": "11X75aTURtQ7o5VQLnPmSnHJVJr24Q5A3E3CTeCpump",
-                "pool": "GkJyDHcMr4hpnyFzC4pGyj6U2R8viaUuKZyK29Ah9hm8",
-                "prevSlot": 472173938, "nextSlot": 472177283})],
-        );
-        let archive = format!(
+        // The candidate's hour (the first row's) is not the found trade's.
+        write_lines(&cands, &[break_candidate("2026-11-21-13")]);
+        let files = format!(
             "2026-11-21-14={}",
             fixture("archive-2026-11-21-14.jsonl.zst").display()
         );
-        let fixtures = fixture("rpc.jsonl.zst");
-        let a = args(&[
-            "chain-backfill",
+        let (ds, cs, fs_) = (
             d.to_str().unwrap(),
-            "--candidates",
             cands.to_str().unwrap(),
-            "--offline",
-            "--fixtures",
             fixtures.to_str().unwrap(),
-            "--archive-files",
-            &archive,
-        ]);
+        );
+        let a = args(&run_args(ds, cs, fs_, &files));
         run(d, &a)?;
         let (rows, sha) = read_patch(d, "2026-11-21-14")?.expect("patch");
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
-        assert_eq!(
-            r["signature"],
-            "5zF2Livu4CYPfNdVCKAQHVSQY5xmU1tmYjz2yjRppQYLJeQcyFky8inH2Qj6VSHz5F7sSayTMXq6PufxMU6MC8An"
-        );
+        assert_eq!(r["signature"], BREAK_FOUND);
         assert_eq!(r["action"], "buy");
         // The tokens the curve's virtual reserve chain misses.
         assert_eq!(r["tokenAmount"], json!(144268.54937));
         assert_eq!(r["block"], 472177190);
+        // `transactionIndex` of the signature list (no `txIndex` field
+        // before 2026-11-25).
+        assert!(r.get("txIndex").is_none());
+        let j = fs::read_to_string(d.join("tmp/chain-backfill/found.jsonl"))?;
+        assert!(j.contains("\"tx_index\":27"), "{j}");
         assert_eq!(r[REPAIRED_FROM], REPAIRED_CHAIN);
-        // Rows of the provider format only: the projection keeps it whole.
+        // Not stored yet: asked anyway (the writer waits for the hour).
+        let req = fs::read_to_string(d.join("live/repair_requests"))?;
+        assert_eq!(
+            req,
+            format!("{} {REQUEST_TAG}{}\n", hour_id("2026-11-21-14")?, &sha[..8])
+        );
         let projected = patch_rows(&rows, 10)?;
         assert_eq!(projected[0]["_archiveLine"], 11);
-        // Resumable: the candidate is done, the patch unchanged.
+        // Resumable: the candidate is done, the transaction applied.
         run(d, &a)?;
         assert_eq!(read_patch(d, "2026-11-21-14")?.unwrap().1, sha);
+        assert_eq!(fs::read_to_string(d.join("live/repair_requests"))?, req);
+        Ok(())
+    }
+
+    /// A busy pool whose search does not finish within `--max-pages` is
+    /// noted and not marked done.
+    #[test]
+    fn an_unfinished_search_is_not_done() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let page: Vec<Value> = (0..1000u32)
+            .map(|i| {
+                json!({"signature": bs58::encode([(i % 250) as u8 + 1; 64]).into_string(),
+                "slot": 472177200, "err": "x"})
+            })
+            .collect();
+        let k = format!(
+            "getSignaturesForAddress {}",
+            json!([BREAK_POOL, {"before": BREAK_NEXT, "commitment": "finalized", "limit": 1000, "until": BREAK_PREV}])
+        );
+        let fixtures = d.join("rpc.jsonl");
+        write_lines(&fixtures, &[json!({"k": k, "r": page})]);
+        let cands = d.join("candidates.jsonl");
+        write_lines(&cands, &[break_candidate("2026-11-21-13")]);
+        let (ds, cs, fs_) = (
+            d.to_str().unwrap(),
+            cands.to_str().unwrap(),
+            fixtures.to_str().unwrap(),
+        );
+        let mut v = run_args(ds, cs, fs_, "");
+        v.extend(["--max-pages", "1", "--collect-only"]);
+        run(d, &args(&v))?;
+        let j = fs::read_to_string(d.join("tmp/chain-backfill/found.jsonl"))?;
+        assert!(!j.contains("\"done\""), "{j}");
         Ok(())
     }
 
     /// A phantom row of a skipped slot whose transaction landed later: the
-    /// landed copy is added, in the provider format; the hour is stored, so
-    /// its seal is asked again, and that request is answered by the next
-    /// archive import of the hour.
+    /// landed copy is added (template: the phantom row, from the store);
+    /// the stored hour is asked to be sealed again, and the import of its
+    /// patch answers that request. A copy the provider did send, a
+    /// transaction that never landed or failed add nothing.
     #[test]
     fn a_relanded_transaction_is_added_and_its_hour_sealed_again() -> Result<()> {
         let case = cases()
@@ -2954,197 +3180,323 @@ mod tests {
             .find(|c| c["case"] == "real pump-sol buy")
             .unwrap();
         let p = case["provider"].clone();
+        let sig = p["signature"].as_str().unwrap().to_owned();
         let slot = case["placed"]["slot"].as_u64().unwrap();
         let ts = p["timestamp"].as_i64().unwrap();
         let hour = ts.div_euclid(HOUR_MS);
         let name = hour_name(hour * HOUR_MS);
-        let dir = tempfile::tempdir()?;
-        let d = dir.path();
-        fs::create_dir_all(d.join("live"))?;
-        // The hour as stored: the phantom row (3 slots earlier, in a slot
-        // the chain skipped) and another row of the landing block.
-        let mut phantom = p.clone();
-        phantom["block"] = (slot - 3).into();
-        phantom.as_object_mut().unwrap().remove("txIndex");
-        let mut other = case["template"].clone();
-        other["block"] = slot.into();
-        other["timestamp"] = (ts + 5).into();
-        other["txIndex"] = case["placed"]["txIndex"].clone();
-        other["signature"] = bs58::encode([7u8; 64]).into_string().into();
-        let archive = d.join("archive.jsonl");
-        write_lines(&archive, &[phantom.clone(), other.clone()]);
-        let stored: Vec<Value> = [phantom, other]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, r)| project_archive(i as u64 + 1, r).unwrap())
-            .collect();
-        {
-            let (db, dict, mut persisted) = open_rw(d)?;
-            let opts = Opts {
-                block_rows: 4,
-                max_block_rows: MAX_BLOCK_ROWS,
-                level: 1,
-                sig_bytes: SIG,
-                workers: 1,
-                hours: usize::MAX,
-            };
-            let r = seal_hour(
-                d,
-                &name,
-                "archive".into(),
-                None,
-                &opts,
-                &dict,
-                &mut |emit| {
-                    for row in &stored {
-                        emit(row.clone())?;
-                    }
-                    Ok(())
-                },
-            )?;
-            append_hour(d, &db, &dict, &mut persisted, &r)?;
+        for sent_after_all in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            fs::create_dir_all(d.join("live"))?;
+            let mut phantom = p.clone();
+            phantom["block"] = (slot - 3).into();
+            phantom.as_object_mut().unwrap().remove("txIndex");
+            let mut other = case["template"].clone();
+            other["block"] = slot.into();
+            other["timestamp"] = (ts + 5).into();
+            other["txIndex"] = case["placed"]["txIndex"].clone();
+            other["signature"] = bs58::encode([7u8; 64]).into_string().into();
+            let mut archive_rows = vec![phantom.clone(), other.clone()];
+            if sent_after_all {
+                archive_rows.push(p.clone());
+            }
+            let archive = d.join("archive.jsonl");
+            write_lines(&archive, &archive_rows);
+            store_hour(d, hour, &[phantom.clone(), other.clone()])?;
+            let cands = d.join("candidates.jsonl");
+            write_lines(
+                &cands,
+                &[
+                    json!({"kind": "relanded", "hour": name, "skippedSlot": slot - 3,
+                    "signatures": [sig]}),
+                ],
+            );
+            let files = format!("{name}={}", archive.display());
+            let fixtures = fixture("rpc.jsonl.zst");
+            let (ds, cs, fs_) = (
+                d.to_str().unwrap(),
+                cands.to_str().unwrap(),
+                fixtures.to_str().unwrap(),
+            );
+            let base = run_args(ds, cs, fs_, &files);
+            // A dry run writes nothing.
+            let mut dry = base.clone();
+            dry.push("--dry-run");
+            run(d, &args(&dry))?;
+            assert!(read_patch(d, &name)?.is_none());
+            run(d, &args(&base))?;
+            if sent_after_all {
+                assert!(read_patch(d, &name)?.is_none());
+                continue;
+            }
+            let (rows, sha) = read_patch(d, &name)?.expect("patch");
+            assert_eq!(rows.len(), 1);
+            let built = &rows[0];
+            assert_eq!(built["block"], slot);
+            // Timestamp: the nearest row of the landing block.
+            assert_eq!(built["timestamp"], ts + 5);
+            let mut want = p.clone();
+            want["timestamp"] = (ts + 5).into();
+            let diff = differences(&want, built);
+            // The store's rows hold no names (`tokens.t2` does).
+            assert!(
+                diff.iter().all(|k| LOOSE.contains(&k.as_str())
+                    || ["name", "symbol", "uri"].contains(&k.as_str())),
+                "{diff:?}"
+            );
+            let req = fs::read_to_string(d.join("live/repair_requests"))?;
+            assert_eq!(req, format!("{hour} {REQUEST_TAG}{}\n", &sha[..8]));
+            let db = token_history::index_file::open_write(d)?;
+            // A seal that imported another patch does not answer it.
+            record_archive_coverage(d, &db, hour, Some("0123456789abcdef"))?;
+            assert!(
+                fs::read_to_string(d.join("live/repaired"))
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            record_archive_coverage(d, &db, hour, Some(&sha))?;
+            let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
+            assert_eq!(done, repair_keys(&req));
         }
-        let cands = d.join("candidates.jsonl");
-        write_lines(
-            &cands,
-            &[json!({"kind": "relanded", "hour": name, "skippedSlot": slot - 3})],
-        );
-        let files = format!("{name}={}", archive.display());
-        let fixtures = fixture("rpc.jsonl.zst");
-        let base = [
-            "chain-backfill",
-            d.to_str().unwrap(),
-            "--candidates",
-            cands.to_str().unwrap(),
-            "--offline",
-            "--fixtures",
-            fixtures.to_str().unwrap(),
-            "--archive-files",
-            &files,
-        ];
-        // A dry run writes nothing.
-        let mut dry = base.to_vec();
-        dry.push("--dry-run");
-        run(d, &args(&dry))?;
-        assert!(read_patch(d, &name)?.is_none());
-        run(d, &args(&base))?;
-        let (rows, sha) = read_patch(d, &name)?.expect("patch");
-        assert_eq!(rows.len(), 1);
-        let built = &rows[0];
-        assert_eq!(built["block"], slot);
-        // Timestamp: the nearest row of the landing block.
-        assert_eq!(built["timestamp"], ts + 5);
-        let mut want = p.clone();
-        want["timestamp"] = (ts + 5).into();
-        let diff = differences(&want, built);
-        assert!(diff.iter().all(|k| LOOSE.contains(&k.as_str())), "{diff:?}");
-        // Asked again with its patch's tag, once.
-        let req = fs::read_to_string(d.join("live/repair_requests"))?;
-        assert_eq!(req, format!("{hour} {REQUEST_TAG}{}\n", &sha[..8]));
-        let db = token_history::index_file::open_write(d)?;
-        record_archive_coverage(d, &db, hour, Some(&sha))?;
-        let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
-        assert_eq!(done, repair_keys(&req));
-        // A later patch of the same hour is a new request.
-        assert!(!done.contains(&(hour, format!("{REQUEST_TAG}00000000"))));
         Ok(())
     }
 
-    /// The import of an hour with a patch: archive rows, then the patch
-    /// rows numbered after the archive's last line, the marker kept in the
-    /// stored rows.
     #[test]
-    fn the_import_stores_patch_rows_after_the_archive_lines() -> Result<()> {
+    fn expired_and_failed_relanded_transactions_add_nothing() -> Result<()> {
+        let case = &cases()[0];
+        let tx_key = |s: &str| {
+            format!(
+                "getTransaction {}",
+                json!([s, {"encoding": "json", "maxSupportedTransactionVersion": 1, "commitment": "finalized"}])
+            )
+        };
+        let sig = case["provider"]["signature"].as_str().unwrap();
+        let mut calls = calls();
+        let mut failed = calls.transaction(sig)?.unwrap();
+        failed["meta"]["err"] = json!({"InstructionError": [0, "Custom"]});
+        let dir = tempfile::tempdir()?;
+        let f = dir.path().join("rpc.jsonl");
+        let (expired, bad) = (
+            bs58::encode([1u8; 64]).into_string(),
+            bs58::encode([2u8; 64]).into_string(),
+        );
+        write_lines(
+            &f,
+            &[
+                json!({"k": tx_key(&expired), "r": null}),
+                json!({"k": tx_key(&bad), "r": failed}),
+            ],
+        );
+        let mut calls = Calls::open(&[&f], None, None, None)?;
+        let mut t = Templates::open(dir.path());
+        let slot = case["placed"]["slot"].as_u64().unwrap();
+        let o = collect_relanded(&mut calls, &mut t, "k", 0, slot - 3, &[expired, bad], &[])?;
+        assert!(o.found.is_empty() && o.complete);
+        let n = serde_json::to_string(&o.notes)?;
+        assert!(
+            n.contains("expired") && n.contains("failed on chain"),
+            "{n}"
+        );
+        Ok(())
+    }
+
+    /// An archive import with a patch: archive rows, then the patch rows
+    /// numbered after the archive's last line, the marker kept in the
+    /// stored rows, the cached copy used (no download) and consumed. A bad
+    /// patch is left out, the hour imported all the same.
+    #[test]
+    fn fetch_archive_hour_reads_the_patch_after_the_archive() -> Result<()> {
         let case = &cases()[0];
         let mut patch_row = case["provider"].clone();
         patch_row[REPAIRED_FROM] = REPAIRED_CHAIN.into();
         let hour = patch_row["timestamp"].as_i64().unwrap().div_euclid(HOUR_MS);
         let name = hour_name(hour * HOUR_MS);
-        let dir = tempfile::tempdir()?;
-        let d = dir.path();
-        let (added, _) = merge_patch(d, &name, std::slice::from_ref(&patch_row))?;
-        assert_eq!(added, 1);
-        // Merged by (signature, poolId): nothing twice.
-        assert_eq!(merge_patch(d, &name, &[patch_row.clone()])?.0, 0);
-        let (rows, _) = read_patch(d, &name)?.unwrap();
-        let archive = project_archive(1, case["template"].clone())?.unwrap();
-        let mut all = vec![archive];
-        all.extend(patch_rows(&rows, 3)?);
-        let (db, dict, mut persisted) = open_rw(d)?;
-        let opts = Opts {
-            block_rows: 4,
-            max_block_rows: MAX_BLOCK_ROWS,
-            level: 1,
-            sig_bytes: SIG,
-            workers: 1,
-            hours: usize::MAX,
-        };
-        let r = seal_hour(
-            d,
-            &name,
-            "archive".into(),
-            None,
-            &opts,
-            &dict,
-            &mut |emit| {
-                for row in &all {
-                    emit(row.clone())?;
+        for bad in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let (added, refused, sha) = merge_patch(d, &name, std::slice::from_ref(&patch_row))?;
+            assert_eq!((added, refused.len()), (1, 0));
+            // Merged by (signature, poolId): nothing twice.
+            assert_eq!(merge_patch(d, &name, &[patch_row.clone()])?.0, 0);
+            if bad {
+                let mut b = patch_row.clone();
+                b.as_object_mut().unwrap().remove(REPAIRED_FROM);
+                fs::write(patch_path(d, &name), format!("{b}\n"))?;
+                assert!(read_patch(d, &name).is_err());
+            }
+            // The archive: three lines, one row.
+            let raw = format!(
+                "{}\n\n{}\n",
+                case["template"],
+                json!({"action": "transfer"})
+            );
+            let (p, s) = cache_paths(d, &name);
+            fs::create_dir_all(p.parent().unwrap())?;
+            let z = zstd::stream::encode_all(raw.as_bytes(), 3)?;
+            fs::write(&p, &z)?;
+            fs::write(&s, format!("{:x}", Sha256::digest(&z)))?;
+            let (_, dict, _) = open_rw(d)?;
+            let r = fetch_archive_hour(d, d, hour, "no-download", z.len() as u64, &opts(), &dict)?;
+            assert!(!p.exists(), "the cached copy is consumed");
+            assert_eq!(r.chain_patch.is_some(), !bad);
+            assert_eq!(r.rows, if bad { 1 } else { 2 });
+            if !bad {
+                assert_eq!(r.chain_patch.as_deref(), Some(sha.as_str()));
+                let (db2, _, mut persisted) = open_rw(d)?;
+                append_hour(d, &db2, &dict, &mut persisted, &r)?;
+                let mut s = Store::open(d)?;
+                let mut stored = Vec::new();
+                for b in 0..r.blocks.len() as u32 {
+                    stored.extend(s.block(hour, b)?.1.iter().cloned());
                 }
-                Ok(())
-            },
-        )?;
-        append_hour(d, &db, &dict, &mut persisted, &r)?;
-        let mut s = Store::open(d)?;
-        let n: u32 =
-            s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
-                r.get(0)
-            })?;
-        let mut stored = Vec::new();
-        for b in 0..n {
-            stored.extend(s.block(hour, b)?.1.iter().cloned());
+                let rep: Vec<&Value> = stored
+                    .iter()
+                    .filter(|r| r[REPAIRED_FROM] == REPAIRED_CHAIN)
+                    .collect();
+                assert_eq!(rep.len(), 1);
+                assert_eq!(rep[0]["_archiveLine"], 4);
+            }
         }
-        let repaired: Vec<&Value> = stored
-            .iter()
-            .filter(|r| r[REPAIRED_FROM] == REPAIRED_CHAIN)
-            .collect();
-        assert_eq!(repaired.len(), 1);
-        assert_eq!(repaired[0]["_archiveLine"], 4);
-        // A patch row must be a chain row.
-        let mut bad = case["provider"].clone();
-        bad.as_object_mut().unwrap().remove(REPAIRED_FROM);
-        fs::write(patch_path(d, &name), format!("{bad}\n"))?;
-        assert!(read_patch(d, &name).is_err());
+        // Rows no import would take are refused at the merge.
+        let dir = tempfile::tempdir()?;
+        let mut other = patch_row.clone();
+        other["pool"] = "raydium".into();
+        let (added, refused, _) = merge_patch(dir.path(), &name, &[other])?;
+        assert_eq!((added, refused.len()), (0, 1));
         Ok(())
     }
 
+    /// The writer's view of requests: plain and chain ones parse, a torn
+    /// or foreign tag is never acted on, a chain request of an hour not
+    /// stored waits (or is done past the retention), and a seal answers the
+    /// gap requests and the chain request of the patch it imported only.
     #[test]
-    fn repair_requests_of_both_kinds_parse() {
-        let k = repair_keys("12\n12 chain:abcd1234\n  13 \nbad\n12\n");
+    fn requests_of_both_kinds_are_answered_by_the_right_seal() -> Result<()> {
+        let k = repair_keys("12\n12 chain:abcd1234\n  13 \nbad\n12\n14 chai");
         assert_eq!(
             k,
             [
                 (12, String::new()),
                 (12, "chain:abcd1234".into()),
-                (13, String::new())
+                (13, String::new()),
+                (14, "chai".into())
             ]
             .into()
         );
+        assert!(valid_tag("") && valid_tag("chain:abcd1234"));
+        assert!(!valid_tag("chai") && !valid_tag("chain:xyz") && !valid_tag("chain:abcd12345"));
+        assert!(answered("", None, None));
+        assert!(answered(
+            "chain:abcd1234",
+            Some("abcd1234ff"),
+            Some("abcd1234ff")
+        ));
+        // Patch written after the import read it: kept.
+        assert!(!answered(
+            "chain:abcd1234",
+            Some("00000000ff"),
+            Some("abcd1234ff")
+        ));
+        // A stale request (the patch grew since): answered.
+        assert!(answered(
+            "chain:abcd1234",
+            Some("00000000ff"),
+            Some("00000000ff")
+        ));
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        // A torn last line is ended before the next one.
+        fs::write(d.join("live/repair_requests"), "5\n6 cha")?;
+        append_lines(
+            &d.join("live/repair_requests"),
+            &["7 chain:00000000".into()],
+        )?;
+        assert_eq!(
+            fs::read_to_string(d.join("live/repair_requests"))?,
+            "5\n6 cha\n7 chain:00000000\n"
+        );
+        let (db, _, _) = open_rw(d)?;
+        let now = now_ms().div_euclid(HOUR_MS);
+        assert!(chain_gate(d, &db, now - 2, "")?);
+        assert!(!chain_gate(d, &db, now - 2, "chain:00000000")?);
+        assert!(
+            fs::read_to_string(d.join("live/repaired"))
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(!chain_gate(d, &db, now - 24 * 400, "chain:00000000")?);
+        assert!(fs::read_to_string(d.join("live/repaired"))?.contains("chain:00000000"));
+        Ok(())
     }
 
     #[test]
     fn candidates_parse_and_refuse_bad_lines() {
-        let c = parse_candidate(&json!({"kind": "relanded", "hour": "2026-11-27-10",
-            "skippedSlot": 5, "signatures": ["a"]}))
-        .unwrap();
-        assert_eq!(c.hour(), hour_id("2026-11-27-10").unwrap());
         assert!(
-            parse_candidate(
-                &json!({"kind": "break", "hour": 1, "mint": "m", "pool": "p",
-            "prevSlot": 9, "nextSlot": 3})
-            )
-            .is_err()
+            parse_candidate(&json!({"kind": "relanded", "hour": "2026-11-27-10",
+            "skippedSlot": 5, "signatures": ["a"]}))
+            .is_ok()
         );
+        let mut b = break_candidate("2026-11-21-13");
+        assert!(parse_candidate(&b).is_ok());
+        b["prevSlot"] = 472177284.into();
+        assert!(parse_candidate(&b).is_err());
+        let mut b = break_candidate("2026-11-21-13");
+        b.as_object_mut().unwrap().remove("prevSig");
+        assert!(parse_candidate(&b).is_err());
+        assert!(parse_candidate(&json!({"kind": "missedBlock", "slot": 9})).is_ok());
         assert!(parse_candidate(&json!({"kind": "other"})).is_err());
         assert!(parse_candidate(&json!({"kind": "relanded", "skippedSlot": 5})).is_err());
+    }
+
+    /// The census: restart and isolated breaks become break candidates,
+    /// dropped slots relanded ones (the phantom side's signature), missed
+    /// blocks one candidate per block; sign flips (nothing missing) and
+    /// reorders none.
+    #[test]
+    fn the_census_becomes_candidates_without_sign_flips() -> Result<()> {
+        let head = "mint,pool,kind,prev_time,prev_slot,prev_sig,next_time,next_slot,next_sig,missing_token_amount,reserve_diff,class,episode,dropped_slots,prev_nops,next_nops,pool_breaks,src,prev_landed_slot,next_landed_slot";
+        let row = |class: &str, ps: u64, ns: u64, dropped: &str| {
+            format!(
+                "M,P,curve,2026-11-01T07:06:38.615Z,{ps},S{ps},2026-11-01T08:06:39.479Z,{ns},S{ns},1,1,{class},,{dropped},1,1,1,intra,,"
+            )
+        };
+        let csv = [
+            head.to_owned(),
+            row("sign_flip", 1, 2, ""),
+            row("reorder", 3, 4, ""),
+            row("restart", 5, 6, ""),
+            row("isolated", 7, 8, ""),
+            row("dropped_slot", 9, 10, "9"),
+            row("dropped_slot", 9, 11, "9"),
+            row("missed_block", 12, 20, "13 14"),
+            row("missed_block", 12, 21, "14"),
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        let counts = census_candidates(&csv, None, &mut |v| {
+            out.push(v);
+            Ok(())
+        })?;
+        assert_eq!(counts["sign_flip"], 1);
+        let kinds: Vec<&str> = out.iter().map(|v| v["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["break", "break", "relanded", "missedBlock", "missedBlock"]
+        );
+        assert_eq!(out[0]["prevSig"], "S5");
+        assert_eq!(out[0]["hour"], "2026-11-01-07");
+        assert_eq!(
+            out[0]["prevMs"],
+            iso_ms("2026-11-01T07:06:38.615Z").unwrap()
+        );
+        assert_eq!(out[2]["signatures"], json!(["S9"]));
+        assert_eq!(out[2]["skippedSlot"], 9);
+        for v in &out {
+            parse_candidate(v)?;
+        }
+        assert_eq!(iso_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        Ok(())
     }
 }
