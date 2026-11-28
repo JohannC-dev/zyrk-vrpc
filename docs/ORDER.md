@@ -177,6 +177,17 @@ ligne voisine du pool), slot, `txIndex` (rang dans `getBlock`), horodatage
 (ligne la plus proche du même bloc par `txIndex`, sinon heure médiane du bloc),
 montants selon l'époque (`serve::amounts`), `breakdown`, réserves et prix
 calculés depuis l'événement, et le marqueur **`"_repairedFrom": "chain"`**.
+Un troisième cas, le bloc entier jamais envoyé par PumpAPI (`missedBlock`),
+est relu par `getBlock`. Le travail se fait en deux temps : d'abord la
+recherche sur la chaîne, candidat par candidat (journalisée, reprise après
+coupure ; une recherche inachevée n'est pas marquée faite), puis la
+construction des lignes sur l'archive de l'heure du bloc, lue une seule fois
+(elle sert aussi à écarter ce que PumpAPI a finalement envoyé et à reprendre
+réglages du pool, prix du quote et cours SOL/USD au moment du trade), et une
+seule demande de rescellement par heure, à la fin. `history2 chain-candidates
+--census gaps.csv --summary summary.json` convertit le recensement en
+candidats (les `sign_flip`, ligne de mauvais sens sans trade manquant, et les
+`reorder` sont ignorés).
 Ces lignes vont dans `live/relanded/<heure>.jsonl`, lu par **chaque** import
 d'archive de l'heure après ses lignes (`_archiveLine` = nombre de lignes de
 l'archive + 1, + 2, …) ; l'heure est rescellée (`live/repair_requests`, ligne

@@ -31,9 +31,26 @@
 //! derived files and sidecars. The phantom rows stay (still
 //! `NOT_FINALIZED`).
 //!
-//! Resumable: RPC answers are kept in `WORK/rpc.jsonl`, finished
-//! candidates in `WORK/done.jsonl`; the patch is merged by (signature,
-//! poolId), so a rerun adds nothing twice.
+//! A third kind, **missedBlock**: a whole block the provider never sent
+//! (`getBlock`, every Pump trade of it).
+//!
+//! Two phases ([`run`]). 1, per candidate: the transactions are found
+//! (breaks between the two rows' signatures, `transactionIndex` from the
+//! signature list) and journaled in `WORK/found.jsonl` with a template row
+//! from the store; a candidate that fails or whose search does not finish
+//! is noted and tried again by the next run. 2: the transactions are built
+//! over the archive hour of their block (read once, also used to drop rows
+//! the provider sent after all, and to refresh pool settings, quote prices
+//! and SOL/USD at the trade's time), merged into the patches under a lock,
+//! and each patched hour is asked to be sealed again once, at the end. The
+//! archives read are kept in `live/archive-cache` (up to `--archive-cache-gb`)
+//! for those seals. `history2 chain-candidates` turns the census into
+//! candidates.
+//!
+//! Resumable: transactions and block signature lists are kept under `WORK`,
+//! small RPC answers in `WORK/rpc.jsonl`, the journal says what is done; the
+//! patch is merged by (signature, poolId) across all hours, so a rerun adds
+//! nothing twice.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1049,8 +1066,8 @@ pub(super) fn rows_from_tx(
 
 /// A block of an archive hour and its earliest row time.
 type SlotTime = (u64, i64);
-/// A decoded transaction and its (pool, token mint) pairs.
-type Decoded = (Value, Vec<(String, String)>);
+/// The (pool, token mint) pairs of a decoded transaction.
+type Pools = Vec<(String, String)>;
 /// Patch rows by hour, and the transactions turned into rows.
 type Built = (BTreeMap<i64, Vec<Value>>, BTreeSet<String>);
 
@@ -1999,7 +2016,7 @@ fn build_found(
     notes: &mut Vec<Value>,
 ) -> Result<Built> {
     // Transactions and their pools (decoded once).
-    let mut txs: Vec<Option<Decoded>> = Vec::with_capacity(found.len());
+    let mut txs: Vec<Option<Pools>> = Vec::with_capacity(found.len());
     for f in found {
         let tx = match &f.tx {
             Some(t) => Some(t.clone()),
@@ -2007,7 +2024,9 @@ fn build_found(
         };
         txs.push(match tx {
             Some(tx) => match trade_pools(&tx, f.tx_index.unwrap_or(0)) {
-                Ok(p) => Some((tx, p)),
+                // Only the pools are kept: the transactions are read again
+                // one at a time (memory).
+                Ok(p) => Some(p),
                 Err(e) => {
                     notes.push(json!({"signature": f.sig, "skipped": format!("{e:#}")}));
                     None
@@ -2022,7 +2041,7 @@ fn build_found(
     let mut wants: BTreeMap<i64, Want> = BTreeMap::new();
     let mut by_hour: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for (i, f) in found.iter().enumerate() {
-        let Some((_, pools)) = &txs[i] else { continue };
+        let Some(pools) = &txs[i] else { continue };
         for h in hours_of(f) {
             let w = wants.entry(h).or_default();
             w.slots.insert(f.slot);
@@ -2047,7 +2066,7 @@ fn build_found(
         };
         for &i in &by_hour[&h] {
             let f = &found[i];
-            let Some((_, pools)) = &txs[i] else { continue };
+            let Some(pools) = &txs[i] else { continue };
             if (f.block_time * 1000).div_euclid(HOUR_MS) == h {
                 published[i] = true;
             }
@@ -2094,9 +2113,17 @@ fn build_found(
     let mut out: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
     let mut done = BTreeSet::new();
     for (i, f) in found.iter().enumerate() {
-        let Some((tx, _)) = &txs[i] else {
+        if txs[i].is_none() {
             continue;
+        }
+        let tx = match &f.tx {
+            Some(t) => t.clone(),
+            None => match calls.transaction(&f.sig)? {
+                Some(t) => t,
+                None => continue,
+            },
         };
+        let tx = &tx;
         if !published[i] {
             continue;
         }
@@ -2202,7 +2229,7 @@ fn note(notes: &mut Vec<Value>, key: &str, mut n: Value) {
 
 /// `history2 chain-backfill OUT (--candidates FILE | --from-order HOURS)
 /// [--dry-run] [--no-request] [--collect-only | --apply-only] [--work DIR]
-/// [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G]
+/// [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--apply-hours FROM,TO]
 /// [--archive-files NAME=PATH,..] [--fixtures FILE] [--offline]`, or
 /// `history2 chain-backfill OUT --validate N --hours NAME [--every K]`.
 ///
@@ -2435,12 +2462,23 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         .iter()
         .filter_map(|v| v["applied"].as_str().map(str::to_owned))
         .collect();
+    // `--apply-hours FROM,TO` (hour names): only the transactions whose
+    // block is in these hours, so that a batch of seals fits the archive
+    // cache (the writer consumes it before the next batch).
+    let range = match a.opt("--apply-hours") {
+        Some(r) => {
+            let (x, y) = r.split_once(',').context("--apply-hours FROM,TO")?;
+            Some((hour_id(x)?, hour_id(y)?))
+        }
+        None => None,
+    };
     let mut found: Vec<Found> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for v in &lines {
         let Some(f) = v.get("found") else { continue };
         let f: Found = serde_json::from_value(f.clone())?;
-        if applied.contains(&f.sig) {
+        let h = (f.block_time * 1000).div_euclid(HOUR_MS);
+        if applied.contains(&f.sig) || range.is_some_and(|(x, y)| h < x || h > y) {
             continue;
         }
         // One transaction found by several candidates: one entry, all the
@@ -3132,6 +3170,49 @@ mod tests {
         run(d, &a)?;
         assert_eq!(read_patch(d, "2026-11-21-14")?.unwrap().1, sha);
         assert_eq!(fs::read_to_string(d.join("live/repair_requests"))?, req);
+        Ok(())
+    }
+
+    /// A block the provider never sent: its Pump trades are built (the
+    /// template from the archive's rows of the pool, the store having none),
+    /// a vote or failed transaction gives nothing.
+    #[test]
+    fn a_missed_block_gives_its_trades() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let mut calls = calls();
+        let mut tx = calls.transaction(BREAK_FOUND)?.unwrap();
+        let slot = tx["slot"].as_u64().unwrap();
+        let o = tx.as_object_mut().unwrap();
+        o.remove("slot");
+        o.remove("blockTime");
+        let mut failed = tx.clone();
+        failed["meta"]["err"] = json!({"InstructionError": [0, "Custom"]});
+        failed["transaction"]["signatures"][0] = bs58::encode([3u8; 64]).into_string().into();
+        let params = json!([slot, {"encoding": "json", "transactionDetails": "full",
+            "rewards": false, "maxSupportedTransactionVersion": 1, "commitment": "finalized"}]);
+        let fixtures = d.join("rpc.jsonl");
+        write_lines(
+            &fixtures,
+            &[json!({"k": format!("getBlock {params}"),
+                "r": {"blockTime": 1795272302, "transactions": [failed, tx]}})],
+        );
+        let cands = d.join("candidates.jsonl");
+        write_lines(&cands, &[json!({"kind": "missedBlock", "slot": slot})]);
+        let files = format!(
+            "2026-11-21-14={}",
+            fixture("archive-2026-11-21-14.jsonl.zst").display()
+        );
+        let (ds, cs, fs_) = (
+            d.to_str().unwrap(),
+            cands.to_str().unwrap(),
+            fixtures.to_str().unwrap(),
+        );
+        run(d, &args(&run_args(ds, cs, fs_, &files)))?;
+        let (rows, _) = read_patch(d, "2026-11-21-14")?.expect("patch");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["signature"], BREAK_FOUND);
+        assert_eq!(rows[0]["tokenAmount"], json!(144268.54937));
         Ok(())
     }
 

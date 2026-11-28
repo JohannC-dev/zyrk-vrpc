@@ -172,7 +172,10 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   d'archive de l'heure après ses lignes : leur `_archiveLine` suit la dernière
   ligne de l'archive (stable tant que le fichier ne change pas ; il ne fait
   que grandir). L'heure est rescellée par une demande `<heure> chain:<sha8>`
-  de `live/repair_requests` (faite une fois, dans `live/repaired`) : même
+  de `live/repair_requests`, faite une fois par heure à la fin d'un passage,
+  même pour une heure pas encore stockée (le scellement attend qu'elle le
+  soit), et marquée faite dans `live/repaired` par l'import qui a lu ce
+  patch-là seulement (un patch écrit pendant l'import garde sa demande) : même
   effet qu'une réparation (`ord`/`id` revus, `409 cursor_expired`). Le reçu
   de l'heure porte `chain_patch: {rows, sha256}`. Les lignes fantômes à
   l'origine restent, marquées `NOT_FINALIZED` par `order.t2`.

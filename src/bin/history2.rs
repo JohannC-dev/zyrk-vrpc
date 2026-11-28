@@ -3163,7 +3163,7 @@ fn main() -> Result<()> {
              | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
              | drop-wallet-tables OUT [--force]\n\
              | recurve-hours OUT [--wait-lock-secs S]\n\
-             | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--archive-files NAME=PATH,..]\n\
+             | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--apply-hours FROM,TO] [--archive-files NAME=PATH,..]\n\
              | chain-candidates --census gaps.csv [--summary summary.json]\n\
              | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
         ),
