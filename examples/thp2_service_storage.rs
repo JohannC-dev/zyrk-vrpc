@@ -32,6 +32,9 @@ fn files(dir: &Path) -> Result<Vec<(PathBuf, u64, String)>> {
         let path = entry?.path();
         if path.is_dir() {
             out.extend(files(&path)?);
+        } else if path.to_string_lossy().ends_with("-shm") {
+            // SQLite's WAL index: shared memory every reader updates, not stored data.
+            continue;
         } else {
             let b = fs::read(&path)?;
             out.push((path, b.len() as u64, format!("{:x}", Sha256::digest(&b))));
