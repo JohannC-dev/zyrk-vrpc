@@ -2379,10 +2379,7 @@ fn writer_pass(
         // (never an old hour brought back); a younger one waits for its
         // seal (live, or the archive catch-up, which both leave the request
         // pending: it is answered by the archive import that follows).
-        if !tag.is_empty() && !hour_present(db, h)? {
-            if h * HOUR_MS < token_history::ingestion::retention_start(dir, now_ms()) {
-                chain_backfill::append_lines(&lv.join("repaired"), &[format!("{h} {tag}")])?;
-            }
+        if !chain_backfill::chain_gate(dir, db, h, tag)? {
             continue;
         }
         // A patch that does not read: logged, the hour imported without it
@@ -3147,6 +3144,7 @@ fn main() -> Result<()> {
         }
         Some("recurve-hours") if v.len() >= 3 => maintenance::recurve_hours(Path::new(&v[2]), &a),
         Some("chain-backfill") if v.len() >= 3 => chain_backfill::run(Path::new(&v[2]), &a),
+        Some("chain-candidates") => chain_backfill::candidates(&a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3165,7 +3163,8 @@ fn main() -> Result<()> {
              | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
              | drop-wallet-tables OUT [--force]\n\
              | recurve-hours OUT [--wait-lock-secs S]\n\
-             | chain-backfill OUT (--candidates FILE | --from-order HOURS) [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--archive-files NAME=PATH,..]\n\
+             | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--archive-files NAME=PATH,..]\n\
+             | chain-candidates --census gaps.csv [--summary summary.json]\n\
              | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
         ),
     }

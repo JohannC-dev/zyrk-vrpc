@@ -54,8 +54,6 @@ const WSOL: &str = "So11111111111111111111111111111111111111112";
 /// seen in (a blockhash lives 150 blocks, ~300 slots with skips): a later
 /// one is another transaction's story and is reported, not added.
 const MAX_RELAND_SLOTS: u64 = 1_000;
-/// Pages of 1,000 signatures read for one break before giving up.
-const MAX_SIGNATURE_PAGES: usize = 20;
 /// Fields of the raw provider line that a chain row never carries (the
 /// projection drops most of them anyway).
 const NOT_REBUILT: &[&str] = &[
@@ -124,7 +122,7 @@ pub(super) fn read_patch(dir: &Path, name: &str) -> Result<Option<(Vec<Value>, S
 
 /// Adds `new` rows to the patch of hour `name` (those whose (signature,
 /// poolId) it lacks), atomically. Returns the rows added and the new SHA.
-fn merge_patch(dir: &Path, name: &str, new: &[Value]) -> Result<(usize, String)> {
+fn merge_patch(dir: &Path, name: &str, new: &[Value]) -> Result<(usize, Vec<Value>, String)> {
     let old = read_patch(dir, name)?.map(|p| p.0).unwrap_or_default();
     let mut seen: HashSet<(String, String)> = old.iter().map(row_key).collect();
     let mut out = Vec::new();
@@ -132,8 +130,17 @@ fn merge_patch(dir: &Path, name: &str, new: &[Value]) -> Result<(usize, String)>
         serde_json::to_writer(&mut out, r)?;
         out.push(b'\n');
     }
-    let mut added = 0;
+    let (mut added, mut refused) = (0, Vec::new());
     for r in new {
+        // Only rows every import accepts: a chain row of a supported pool
+        // that the projection takes.
+        let ok = r[REPAIRED_FROM] == REPAIRED_CHAIN
+            && token_history::pumpapi::accept_row(r)
+            && matches!(project_archive(1, r.clone()), Ok(Some(_)));
+        if !ok {
+            refused.push(r.clone());
+            continue;
+        }
         if seen.insert(row_key(r)) {
             serde_json::to_writer(&mut out, r)?;
             out.push(b'\n');
@@ -143,13 +150,17 @@ fn merge_patch(dir: &Path, name: &str, new: &[Value]) -> Result<(usize, String)>
     let p = patch_path(dir, name);
     fs::create_dir_all(p.parent().unwrap())?;
     if added > 0 {
-        let tmp = p.with_extension("jsonl.tmp");
-        let mut f = File::create(&tmp)?;
+        let tmp = p.with_extension(format!("jsonl.tmp{}", std::process::id()));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(&out)?;
         f.sync_all()?;
         token_history::thp2::rename_durable(&tmp, &p)?;
     }
-    Ok((added, format!("{:x}", Sha256::digest(&out))))
+    Ok((added, refused, format!("{:x}", Sha256::digest(&out))))
 }
 
 fn row_key(r: &Value) -> (String, String) {
@@ -220,6 +231,21 @@ pub(super) fn answered(tag: &str, imported: Option<&str>, current: Option<&str>)
     let short = |s: &str| s.get(..8).map(str::to_owned);
     imported.and_then(short).as_deref() == Some(want)
         || current.and_then(short).as_deref() != Some(want)
+}
+
+/// Whether the writer imports hour `h` again for chain request `tag` now:
+/// not for an hour not stored, whose request is answered when it is past
+/// the retention (never an old hour brought back) and waits otherwise (the
+/// seal of the hour, live or archive, comes first; the request is then
+/// answered by the archive import that follows).
+pub(super) fn chain_gate(dir: &Path, db: &Connection, h: i64, tag: &str) -> Result<bool> {
+    if tag.is_empty() || hour_present(db, h)? {
+        return Ok(true);
+    }
+    if h * HOUR_MS < token_history::ingestion::retention_start(dir, now_ms()) {
+        append_lines(&dir.join("live/repaired"), &[format!("{h} {tag}")])?;
+    }
+    Ok(false)
 }
 
 /// Archive copies `chain-backfill` keeps for the seals it asks for
@@ -354,6 +380,11 @@ impl Rpc {
             .context("invalid or oversized answer")?;
         if let Some(e) = v.get("error") {
             let c = e["code"].as_i64().unwrap_or(0);
+            // Slot skipped (or not on this node): like a null answer, asked
+            // of every URL before it is believed.
+            if matches!(c, -32007 | -32009) {
+                return Ok(Value::Null);
+            }
             if matches!(c, -32602..=-32600 | -32015) {
                 return Err(BadRequest(format!("RPC error {e}")).into());
             }
@@ -421,21 +452,28 @@ impl std::fmt::Display for BadRequest {
 }
 impl std::error::Error for BadRequest {}
 
-/// RPC answers kept by request (`method params`): loaded from a cache or
-/// fixture file (JSON lines `{"k": key, "r": result}`), the missing ones
-/// asked live (when there is a live RPC) and appended to the cache. Only
-/// finalized, immutable answers are kept.
+/// RPC answers kept by request (`method params`): small ones loaded from
+/// cache or fixture files (JSON lines `{"k": key, "r": result}`), the
+/// missing ones asked live (when there is a live RPC) and appended to the
+/// log. Transactions and block signature lists are kept one per file under
+/// `disk` (zstd), read on demand. Only finalized, immutable answers are kept.
 pub(super) struct Calls {
     live: Option<Rpc>,
     memo: HashMap<String, Value>,
     log: Option<File>,
-    /// Signatures of the last block read (`tx_index`), not kept on disk.
-    block: Option<(u64, Vec<String>)>,
+    disk: Option<std::path::PathBuf>,
+    /// Signatures of the last blocks read (`tx_index`).
+    blocks: Vec<(u64, Vec<String>)>,
     pub hits: u64,
 }
 
 impl Calls {
-    pub(super) fn open(files: &[&Path], log: Option<&Path>, live: Option<Rpc>) -> Result<Calls> {
+    pub(super) fn open(
+        files: &[&Path],
+        log: Option<&Path>,
+        disk: Option<&Path>,
+        live: Option<Rpc>,
+    ) -> Result<Calls> {
         let mut memo = HashMap::new();
         for p in files.iter().copied().chain(log) {
             let Ok(raw) = fs::read(p) else {
@@ -469,9 +507,26 @@ impl Calls {
             live,
             memo,
             log,
-            block: None,
+            disk: disk.map(Path::to_path_buf),
+            blocks: Vec::new(),
             hits: 0,
         })
+    }
+
+    fn remember(&mut self, k: String, v: &Value) -> Result<()> {
+        if let Some(f) = &mut self.log {
+            let mut line = serde_json::to_vec(&json!({"k": k, "r": v}))?;
+            line.push(b'\n');
+            f.write_all(&line)?;
+        }
+        self.memo.insert(k, v.clone());
+        Ok(())
+    }
+
+    fn live(&mut self, k: &str) -> Result<&mut Rpc> {
+        self.live
+            .as_mut()
+            .with_context(|| format!("no recorded answer for {k}"))
     }
 
     fn get(&mut self, method: &str, params: Value, null_ok: bool, keep: bool) -> Result<Value> {
@@ -480,74 +535,133 @@ impl Calls {
             self.hits += 1;
             return Ok(v.clone());
         }
-        let live = self
-            .live
-            .as_mut()
-            .with_context(|| format!("no recorded answer for {k}"))?;
-        let v = live.call(method, &params, null_ok)?;
+        let v = self.live(&k)?.call(method, &params, null_ok)?;
         if keep && !v.is_null() {
-            if let Some(f) = &mut self.log {
-                let mut line = serde_json::to_vec(&json!({"k": k, "r": v}))?;
-                line.push(b'\n');
-                f.write_all(&line)?;
-            }
-            self.memo.insert(k, v.clone());
+            self.remember(k, &v)?;
         }
         Ok(v)
+    }
+
+    /// A file of the disk cache: `kind/<2 first chars>/<name>.zst`.
+    fn disk_path(&self, kind: &str, name: &str) -> Option<std::path::PathBuf> {
+        let d = self.disk.as_ref()?;
+        Some(
+            d.join(kind)
+                .join(name.get(..2).unwrap_or("00"))
+                .join(format!("{name}.zst")),
+        )
+    }
+
+    fn disk_read(&self, kind: &str, name: &str) -> Option<Vec<u8>> {
+        let raw = fs::read(self.disk_path(kind, name)?).ok()?;
+        zstd::stream::decode_all(&raw[..]).ok()
+    }
+
+    fn disk_write(&self, kind: &str, name: &str, data: &[u8]) -> Result<()> {
+        let Some(p) = self.disk_path(kind, name) else {
+            return Ok(());
+        };
+        fs::create_dir_all(p.parent().unwrap())?;
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, zstd::stream::encode_all(data, 3)?)?;
+        fs::rename(tmp, p)?;
+        Ok(())
     }
 
     /// The finalized transaction (`json` encoding), `None` when it never
     /// landed (or no node has it).
     pub(super) fn transaction(&mut self, sig: &str) -> Result<Option<Value>> {
-        let v = self.get(
-            "getTransaction",
-            json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
-                "commitment": "finalized"}]),
-            true,
-            true,
-        )?;
-        Ok((!v.is_null()).then_some(v))
+        let params = json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
+            "commitment": "finalized"}]);
+        let k = format!("getTransaction {params}");
+        if let Some(v) = self.memo.get(&k) {
+            self.hits += 1;
+            return Ok((!v.is_null()).then(|| v.clone()));
+        }
+        if let Some(raw) = self.disk_read("tx", sig) {
+            self.hits += 1;
+            return Ok(Some(serde_json::from_slice(&raw)?));
+        }
+        let v = self.live(&k)?.call("getTransaction", &params, true)?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        self.disk_write("tx", sig, &serde_json::to_vec(&v)?)?;
+        Ok(Some(v))
     }
 
-    /// Index of transaction `sig` in block `slot` (votes counted, as
-    /// `getBlock` lists them).
+    /// Signatures of block `slot` in order (votes counted, as `getBlock`
+    /// lists them); `None` for a slot without block.
+    fn block_signatures(&mut self, slot: u64) -> Result<Option<&[String]>> {
+        if let Some(i) = self.blocks.iter().position(|b| b.0 == slot) {
+            return Ok(Some(&self.blocks[i].1));
+        }
+        let sigs: Vec<String> = match self.disk_read("blocks", &slot.to_string()) {
+            Some(raw) => String::from_utf8(raw)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            None => {
+                let k = format!("getBlock {slot} signatures");
+                let v = self.live(&k)?.call(
+                    "getBlock",
+                    &json!([slot, {"encoding": "json", "transactionDetails": "signatures",
+                        "rewards": false, "maxSupportedTransactionVersion": 1,
+                        "commitment": "finalized"}]),
+                    true,
+                )?;
+                if v.is_null() {
+                    return Ok(None);
+                }
+                let sigs = v["signatures"]
+                    .as_array()
+                    .context("block signatures")?
+                    .iter()
+                    .map(|s| s.as_str().map(str::to_owned).context("signature"))
+                    .collect::<Result<Vec<_>>>()?;
+                self.disk_write("blocks", &slot.to_string(), sigs.join("\n").as_bytes())?;
+                sigs
+            }
+        };
+        if self.blocks.len() >= 16 {
+            self.blocks.remove(0);
+        }
+        self.blocks.push((slot, sigs));
+        Ok(Some(&self.blocks.last().unwrap().1))
+    }
+
+    /// Index of transaction `sig` in block `slot`.
     pub(super) fn tx_index(&mut self, slot: u64, sig: &str) -> Result<Option<u32>> {
         let k = format!("txIndex {slot} {sig}");
         if let Some(v) = self.memo.get(&k) {
             self.hits += 1;
             return Ok(v.as_u64().map(|i| i as u32));
         }
-        if self.block.as_ref().is_none_or(|b| b.0 != slot) {
-            let v = self.get(
-                "getBlock",
-                json!([slot, {"encoding": "json", "transactionDetails": "signatures",
-                    "rewards": false, "maxSupportedTransactionVersion": 1,
-                    "commitment": "finalized"}]),
-                false,
-                false,
-            )?;
-            let sigs = v["signatures"]
-                .as_array()
-                .context("block signatures")?
-                .iter()
-                .map(|s| s.as_str().map(str::to_owned).context("signature"))
-                .collect::<Result<Vec<_>>>()?;
-            self.block = Some((slot, sigs));
-        }
-        let i = self.block.as_ref().unwrap().1.iter().position(|s| s == sig);
+        let i = self
+            .block_signatures(slot)?
+            .and_then(|s| s.iter().position(|s| s == sig));
         if let Some(i) = i {
-            if let Some(f) = &mut self.log {
-                let mut line = serde_json::to_vec(&json!({"k": k, "r": i}))?;
-                line.push(b'\n');
-                f.write_all(&line)?;
-            }
-            self.memo.insert(k, i.into());
+            self.remember(k, &i.into())?;
         }
         Ok(i.map(|i| i as u32))
     }
 
+    /// A whole block with its transactions (`json`), not kept; `None` for a
+    /// slot without block.
+    pub(super) fn block_full(&mut self, slot: u64) -> Result<Option<Value>> {
+        let params = json!([slot, {"encoding": "json", "transactionDetails": "full",
+            "rewards": false, "maxSupportedTransactionVersion": 1, "commitment": "finalized"}]);
+        let k = format!("getBlock {params}");
+        if let Some(v) = self.memo.get(&k) {
+            self.hits += 1;
+            return Ok(Some(v.clone()));
+        }
+        let v = self.live(&k)?.call("getBlock", &params, true)?;
+        Ok((!v.is_null()).then_some(v))
+    }
+
     /// Signatures of `addr`, newest first, strictly between `before` and
-    /// `until` (finalized), each `{signature, slot, err, ..}`.
+    /// `until` (finalized), each `{signature, slot, err, transactionIndex, ..}`.
     pub(super) fn signatures_for_address(
         &mut self,
         addr: &str,
@@ -759,7 +873,7 @@ pub(super) struct Placed {
 pub(super) fn rows_from_tx(
     tx: &Value,
     at: &Placed,
-    template: &mut dyn FnMut(&str) -> Option<Value>,
+    template: &mut dyn FnMut(&str, &str) -> Option<Value>,
 ) -> Result<(Vec<Value>, Vec<String>)> {
     let decoder = pump_decode::Decoder::new();
     let events = token_history::decode::trade_events(tx, at.tx_index.unwrap_or(0), &decoder)?;
@@ -781,14 +895,6 @@ pub(super) fn rows_from_tx(
     }
     let (mut rows, mut skipped) = (Vec::new(), Vec::new());
     for (pool, evs) in pools {
-        let Some(mut row) = template(&pool) else {
-            skipped.push(pool);
-            continue;
-        };
-        let o = row.as_object_mut().context("template row")?;
-        for k in NOT_REBUILT {
-            o.remove(*k);
-        }
         let i = &evs[0].trade.instrument;
         let amm = evs[0].event.name != "TradeEvent";
         let inverted = amm && i.mint == WSOL && i.quote != WSOL;
@@ -797,11 +903,20 @@ pub(super) fn rows_from_tx(
         } else {
             (&i.mint, &i.quote, i.base_decimals, i.quote_decimals)
         };
-        ensure!(
-            o.get("mint").and_then(Value::as_str) == Some(mint.as_str())
-                && o.get("poolId").and_then(Value::as_str) == Some(pool.as_str()),
-            "template of another pool or mint"
-        );
+        // A trade row of the same pool and token (a `create` row, say, has
+        // other fields).
+        let Some(mut row) = template(&pool, mint).filter(|t| {
+            t["mint"].as_str() == Some(mint.as_str())
+                && t["poolId"].as_str() == Some(pool.as_str())
+                && matches!(t["action"].as_str(), Some("buy" | "sell"))
+        }) else {
+            skipped.push(pool);
+            continue;
+        };
+        let o = row.as_object_mut().context("template row")?;
+        for k in NOT_REBUILT {
+            o.remove(*k);
+        }
         let ops = evs
             .iter()
             .map(|d| op_of(d, legacy, inverted))
@@ -941,6 +1056,41 @@ fn pair_hash(sig: &str, pool: &str, slot: u64) -> u64 {
     h.finish()
 }
 
+/// Fields of a pool's row that change over its life (supply after burns,
+/// fee settings, migration flags): taken from the provider row of the pool
+/// nearest in time when the archive has one.
+const POOL_FIELDS: &[&str] = &[
+    "supply",
+    "poolFeeRate",
+    "solRouteFeeRate",
+    "holderRewardsRate",
+    "cashbackEnabled",
+    "creatorFeeAddress",
+    "burnedLiquidity",
+    "poolCreatedBy",
+    "mintAuthority",
+    "freezeAuthority",
+];
+/// Market fields of a non-SOL quote token: from the nearest row with the
+/// same `quoteMint`.
+const QUOTE_FIELDS: &[&str] = &[
+    "quotePriceSol",
+    "quotePriceUsd",
+    "quoteMarketCapSol",
+    "quoteMarketCapUsd",
+    "quoteSupply",
+];
+
+/// What to keep of an archive hour.
+#[derive(Default, Clone)]
+pub(super) struct Want {
+    pub slots: HashSet<u64>,
+    pub pools: HashSet<String>,
+    pub quotes: HashSet<String>,
+    pub sample_every: u64,
+    pub sample_max: usize,
+}
+
 /// What one provider archive hour tells the backfill.
 #[derive(Default)]
 pub(super) struct ArchiveHour {
@@ -948,19 +1098,27 @@ pub(super) struct ArchiveHour {
     /// (signature, poolId, block) of every accepted row.
     pairs: HashSet<u64>,
     /// Per block, `(txIndex, timestamp)` of its accepted rows.
-    slots: HashMap<u64, Vec<(Option<u64>, i64)>>,
-    pub max_slot: u64,
-    pub min_slot: u64,
-    /// What it was read for (`Want`).
-    wanted_slots: HashSet<u64>,
-    wanted_pools: HashSet<String>,
+    slots: BTreeMap<u64, Vec<(Option<u64>, i64)>>,
     /// Accepted rows at the wanted blocks (phantoms), raw.
     pub at_slots: HashMap<u64, Vec<Value>>,
-    /// Accepted rows of the wanted pools, raw, in line order.
+    /// Buy/sell rows of the wanted pools, slim, in line order.
     pub of_pools: HashMap<String, Vec<Value>>,
+    /// Quote market fields of the wanted quote mints, by time.
+    quotes: HashMap<String, Vec<(i64, Value)>>,
+    /// SOL/USD (`priceUsd / priceSol` of SOL-quoted rows), one per second.
+    sol_usd: Vec<(i64, f64)>,
     /// Every `sample_every`-th buy/sell Pump row with the previous row of
     /// its pool (validation).
     pub samples: Vec<(Value, Option<Value>)>,
+}
+
+fn nearest<T>(v: &[(i64, T)], ts: i64) -> Option<&(i64, T)> {
+    let i = v.partition_point(|e| e.0 < ts);
+    [i.checked_sub(1), Some(i)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| v.get(i))
+        .min_by_key(|e| (e.0 - ts).abs())
 }
 
 impl ArchiveHour {
@@ -999,6 +1157,28 @@ impl ArchiveHour {
         ts.sort_unstable();
         ts.get(ts.len().saturating_sub(1) / 2).copied()
     }
+    /// The nearest blocks of the hour below and above `slot` with their
+    /// earliest row time (a block the provider never sent is timed between).
+    fn around(&self, slot: u64) -> (Option<(u64, i64)>, Option<(u64, i64)>) {
+        let t = |(s, v): (&u64, &Vec<(Option<u64>, i64)>)| (*s, v.iter().map(|e| e.1).min().unwrap_or(0));
+        (
+            self.slots.range(..slot).next_back().map(t),
+            self.slots.range(slot + 1..).next().map(t),
+        )
+    }
+    fn pool_row(&self, pool: &str, ts: i64, exclude_sig: Option<&str>) -> Option<&Value> {
+        self.of_pools
+            .get(pool)?
+            .iter()
+            .filter(|r| exclude_sig.is_none_or(|s| r["signature"].as_str() != Some(s)))
+            .min_by_key(|r| (r["timestamp"].as_i64().unwrap_or(0) - ts).abs())
+    }
+    fn quote_fields(&self, quote: &str, ts: i64) -> Option<&(i64, Value)> {
+        nearest(self.quotes.get(quote)?, ts)
+    }
+    fn sol_usd_at(&self, ts: i64) -> Option<&(i64, f64)> {
+        nearest(&self.sol_usd, ts)
+    }
 }
 
 /// Local copies of archive hours (`NAME=PATH,..`, zstd or plain JSON lines),
@@ -1010,13 +1190,6 @@ fn local_archives(a: &Args) -> HashMap<String, std::path::PathBuf> {
         .filter_map(|s| s.split_once('='))
         .map(|(n, p)| (n.to_owned(), std::path::PathBuf::from(p)))
         .collect()
-}
-
-pub(super) struct Want<'a> {
-    pub slots: &'a HashSet<u64>,
-    pub pools: &'a HashSet<String>,
-    pub sample_every: u64,
-    pub sample_max: usize,
 }
 
 /// Reads archive file `path` of hour `hour` (zstd, or plain JSON lines).
@@ -1031,12 +1204,7 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
     } else {
         Box::new(file)
     };
-    let mut h = ArchiveHour {
-        min_slot: u64::MAX,
-        wanted_slots: want.slots.clone(),
-        wanted_pools: want.pools.clone(),
-        ..Default::default()
-    };
+    let mut h = ArchiveHour::default();
     let mut last_of_pool: HashMap<String, Value> = HashMap::new();
     let mut trades = 0u64;
     for line in token_history::lines::capped(BufReader::new(reader), ARCHIVE_LINE_LIMIT) {
@@ -1056,43 +1224,69 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
         }
         let s = |k: &str| v[k].as_str().unwrap_or("");
         let slot = v["block"].as_u64().unwrap_or(0);
-        h.pairs.insert(pair_hash(s("signature"), s("poolId"), slot));
-        if let Some(ts) = v["timestamp"].as_i64() {
+        let ts = v["timestamp"].as_i64();
+        h.pairs
+            .insert(pair_hash(s("signature"), s("poolId"), slot));
+        if let Some(ts) = ts {
             h.slots
                 .entry(slot)
                 .or_default()
                 .push((v["txIndex"].as_u64(), ts));
         }
-        h.max_slot = h.max_slot.max(slot);
-        h.min_slot = h.min_slot.min(slot);
+        let trade = matches!(s("action"), "buy" | "sell");
+        if let Some(ts) = ts
+            && trade
+            && s("quoteMint") == WSOL
+            && h.sol_usd.last().is_none_or(|l| l.0 / 1000 != ts / 1000)
+            && let (Some(ps), Some(pu)) = (v["priceSol"].as_f64(), v["priceUsd"].as_f64())
+            && ps > 0.0
+            && pu > 0.0
+        {
+            h.sol_usd.push((ts, pu / ps));
+        }
+        if let Some(ts) = ts
+            && want.quotes.contains(s("quoteMint"))
+            && v.get("quotePriceSol").is_some()
+        {
+            let q: serde_json::Map<String, Value> = QUOTE_FIELDS
+                .iter()
+                .filter_map(|k| v.get(*k).map(|x| (k.to_string(), x.clone())))
+                .collect();
+            h.quotes
+                .entry(s("quoteMint").to_owned())
+                .or_default()
+                .push((ts, q.into()));
+        }
         if want.slots.contains(&slot) {
             h.at_slots.entry(slot).or_default().push(v.clone());
         }
-        if want.pools.contains(s("poolId")) {
-            h.of_pools
-                .entry(s("poolId").to_owned())
-                .or_default()
-                .push(v.clone());
-        }
-        if want.sample_every > 0
-            && matches!(s("pool"), "pump" | "pump-amm")
-            && matches!(s("action"), "buy" | "sell")
-        {
-            let pool = s("poolId").to_owned();
-            trades += 1;
-            if trades.is_multiple_of(want.sample_every) && h.samples.len() < want.sample_max {
-                h.samples
-                    .push((v.clone(), last_of_pool.get(&pool).cloned()));
-            }
-            let mut slim = v;
-            if let Some(o) = slim.as_object_mut() {
-                for k in NOT_REBUILT {
+        let slim = |mut v: Value| {
+            if let Some(o) = v.as_object_mut() {
+                for k in NOT_REBUILT.iter().filter(|k| **k != "_archiveLine") {
                     o.remove(*k);
                 }
             }
-            last_of_pool.insert(pool, slim);
+            v
+        };
+        if trade && want.pools.contains(s("poolId")) {
+            h.of_pools
+                .entry(s("poolId").to_owned())
+                .or_default()
+                .push(slim(v.clone()));
+        }
+        if want.sample_every > 0 && matches!(s("pool"), "pump" | "pump-amm") && trade {
+            let pool = s("poolId").to_owned();
+            trades += 1;
+            if trades.is_multiple_of(want.sample_every) && h.samples.len() < want.sample_max {
+                h.samples.push((v.clone(), last_of_pool.get(&pool).cloned()));
+            }
+            last_of_pool.insert(pool, slim(v));
         }
     }
+    for q in h.quotes.values_mut() {
+        q.sort_by_key(|e| e.0);
+    }
+    h.sol_usd.sort_by_key(|e| e.0);
     eprintln!(
         "{}",
         json!({"chain_backfill_archive": name, "lines": h.lines,
@@ -1101,30 +1295,182 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
     Ok(h)
 }
 
+/// Archive files of a run: local copies, the store's archive cache
+/// ([`ARCHIVE_CACHE`], kept for the seals the run asks for, up to `cap`
+/// bytes), or downloads to `work` deleted after use.
+struct Archives<'a> {
+    store: &'a Path,
+    work: &'a Path,
+    local: HashMap<String, std::path::PathBuf>,
+    cap: u64,
+    /// Hours read by this run whose cached copy no seal will use.
+    unused: BTreeSet<i64>,
+}
+
+impl Archives<'_> {
+    fn cache_bytes(&self) -> u64 {
+        fs::read_dir(self.store.join(ARCHIVE_CACHE))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Reads hour `hour` once with `want`; `None` when its archive is not
+    /// published.
+    fn load(&mut self, hour: i64, want: &Want) -> Result<Option<ArchiveHour>> {
+        let name = hour_name(hour * HOUR_MS);
+        if let Some(p) = self.local.get(&name) {
+            return load_archive(p, hour, want).map(Some);
+        }
+        let Some((key, size)) = archive_entry(hour)? else {
+            return Ok(None);
+        };
+        if let Some((p, _)) = cached_archive(self.store, &name, size) {
+            return load_archive(&p, hour, want).map(Some);
+        }
+        let url = format!("{ARCHIVE_ORIGIN}{key}");
+        if self.cache_bytes() + size <= self.cap {
+            let (p, s) = cache_paths(self.store, &name);
+            fs::create_dir_all(p.parent().unwrap())?;
+            let part = p.with_extension(format!("part{}", std::process::id()));
+            let sha = download_archive(&part, &url, size)?;
+            fs::rename(&part, &p)?;
+            fs::write(&s, &sha)?;
+            self.unused.insert(hour);
+            return load_archive(&p, hour, want).map(Some);
+        }
+        fs::create_dir_all(self.work)?;
+        let part = self.work.join(format!("{name}.archive.zst"));
+        download_archive(&part, &url, size)?;
+        let h = load_archive(&part, hour, want);
+        fs::remove_file(&part).ok();
+        h.map(Some)
+    }
+
+    /// Copies of hours that got no seal request: deleted.
+    fn tidy(&mut self, sealed: &BTreeSet<i64>) {
+        for h in std::mem::take(&mut self.unused) {
+            if !sealed.contains(&h) {
+                drop_cached_archive(self.store, &hour_name(h * HOUR_MS));
+            }
+        }
+    }
+}
+
+// ---- templates from the store --------------------------------------------------
+
+/// Rows of a pool to copy the fields the chain does not give from: the
+/// store's rows of the token (any hour, signatures or not).
+struct Templates {
+    store: Option<Store>,
+    /// Per token id, its (hour, block, start, count) entries, newest first.
+    entries: HashMap<u32, Vec<(i64, u32, usize, usize)>>,
+}
+
+/// Days of rows looked through for a template.
+const TEMPLATE_DAYS: i64 = 8;
+
+impl Templates {
+    fn open(dir: &Path) -> Templates {
+        Templates {
+            store: Store::open(dir).ok(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The store's buy/sell row of `pool` (token `mint`) at block `slot` if
+    /// given, else the last one at or before `at_ms` (the first after when
+    /// none is before), within [`TEMPLATE_DAYS`].
+    fn find(&mut self, mint: &str, pool: &str, at_ms: i64, slot: Option<u64>) -> Result<Option<Value>> {
+        let Some(s) = self.store.as_mut() else {
+            return Ok(None);
+        };
+        let Some(id) = s.id(mint)? else {
+            return Ok(None);
+        };
+        let at_hour = at_ms.div_euclid(HOUR_MS);
+        if !self.entries.contains_key(&id) {
+            let day = at_hour.div_euclid(24);
+            let mut es = Vec::new();
+            for (d, blob) in s.token_days(id, TokenCol::Blocks, day - TEMPLATE_DAYS, day + 1)? {
+                for e in parse_entries(&blob, 4)? {
+                    es.push((d * 24 + e[0] as i64, e[1] as u32, e[2] as usize, e[3] as usize));
+                }
+            }
+            es.sort_unstable_by(|a, b| b.cmp(a));
+            self.entries.insert(id, es);
+        }
+        let mut before: Option<Value> = None;
+        let mut after: Option<Value> = None;
+        for &(hour, block, start, count) in &self.entries[&id] {
+            if hour > at_hour + 1 {
+                continue;
+            }
+            if before.is_some() && hour < at_hour - 1 {
+                break;
+            }
+            let (_, rows) = s.block(hour, block)?;
+            for row in rows.iter().skip(start).take(count) {
+                if row["poolId"].as_str() != Some(pool)
+                    || !matches!(row["action"].as_str(), Some("buy" | "sell"))
+                {
+                    continue;
+                }
+                if slot.is_some() && row["block"].as_u64() == slot {
+                    return Ok(Some(row.clone()));
+                }
+                let ts = row["timestamp"].as_i64().unwrap_or(0);
+                if ts <= at_ms {
+                    if before
+                        .as_ref()
+                        .is_none_or(|b| b["timestamp"].as_i64().unwrap_or(0) < ts)
+                    {
+                        before = Some(row.clone());
+                    }
+                } else if after
+                    .as_ref()
+                    .is_none_or(|b| b["timestamp"].as_i64().unwrap_or(0) > ts)
+                {
+                    after = Some(row.clone());
+                }
+            }
+        }
+        Ok(before.or(after))
+    }
+}
+
 // ---- candidates ------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Candidate {
+    /// Phantom rows of skipped slot `skipped_slot` (their signatures, or
+    /// all the rows of that slot in the hour's archive).
     Relanded {
         hour: i64,
         skipped_slot: u64,
         signatures: Option<Vec<String>>,
     },
+    /// A trade missing between two rows of a pool (signatures and slots of
+    /// both, `prev_ms` the time of the first).
     Break {
         hour: i64,
         mint: String,
         pool: String,
         prev_slot: u64,
         next_slot: u64,
+        prev_sig: String,
+        next_sig: String,
+        prev_ms: Option<i64>,
     },
+    /// A block the provider never sent: all its Pump trades.
+    MissedBlock { hour: Option<i64>, slot: u64 },
 }
 
 impl Candidate {
-    fn hour(&self) -> i64 {
-        match self {
-            Candidate::Relanded { hour, .. } | Candidate::Break { hour, .. } => *hour,
-        }
-    }
     fn key(&self) -> String {
         match self {
             Candidate::Relanded {
@@ -1136,12 +1482,12 @@ impl Candidate {
                 signatures.as_ref().map(|s| s.join(",")).unwrap_or_default()
             ),
             Candidate::Break {
-                hour,
                 pool,
-                prev_slot,
-                next_slot,
+                prev_sig,
+                next_sig,
                 ..
-            } => format!("break {hour} {pool} {prev_slot} {next_slot}"),
+            } => format!("break {pool} {prev_sig} {next_sig}"),
+            Candidate::MissedBlock { slot, .. } => format!("missedBlock {slot}"),
         }
     }
 }
@@ -1158,6 +1504,7 @@ pub(super) fn parse_candidate(v: &Value) -> Result<Candidate> {
     let u = |k: &str| v[k].as_u64().with_context(|| format!("candidate {k}: {v}"));
     let s = |k: &str| {
         v[k].as_str()
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .with_context(|| format!("candidate {k}: {v}"))
     };
@@ -1173,19 +1520,25 @@ pub(super) fn parse_candidate(v: &Value) -> Result<Candidate> {
         },
         Some("break") => {
             let (prev_slot, next_slot) = (u("prevSlot")?, u("nextSlot")?);
-            ensure!(
-                prev_slot <= next_slot,
-                "break candidate: prevSlot after nextSlot"
-            );
+            ensure!(prev_slot <= next_slot, "break candidate: prevSlot after nextSlot: {v}");
+            let (prev_sig, next_sig) = (s("prevSig")?, s("nextSig")?);
+            ensure!(prev_sig != next_sig, "break candidate: same bounding signature: {v}");
             Candidate::Break {
                 hour: hour_of(v)?,
                 mint: s("mint")?,
                 pool: s("pool")?,
                 prev_slot,
                 next_slot,
+                prev_sig,
+                next_sig,
+                prev_ms: v["prevMs"].as_i64(),
             }
         }
-        _ => bail!("candidate kind must be relanded or break: {v}"),
+        Some("missedBlock") => Candidate::MissedBlock {
+            hour: hour_of(v).ok(),
+            slot: u("slot")?,
+        },
+        _ => bail!("candidate kind must be relanded, break or missedBlock: {v}"),
     })
 }
 
@@ -1196,17 +1549,11 @@ fn from_order(dir: &Path, names: &[&str]) -> Result<Vec<Candidate>> {
     for name in names {
         let hour = hour_id(name)?;
         let Some(loaded) = token_history::order::hour::load_hour(dir, hour)? else {
-            eprintln!(
-                "{}",
-                json!({"chain_backfill_skip": name, "reason": "hour not stored"})
-            );
+            eprintln!("{}", json!({"chain_backfill_skip": name, "reason": "hour not stored"}));
             continue;
         };
         let Some(file) = token_history::order::OrderFile::open_hour(dir, name)? else {
-            eprintln!(
-                "{}",
-                json!({"chain_backfill_skip": name, "reason": "no order.t2"})
-            );
+            eprintln!("{}", json!({"chain_backfill_skip": name, "reason": "no order.t2"}));
             continue;
         };
         ensure!(
@@ -1231,206 +1578,83 @@ fn from_order(dir: &Path, names: &[&str]) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
-// ---- the run ---------------------------------------------------------------------
+// ---- phase 1: transactions found -----------------------------------------------
 
-/// Archive hours of one run: downloaded once (kept in `work` while the
-/// run works on the hour or a neighbour), read again for other wants.
-struct Archives<'a> {
-    work: &'a Path,
-    local: HashMap<String, std::path::PathBuf>,
-    downloaded: BTreeMap<i64, std::path::PathBuf>,
-    hours: BTreeMap<i64, ArchiveHour>,
+/// A transaction found on the chain for a candidate: where it landed, the
+/// rows to copy fields from, and which of its pools to keep (`pool`; all
+/// when `None`). `tx` is kept only when it came with a whole block (others
+/// are in the RPC cache).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Found {
+    key: String,
+    sig: String,
+    slot: u64,
+    tx_index: Option<u32>,
+    block_time: i64,
+    pool: Option<String>,
+    templates: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx: Option<Value>,
 }
 
-const NO_SLOTS: &[u64] = &[];
-
-impl Archives<'_> {
-    /// The archive file of `hour`; `None` when not published.
-    fn file(&mut self, hour: i64) -> Result<Option<std::path::PathBuf>> {
-        let name = hour_name(hour * HOUR_MS);
-        if let Some(p) = self.local.get(&name) {
-            return Ok(Some(p.clone()));
-        }
-        if let Some(p) = self.downloaded.get(&hour) {
-            return Ok(Some(p.clone()));
-        }
-        let Some((key, size)) = archive_entry(hour)? else {
-            return Ok(None);
-        };
-        // Only the hour and its neighbours stay on disk (~500 MB each).
-        let far: Vec<i64> = self
-            .downloaded
-            .keys()
-            .copied()
-            .filter(|k| (k - hour).abs() > 1)
-            .collect();
-        for k in far {
-            if let Some(p) = self.downloaded.remove(&k) {
-                fs::remove_file(p).ok();
-            }
-        }
-        let part = self.work.join(format!("{name}.archive.zst"));
-        download_archive(&part, &format!("{ARCHIVE_ORIGIN}{key}"), size)?;
-        self.downloaded.insert(hour, part.clone());
-        Ok(Some(part))
-    }
-
-    /// Hour `hour` read with at least `slots` and `pools` wanted; `None`
-    /// when its archive is not published.
-    fn load(
-        &mut self,
-        hour: i64,
-        slots: &HashSet<u64>,
-        pools: &HashSet<String>,
-    ) -> Result<Option<&ArchiveHour>> {
-        let fresh = self
-            .hours
-            .get(&hour)
-            .is_none_or(|h| !slots.is_subset(&h.wanted_slots) || !pools.is_subset(&h.wanted_pools));
-        if fresh {
-            let Some(path) = self.file(hour)? else {
-                return Ok(None);
-            };
-            let (mut s, mut p) = (slots.clone(), pools.clone());
-            if let Some(old) = self.hours.get(&hour) {
-                s.extend(&old.wanted_slots);
-                p.extend(old.wanted_pools.iter().cloned());
-            }
-            let want = Want {
-                slots: &s,
-                pools: &p,
-                sample_every: 0,
-                sample_max: 0,
-            };
-            let h = load_archive(&path, hour, &want)?;
-            self.hours.retain(|k, _| (k - hour).abs() <= 1);
-            self.hours.insert(hour, h);
-        }
-        Ok(self.hours.get(&hour))
-    }
-
-    /// The hour (`hour` or a neighbour) whose archive has block `slot`.
-    fn of_slot(&mut self, hour: i64, slot: u64) -> Result<Option<i64>> {
-        let none = (NO_SLOTS.iter().copied().collect(), HashSet::new());
-        let Some(h) = self.load(hour, &none.0, &none.1)? else {
-            return Ok(None);
-        };
-        let next = if h.slots.contains_key(&slot) {
-            return Ok(Some(hour));
-        } else if slot > h.max_slot {
-            hour + 1
-        } else if slot < h.min_slot {
-            hour - 1
-        } else {
-            return Ok(None);
-        };
-        Ok(self
-            .load(next, &none.0, &none.1)?
-            .filter(|n| n.slots.contains_key(&slot))
-            .map(|_| next))
-    }
-}
-
-impl Drop for Archives<'_> {
-    fn drop(&mut self) {
-        for p in self.downloaded.values() {
-            fs::remove_file(p).ok();
-        }
-    }
-}
-
-/// What one candidate gave.
-#[derive(Default, serde::Serialize)]
+/// What one candidate gave: transactions found, and whether the search is
+/// complete (an incomplete one is not marked done: the next run tries it
+/// again).
+#[derive(Default)]
 struct Outcome {
-    rows: Vec<Value>,
+    found: Vec<Found>,
     notes: Vec<Value>,
+    complete: bool,
 }
 
-/// Places transaction `tx` (landed in `slot`) and builds its rows.
-fn build(
-    calls: &mut Calls,
-    arch: &mut Archives,
-    hour: i64,
-    tx: &Value,
-    template: &mut dyn FnMut(&str) -> Option<Value>,
-    only_pool: Option<&str>,
-    out: &mut Outcome,
-) -> Result<()> {
-    let sig = tx["transaction"]["signatures"][0]
-        .as_str()
-        .context("signature")?
-        .to_owned();
-    let slot = tx["slot"].as_u64().context("transaction slot")?;
-    let tx_index = calls.tx_index(slot, &sig)?;
-    let in_hour = arch.of_slot(hour, slot)?;
-    let ts = in_hour
-        .and_then(|h| arch.hours[&h].timestamp(slot, tx_index, None))
-        .or_else(|| tx["blockTime"].as_i64().map(|t| t * 1000))
-        .context("no time for the transaction")?;
-    let at = Placed {
-        slot,
-        tx_index,
-        timestamp_ms: ts,
-    };
-    let (rows, skipped) = rows_from_tx(tx, &at, template)?;
-    for p in skipped {
-        out.notes
-            .push(json!({"signature": sig, "pool": p, "skipped": "no template row of the pool"}));
-    }
-    for r in rows {
-        let pool = r["poolId"].as_str().unwrap_or("");
-        if only_pool.is_some_and(|p| p != pool) {
-            continue;
+/// (pool, provider token mint) of each trade event of `tx`, in order.
+fn trade_pools(tx: &Value, tx_index: u32) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for d in token_history::decode::trade_events(tx, tx_index, &pump_decode::Decoder::new())? {
+        let i = &d.trade.instrument;
+        let inverted = d.event.name != "TradeEvent" && i.mint == WSOL && i.quote != WSOL;
+        let m = if inverted { &i.quote } else { &i.mint };
+        if !out.iter().any(|(p, _)| p == &i.pool) {
+            out.push((i.pool.clone(), m.clone()));
         }
-        // Sent by the provider after all (in the hour of its block).
-        if in_hour.is_some_and(|h| arch.hours[&h].has(&sig, pool, slot)) {
-            out.notes
-                .push(json!({"signature": sig, "pool": pool, "skipped": "already in the archive"}));
-            continue;
-        }
-        out.rows.push(r);
     }
-    Ok(())
+    Ok(out)
 }
 
-fn relanded(
+fn templates_for(
+    t: &mut Templates,
+    pools: &[(String, String)],
+    at_ms: i64,
+    slot: Option<u64>,
+) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (pool, mint) in pools {
+        if let Some(r) = t.find(mint, pool, at_ms, slot)? {
+            out.insert(pool.clone(), r);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_relanded(
     calls: &mut Calls,
-    arch: &mut Archives,
+    t: &mut Templates,
+    key: &str,
     hour: i64,
     skipped_slot: u64,
-    sigs: &Option<Vec<String>>,
+    sigs: &[String],
+    phantoms: &[Value],
 ) -> Result<Outcome> {
-    let mut out = Outcome::default();
-    let want: HashSet<u64> = [skipped_slot].into();
-    let phantoms: Vec<Value> = arch
-        .load(hour, &want, &HashSet::new())?
-        .context("archive of the hour not published")?
-        .at_slots
-        .get(&skipped_slot)
-        .cloned()
-        .unwrap_or_default();
-    let mut wanted: Vec<String> = match sigs {
-        Some(s) => s.clone(),
-        None => phantoms
-            .iter()
-            .filter_map(|r| r["signature"].as_str().map(str::to_owned))
-            .collect(),
+    let mut out = Outcome {
+        complete: true,
+        ..Default::default()
     };
-    wanted.dedup();
-    let wanted: Vec<String> = {
-        let mut seen = HashSet::new();
-        wanted
-            .into_iter()
-            .filter(|s| seen.insert(s.clone()))
-            .collect()
-    };
-    if wanted.is_empty() {
-        out.notes.push(
-            json!({"skippedSlot": skipped_slot, "skipped": "no phantom row in the archive hour"}),
-        );
+    if sigs.is_empty() {
+        out.notes
+            .push(json!({"skippedSlot": skipped_slot, "skipped": "no phantom row"}));
     }
-    for sig in wanted {
-        let Some(tx) = calls.transaction(&sig)? else {
+    for sig in sigs {
+        let Some(tx) = calls.transaction(sig)? else {
             out.notes
                 .push(json!({"signature": sig, "skipped": "never landed (expired)"}));
             continue;
@@ -1446,144 +1670,523 @@ fn relanded(
                 .push(json!({"signature": sig, "slot": slot, "skipped": "failed on chain"}));
             continue;
         }
-        let own: Vec<&Value> = phantoms
+        let pools = trade_pools(&tx, 0)?;
+        // The phantom row of the same transaction and pool, else the
+        // store's row of the pool at the skipped slot (the phantom too).
+        let mut templates = BTreeMap::new();
+        for (pool, _) in &pools {
+            if let Some(r) = phantoms.iter().find(|r| {
+                r["poolId"].as_str() == Some(pool)
+                    && r["signature"].as_str() == Some(sig)
+                    && matches!(r["action"].as_str(), Some("buy" | "sell"))
+            }) {
+                templates.insert(pool.clone(), r.clone());
+            }
+        }
+        let missing: Vec<(String, String)> = pools
             .iter()
-            .filter(|r| r["signature"].as_str() == Some(sig.as_str()))
+            .filter(|p| !templates.contains_key(&p.0))
+            .cloned()
             .collect();
-        let mut template = |pool: &str| {
-            own.iter()
-                .chain(phantoms.iter().collect::<Vec<_>>().iter())
-                .find(|r| r["poolId"].as_str() == Some(pool))
-                .map(|r| (*r).clone())
-        };
-        build(calls, arch, hour, &tx, &mut template, None, &mut out)?;
+        templates.extend(templates_for(t, &missing, (hour + 1) * HOUR_MS, Some(skipped_slot))?);
+        out.found.push(Found {
+            key: key.to_owned(),
+            sig: sig.clone(),
+            slot,
+            tx_index: calls.tx_index(slot, sig)?,
+            block_time: tx["blockTime"].as_i64().context("block time")?,
+            pool: None,
+            templates,
+            tx: None,
+        });
     }
     Ok(out)
 }
 
-fn broken(
+#[allow(clippy::too_many_arguments)]
+fn collect_break(
     calls: &mut Calls,
-    arch: &mut Archives,
+    t: &mut Templates,
+    key: &str,
     hour: i64,
     mint: &str,
     pool: &str,
-    prev_slot: u64,
-    next_slot: u64,
+    (prev_slot, next_slot): (u64, u64),
+    (prev_sig, next_sig): (&str, &str),
+    prev_ms: Option<i64>,
+    max_pages: usize,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
-    let pools: HashSet<String> = [pool.to_owned()].into();
-    let slots = HashSet::new();
-    // The pool's rows of the hour, and of a neighbour hour when a bounding
-    // row lies there (provider hours overlap their neighbours a little).
-    let of = |arch: &mut Archives, h: i64| -> Result<Vec<Value>> {
-        Ok(arch
-            .load(h, &slots, &pools)?
-            .and_then(|a| a.of_pools.get(pool).cloned())
-            .unwrap_or_default())
-    };
-    let at = |rows: &[Value], slot: u64| rows.iter().any(|r| r["block"].as_u64() == Some(slot));
-    let mut rows = of(arch, hour)?;
-    if !at(&rows, prev_slot) {
-        let mut before = of(arch, hour - 1)?;
-        before.append(&mut rows);
-        rows = before;
-    }
-    if !at(&rows, next_slot) {
-        rows.extend(of(arch, hour + 1)?);
-    }
-    // Stable: rows without `txIndex` keep their line order.
-    rows.sort_by_key(|r| {
-        (
-            r["block"].as_u64().unwrap_or(0),
-            r["txIndex"].as_u64().unwrap_or(0),
-        )
-    });
-    let sig = |r: &Value| r["signature"].as_str().map(str::to_owned);
-    let until = rows
-        .iter()
-        .find(|r| r["block"].as_u64() == Some(prev_slot))
-        .and_then(sig);
-    let before = rows
-        .iter()
-        .rev()
-        .find(|r| r["block"].as_u64() == Some(next_slot))
-        .and_then(sig);
-    let known: HashSet<String> = rows.iter().filter_map(sig).collect();
+    // Strictly between the two rows (`until` and `before` exclude them).
     let mut found = Vec::new();
-    let mut cursor = before.clone();
-    for _ in 0..MAX_SIGNATURE_PAGES {
-        let page = calls.signatures_for_address(pool, cursor.as_deref(), until.as_deref())?;
-        let n = page.len();
-        let mut past = false;
+    let mut cursor = next_sig.to_owned();
+    let mut pages = 0;
+    loop {
+        if pages == max_pages {
+            out.notes.push(json!({"pool": pool, "skipped": format!(
+                "more than {} signatures between the rows: search not finished", max_pages * 1000)}));
+            return Ok(out);
+        }
+        pages += 1;
+        let page = calls.signatures_for_address(pool, Some(&cursor), Some(prev_sig))?;
         for s in &page {
+            let sg = s["signature"].as_str().unwrap_or("");
             let slot = s["slot"].as_u64().unwrap_or(0);
-            past |= slot < prev_slot;
-            let sg = s["signature"].as_str().unwrap_or("").to_owned();
-            if (prev_slot..=next_slot).contains(&slot) && s["err"].is_null() && !known.contains(&sg)
+            if s["err"].is_null()
+                && sg != prev_sig
+                && sg != next_sig
+                && (prev_slot..=next_slot).contains(&slot)
             {
-                found.push(sg);
+                found.push(s.clone());
             }
         }
-        cursor = page
-            .last()
-            .and_then(|s| s["signature"].as_str().map(str::to_owned));
-        if n < 1000 || past || cursor.is_none() {
-            break;
+        match page.last().and_then(|s| s["signature"].as_str()) {
+            Some(last) if page.len() == 1000 => cursor = last.to_owned(),
+            _ => break,
         }
     }
-    if until.is_none() || before.is_none() {
-        out.notes.push(json!({"pool": pool, "note": "a bounding row was not in the archive hours read: bounds by slot"}));
+    let at = prev_ms.unwrap_or((hour + 1) * HOUR_MS - 1);
+    let template = templates_for(t, &[(pool.to_owned(), mint.to_owned())], at, Some(prev_slot))?;
+    if template.is_empty() {
+        out.notes
+            .push(json!({"pool": pool, "note": "no row of the pool in the store: template from the archive"}));
     }
-    let prev_row = rows
-        .iter()
-        .rev()
-        .find(|r| r["block"].as_u64().is_some_and(|b| b <= prev_slot))
-        .or(rows.first())
-        .cloned();
-    for sg in found {
-        let Some(tx) = calls.transaction(&sg)? else {
-            out.notes
-                .push(json!({"signature": sg, "skipped": "not found"}));
+    for s in found {
+        let sig = s["signature"].as_str().unwrap_or("").to_owned();
+        let slot = s["slot"].as_u64().context("slot")?;
+        let Some(tx) = calls.transaction(&sig)? else {
+            out.notes.push(json!({"signature": sig, "skipped": "not found"}));
             continue;
         };
-        let mut template = |p: &str| {
-            prev_row
-                .as_ref()
-                .filter(|r| r["poolId"].as_str() == Some(p) && r["mint"].as_str() == Some(mint))
-                .cloned()
+        let tx_index = match s["transactionIndex"].as_u64() {
+            Some(i) => Some(i as u32),
+            None => calls.tx_index(slot, &sig)?,
         };
-        build(calls, arch, hour, &tx, &mut template, Some(pool), &mut out)?;
+        let block_time = s["blockTime"]
+            .as_i64()
+            .or_else(|| tx["blockTime"].as_i64())
+            .context("block time")?;
+        out.found.push(Found {
+            key: key.to_owned(),
+            sig,
+            slot,
+            tx_index,
+            block_time,
+            pool: Some(pool.to_owned()),
+            templates: template.clone(),
+            tx: None,
+        });
+    }
+    out.complete = true;
+    Ok(out)
+}
+
+fn collect_missed_block(
+    calls: &mut Calls,
+    t: &mut Templates,
+    key: &str,
+    slot: u64,
+) -> Result<Outcome> {
+    let mut out = Outcome {
+        complete: true,
+        ..Default::default()
+    };
+    let Some(mut block) = calls.block_full(slot)? else {
+        out.notes
+            .push(json!({"slot": slot, "skipped": "no finalized block"}));
+        return Ok(out);
+    };
+    let block_time = block["blockTime"].as_i64().context("block time")?;
+    let txs = match block["transactions"].as_array_mut() {
+        Some(t) => std::mem::take(t),
+        None => bail!("block {slot}: no transactions"),
+    };
+    for (i, mut tx) in txs.into_iter().enumerate() {
+        let pools = match trade_pools(&tx, i as u32) {
+            Ok(p) if p.is_empty() => continue,
+            Ok(p) => p,
+            Err(e) => {
+                out.notes
+                    .push(json!({"slot": slot, "txIndex": i, "skipped": format!("{e:#}")}));
+                continue;
+            }
+        };
+        let Some(sig) = tx["transaction"]["signatures"][0].as_str().map(str::to_owned) else {
+            continue;
+        };
+        // Same shape as `getTransaction`.
+        tx["slot"] = slot.into();
+        tx["blockTime"] = block_time.into();
+        out.found.push(Found {
+            key: key.to_owned(),
+            sig,
+            slot,
+            tx_index: Some(i as u32),
+            block_time,
+            pool: None,
+            templates: templates_for(t, &pools, block_time * 1000, None)?,
+            tx: Some(tx),
+        });
     }
     Ok(out)
 }
 
+// ---- phase 2: rows, patches, seals --------------------------------------------
+
+/// A found transaction near the end of its block's hour may be filed by
+/// the provider in the next hour (and one at the start, in the previous):
+/// both hours are read for it.
+const HOUR_EDGE_MS: i64 = 30_000;
+
+/// What the archive hours say about one found transaction.
+#[derive(Default)]
+struct Evidence {
+    /// Pools whose row of this transaction (at its landing block) the
+    /// provider sent after all.
+    sent: BTreeSet<String>,
+    exact_ts: Option<i64>,
+    below: Option<(u64, i64)>,
+    above: Option<(u64, i64)>,
+    /// Per pool, the nearest provider row of the pool (by time).
+    pool_rows: BTreeMap<String, Value>,
+    quote: Option<(i64, Value)>,
+    sol_usd: Option<(i64, f64)>,
+}
+
+fn hours_of(f: &Found) -> Vec<i64> {
+    let ms = f.block_time * 1000;
+    let h = ms.div_euclid(HOUR_MS);
+    let mut v = vec![h];
+    if ms - h * HOUR_MS < HOUR_EDGE_MS {
+        v.push(h - 1);
+    }
+    if (h + 1) * HOUR_MS - ms < HOUR_EDGE_MS + 2_000 {
+        v.push(h + 1);
+    }
+    v
+}
+
+fn closer(a: Option<(i64, Value)>, b: Option<(i64, Value)>, ts: i64) -> Option<(i64, Value)> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if (x.0 - ts).abs() <= (y.0 - ts).abs() { x } else { y }),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Refreshes the fields a template row carries from another time: pool
+/// settings from the provider's nearest row of the pool, quote market fields
+/// and SOL/USD from rows near the trade's time.
+fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol_usd: Option<f64>) {
+    let Some(o) = row.as_object_mut() else {
+        return;
+    };
+    if let Some(p) = pool_row {
+        for k in POOL_FIELDS {
+            if let Some(v) = p.get(*k) {
+                o.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    let is_sol = o.get("quoteMint").and_then(Value::as_str) == Some(WSOL);
+    if !is_sol && let Some(q) = quote.and_then(Value::as_object) {
+        for (k, v) in q {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let num = |x: f64| serde_json::Number::from_f64(x).map(Value::Number);
+    let price = o.get("price").and_then(Value::as_f64);
+    let psol = if is_sol {
+        price
+    } else {
+        price
+            .zip(o.get("quotePriceSol").and_then(Value::as_f64))
+            .map(|(p, q)| p * q)
+    };
+    if let Some(ps) = psol.filter(|p| p.is_finite())
+        && let Some(v) = num(ps)
+    {
+        o.insert("priceSol".into(), v);
+        if let Some(u) = sol_usd
+            && let Some(v) = num(ps * u)
+        {
+            o.insert("priceUsd".into(), v);
+        }
+    }
+}
+
+/// Global (signature, poolId) of every patch row of the store.
+fn patched(dir: &Path) -> Result<HashSet<(String, String)>> {
+    let mut out = HashSet::new();
+    let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
+        return Ok(out);
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(name) = n.strip_suffix(".jsonl")
+            && hour_id(name).is_ok()
+        {
+            match read_patch(dir, name) {
+                Ok(Some((rows, _))) => out.extend(rows.iter().map(row_key)),
+                Ok(None) => {}
+                Err(e) => eprintln!(
+                    "{}",
+                    json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+                ),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the final rows of the found transactions over the archive hours
+/// of their blocks, each hour read once: rows the provider sent after all
+/// (in the hour of their block or its neighbour) or already in a patch are
+/// left out. Returns the rows by hour and the transactions done.
+fn build_found(
+    calls: &mut Calls,
+    arch: &mut Archives,
+    found: &[Found],
+    seen: &mut HashSet<(String, String)>,
+    notes: &mut Vec<Value>,
+) -> Result<(BTreeMap<i64, Vec<Value>>, BTreeSet<String>)> {
+    // Transactions and their pools (decoded once).
+    let mut txs: Vec<Option<(Value, Vec<(String, String)>)>> = Vec::with_capacity(found.len());
+    for f in found {
+        let tx = match &f.tx {
+            Some(t) => Some(t.clone()),
+            None => calls.transaction(&f.sig)?,
+        };
+        txs.push(match tx {
+            Some(tx) => match trade_pools(&tx, f.tx_index.unwrap_or(0)) {
+                Ok(p) => Some((tx, p)),
+                Err(e) => {
+                    notes.push(json!({"signature": f.sig, "skipped": format!("{e:#}")}));
+                    None
+                }
+            },
+            None => {
+                notes.push(json!({"signature": f.sig, "skipped": "transaction not found"}));
+                None
+            }
+        });
+    }
+    let mut wants: BTreeMap<i64, Want> = BTreeMap::new();
+    let mut by_hour: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (i, f) in found.iter().enumerate() {
+        let Some((_, pools)) = &txs[i] else { continue };
+        for h in hours_of(f) {
+            let w = wants.entry(h).or_default();
+            w.slots.insert(f.slot);
+            for (p, _) in pools {
+                w.pools.insert(p.clone());
+            }
+            for t in f.templates.values() {
+                if let Some(q) = t["quoteMint"].as_str().filter(|q| *q != WSOL) {
+                    w.quotes.insert(q.to_owned());
+                }
+            }
+            by_hour.entry(h).or_default().push(i);
+        }
+    }
+    let mut ev: Vec<Evidence> = (0..found.len()).map(|_| Evidence::default()).collect();
+    let mut published: Vec<bool> = vec![false; found.len()];
+    for (h, w) in wants {
+        let Some(a) = arch.load(h, &w)? else {
+            notes.push(json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}));
+            continue;
+        };
+        for &i in &by_hour[&h] {
+            let f = &found[i];
+            let Some((_, pools)) = &txs[i] else { continue };
+            if (f.block_time * 1000).div_euclid(HOUR_MS) == h {
+                published[i] = true;
+            }
+            let e = &mut ev[i];
+            let ts = f.block_time * 1000;
+            for (p, _) in pools {
+                if a.has(&f.sig, p, f.slot) {
+                    e.sent.insert(p.clone());
+                }
+                if let Some(r) = a.pool_row(p, ts, Some(&f.sig)) {
+                    let rt = r["timestamp"].as_i64().unwrap_or(0);
+                    let better = e
+                        .pool_rows
+                        .get(p)
+                        .is_none_or(|o| (o["timestamp"].as_i64().unwrap_or(0) - ts).abs() > (rt - ts).abs());
+                    if better {
+                        e.pool_rows.insert(p.clone(), r.clone());
+                    }
+                }
+            }
+            if e.exact_ts.is_none() {
+                e.exact_ts = a.timestamp(f.slot, f.tx_index, None);
+            }
+            let (b, u) = a.around(f.slot);
+            if b.is_some_and(|b| e.below.is_none_or(|o| o.0 < b.0)) {
+                e.below = b;
+            }
+            if u.is_some_and(|u| e.above.is_none_or(|o| o.0 > u.0)) {
+                e.above = u;
+            }
+            if let Some(q) = f
+                .templates
+                .values()
+                .find_map(|t| t["quoteMint"].as_str().filter(|q| *q != WSOL))
+            {
+                e.quote = closer(e.quote.take(), a.quote_fields(q, ts).cloned(), ts);
+            }
+            if let Some(&(t, u)) = a.sol_usd_at(ts)
+                && e.sol_usd.is_none_or(|o| (o.0 - ts).abs() > (t - ts).abs())
+            {
+                e.sol_usd = Some((t, u));
+            }
+        }
+    }
+    let mut out: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+    let mut done = BTreeSet::new();
+    for (i, f) in found.iter().enumerate() {
+        let Some((tx, _)) = &txs[i] else {
+            continue;
+        };
+        if !published[i] {
+            continue;
+        }
+        let e = &ev[i];
+        // The provider's time of the block: from its rows, else between the
+        // nearest blocks it sent (a block it never sent), else the chain's.
+        let ts = e.exact_ts.unwrap_or_else(|| match (e.below, e.above) {
+            (Some((s0, t0)), Some((s1, t1))) if s1 > s0 => {
+                t0 + ((t1 - t0) as f64 * (f.slot - s0) as f64 / (s1 - s0) as f64) as i64
+            }
+            _ => f.block_time * 1000,
+        });
+        let at = Placed {
+            slot: f.slot,
+            tx_index: f.tx_index,
+            timestamp_ms: ts,
+        };
+        let mut template = |pool: &str, _: &str| {
+            f.templates
+                .get(pool)
+                .or_else(|| e.pool_rows.get(pool))
+                .cloned()
+        };
+        let (rows, skipped) = match rows_from_tx(tx, &at, &mut template) {
+            Ok(r) => r,
+            Err(err) => {
+                notes.push(json!({"signature": f.sig, "skipped": format!("{err:#}")}));
+                continue;
+            }
+        };
+        for p in skipped {
+            if f.pool.as_ref().is_none_or(|q| *q == p) {
+                notes.push(json!({"signature": f.sig, "pool": p, "skipped": "no template row of the pool"}));
+            }
+        }
+        for mut r in rows {
+            let pool = r["poolId"].as_str().unwrap_or("").to_owned();
+            if f.pool.as_ref().is_some_and(|q| *q != pool) {
+                continue;
+            }
+            if e.sent.contains(&pool) {
+                notes.push(json!({"signature": f.sig, "pool": pool, "skipped": "already in the archive"}));
+                continue;
+            }
+            if !seen.insert((f.sig.clone(), pool.clone())) {
+                continue;
+            }
+            refresh(
+                &mut r,
+                e.pool_rows.get(&pool),
+                e.quote.as_ref().map(|q| &q.1),
+                e.sol_usd.map(|s| s.1),
+            );
+            out.entry(ts.div_euclid(HOUR_MS)).or_default().push(r);
+        }
+        done.insert(f.sig.clone());
+    }
+    Ok((out, done))
+}
+
+/// The work files of a run: what phase 1 found (`found` lines), the
+/// candidates finished (`done`) and the transactions turned into patch rows
+/// (`applied`), one JSON line each, appended durably.
+struct Journal {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl Journal {
+    fn open(path: std::path::PathBuf) -> Result<Journal> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        Ok(Journal { path, file })
+    }
+    fn lines(&self) -> Vec<Value> {
+        fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+    fn write(&mut self, lines: &[Value]) -> Result<()> {
+        let mut out = Vec::new();
+        for l in lines {
+            serde_json::to_writer(&mut out, l)?;
+            out.push(b'\n');
+        }
+        self.file.write_all(&out)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
+fn note(notes: &mut Vec<Value>, key: &str, mut n: Value) {
+    n["candidate"] = key.into();
+    eprintln!("{}", json!({"chain_backfill_note": n}));
+    notes.push(n);
+}
+
 /// `history2 chain-backfill OUT (--candidates FILE | --from-order HOURS)
-/// [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS]
-/// [--archive-files NAME=PATH,..] [--fixtures FILE]`, or
+/// [--dry-run] [--no-request] [--collect-only | --apply-only] [--work DIR]
+/// [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G]
+/// [--archive-files NAME=PATH,..] [--fixtures FILE] [--offline]`, or
 /// `history2 chain-backfill OUT --validate N --hours NAME [--every K]`.
+///
+/// Two phases. 1: each candidate's transactions are found on the chain and
+/// journaled (`WORK/found.jsonl`); a candidate that fails or is not
+/// finished is noted and tried again by the next run. 2: the transactions
+/// found are turned into rows over the archive hours of their blocks (each
+/// hour read once), merged into the patches, and each patched hour asked
+/// to be sealed again once, at the end.
 pub fn run(dir: &Path, a: &Args) -> Result<()> {
     let work = a
         .opt("--work")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| dir.join("tmp/chain-backfill"));
     fs::create_dir_all(&work)?;
+    let flag = |k: &str| a.0.iter().any(|x| x == k);
     let interval = Duration::from_millis(a.num("--rpc-interval-ms", 300)?);
     let fixtures: Vec<std::path::PathBuf> = a
         .opt("--fixtures")
         .map(|s| s.split(',').map(std::path::PathBuf::from).collect())
         .unwrap_or_default();
     let fixture_refs: Vec<&Path> = fixtures.iter().map(|p| p.as_path()).collect();
-    let live = if a.0.iter().any(|x| x == "--offline") {
+    let live = if flag("--offline") {
         None
     } else {
         Some(Rpc::from_env(interval)?)
     };
-    let mut calls = Calls::open(&fixture_refs, Some(&work.join("rpc.jsonl")), live)?;
+    let mut calls = Calls::open(&fixture_refs, Some(&work.join("rpc.jsonl")), Some(&work), live)?;
+    let cap_gb: f64 = a.num("--archive-cache-gb", 30.0)?;
     let mut arch = Archives {
+        store: dir,
         work: &work,
         local: local_archives(a),
-        downloaded: BTreeMap::new(),
-        hours: BTreeMap::new(),
+        cap: (cap_gb * (1u64 << 30) as f64) as u64,
+        unused: BTreeSet::new(),
     };
     if let Some(n) = a.opt("--validate") {
         let name = a.opt("--hours").context("--validate needs --hours NAME")?;
@@ -1595,132 +2198,370 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             a.num("--every", 997)?,
             a.opt("--dump").map(Path::new),
         )?;
+        arch.tidy(&BTreeSet::new());
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let mut cands = Vec::new();
-    if let Some(p) = a.opt("--candidates") {
-        for (i, l) in fs::read_to_string(p)?.lines().enumerate() {
-            if l.trim().is_empty() {
-                continue;
+    let dry = flag("--dry-run");
+    let mut journal = Journal::open(work.join("found.jsonl"))?;
+    let mut notes: Vec<Value> = Vec::new();
+    let mut summary = json!({});
+    if !flag("--apply-only") {
+        let mut cands = Vec::new();
+        if let Some(p) = a.opt("--candidates") {
+            for (i, l) in fs::read_to_string(p)?.lines().enumerate() {
+                if l.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(l)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|v| parse_candidate(&v))
+                {
+                    Ok(c) => cands.push(c),
+                    Err(e) => note(
+                        &mut notes,
+                        &format!("{p}:{}", i + 1),
+                        json!({"skipped": format!("bad candidate: {e:#}")}),
+                    ),
+                }
             }
-            let v: Value =
-                serde_json::from_str(l).with_context(|| format!("{p} line {}", i + 1))?;
-            cands.push(parse_candidate(&v)?);
         }
-    }
-    if let Some(h) = a.opt("--from-order") {
-        let names: Vec<&str> = h.split(',').filter(|s| !s.is_empty()).collect();
-        cands.extend(from_order(dir, &names)?);
-    }
-    ensure!(
-        a.opt("--candidates").is_some() || a.opt("--from-order").is_some(),
-        "chain-backfill needs --candidates FILE or --from-order HOURS"
-    );
-    let dry = a.0.iter().any(|x| x == "--dry-run");
-    let no_request = a.0.iter().any(|x| x == "--no-request");
-    let done_path = work.join("done.jsonl");
-    let done: HashSet<String> = fs::read_to_string(&done_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| v["key"].as_str().map(str::to_owned))
-        .collect();
-    let mut by_hour: BTreeMap<i64, Vec<Candidate>> = BTreeMap::new();
-    let mut skipped_done = 0;
-    for c in cands {
-        if !dry && done.contains(&c.key()) {
-            skipped_done += 1;
-            continue;
+        if let Some(h) = a.opt("--from-order") {
+            let names: Vec<&str> = h.split(',').filter(|s| !s.is_empty()).collect();
+            cands.extend(from_order(dir, &names)?);
         }
-        by_hour.entry(c.hour()).or_default().push(c);
-    }
-    let mut summary = json!({"candidates_done_before": skipped_done, "hours": []});
-    let store = Store::open(dir).ok();
-    for (hour, cs) in by_hour {
-        let slots: HashSet<u64> = cs
-            .iter()
-            .filter_map(|c| match c {
-                Candidate::Relanded { skipped_slot, .. } => Some(*skipped_slot),
-                _ => None,
-            })
+        ensure!(
+            a.opt("--candidates").is_some() || a.opt("--from-order").is_some(),
+            "chain-backfill needs --candidates FILE, --from-order HOURS or --apply-only"
+        );
+        let done: HashSet<String> = journal
+            .lines()
+            .into_iter()
+            .filter_map(|v| v["done"].as_str().map(str::to_owned))
             .collect();
-        let pools: HashSet<String> = cs
-            .iter()
-            .filter_map(|c| match c {
-                Candidate::Break { pool, .. } => Some(pool.clone()),
-                _ => None,
-            })
-            .collect();
-        // One read of the hour for all its candidates.
-        arch.load(hour, &slots, &pools)?
-            .with_context(|| format!("archive of {} not published", hour_name(hour * HOUR_MS)))?;
-        let mut per_hour: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-        let mut keys = Vec::new();
-        let mut notes = Vec::new();
-        for c in &cs {
-            let o = match c {
+        let before = cands.len();
+        cands.retain(|c| !done.contains(&c.key()));
+        // Relanded candidates without signatures: the phantom rows of their
+        // slots, from their hour's archive (each hour read once).
+        let mut phantoms: HashMap<(i64, u64), Vec<Value>> = HashMap::new();
+        let mut need: BTreeMap<i64, Want> = BTreeMap::new();
+        for c in &cands {
+            if let Candidate::Relanded {
+                hour,
+                skipped_slot,
+                signatures: None,
+            } = c
+            {
+                need.entry(*hour).or_default().slots.insert(*skipped_slot);
+            }
+        }
+        for (h, w) in need {
+            if let Some(a) = arch.load(h, &w)? {
+                for s in w.slots {
+                    phantoms.insert((h, s), a.at_slots.get(&s).cloned().unwrap_or_default());
+                }
+            }
+        }
+        // Ordered so that the store templates of one hour are read together.
+        cands.sort_by_key(|c| match c {
+            Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
+            Candidate::Relanded { hour, .. } => (*hour, String::new()),
+            Candidate::MissedBlock { hour, slot } => (hour.unwrap_or(0), slot.to_string()),
+        });
+        let mut templates = Templates::open(dir);
+        let max_pages: usize = a.num("--max-pages", 50)?;
+        let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
+        let t0 = Instant::now();
+        for (k, c) in cands.iter().enumerate() {
+            let key = c.key();
+            let r = match c {
                 Candidate::Relanded {
+                    hour,
                     skipped_slot,
                     signatures,
-                    ..
-                } => relanded(&mut calls, &mut arch, hour, *skipped_slot, signatures)?,
+                } => {
+                    let ph = phantoms.get(&(*hour, *skipped_slot)).cloned().unwrap_or_default();
+                    let sigs: Vec<String> = match signatures {
+                        Some(s) => s.clone(),
+                        None => {
+                            let mut seen = HashSet::new();
+                            ph.iter()
+                                .filter_map(|r| r["signature"].as_str().map(str::to_owned))
+                                .filter(|s| seen.insert(s.clone()))
+                                .collect()
+                        }
+                    };
+                    collect_relanded(&mut calls, &mut templates, &key, *hour, *skipped_slot, &sigs, &ph)
+                }
                 Candidate::Break {
+                    hour,
                     mint,
                     pool,
                     prev_slot,
                     next_slot,
-                    ..
-                } => broken(
-                    &mut calls, &mut arch, hour, mint, pool, *prev_slot, *next_slot,
-                )?,
-            };
-            for r in o.rows {
-                let t = r["timestamp"].as_i64().context("row timestamp")?;
-                per_hour.entry(t.div_euclid(HOUR_MS)).or_default().push(r);
-            }
-            notes.extend(o.notes.into_iter().map(|mut n| {
-                n["candidate"] = c.key().into();
-                n
-            }));
-            keys.push(c.key());
-        }
-        for (h, rows) in per_hour {
-            let name = hour_name(h * HOUR_MS);
-            let entry = if dry {
-                for r in &rows {
-                    println!("{}", json!({"would_add": name, "row": r}));
+                    prev_sig,
+                    next_sig,
+                    prev_ms,
+                } => collect_break(
+                    &mut calls,
+                    &mut templates,
+                    &key,
+                    *hour,
+                    mint,
+                    pool,
+                    (*prev_slot, *next_slot),
+                    (prev_sig, next_sig),
+                    *prev_ms,
+                    max_pages,
+                ),
+                Candidate::MissedBlock { slot, .. } => {
+                    collect_missed_block(&mut calls, &mut templates, &key, *slot)
                 }
-                json!({"hour": name, "rows": rows.len(), "dry_run": true})
-            } else {
-                let (added, sha) = merge_patch(dir, &name, &rows)?;
-                let stored = store.as_ref().is_some_and(|s| s.hours.contains_key(&h));
-                // Asked even when nothing was added now: a run cut between
-                // its patch and its request asks at the rerun.
-                let requested = stored && !no_request && request_reseal(dir, h, &sha)?;
-                json!({"hour": name, "rows": rows.len(), "added": added, "patch_sha256": sha,
-                    "reseal_requested": requested, "stored": stored})
             };
-            eprintln!("{}", json!({"chain_backfill_hour": entry}));
-            summary["hours"].as_array_mut().unwrap().push(entry);
-        }
-        for n in &notes {
-            eprintln!("{}", json!({"chain_backfill_note": n}));
-        }
-        if !dry {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&done_path)?;
-            for k in keys {
-                writeln!(f, "{}", json!({"key": k}))?;
+            match r {
+                Ok(o) => {
+                    for n in o.notes {
+                        note(&mut notes, &key, n);
+                    }
+                    found_n += o.found.len();
+                    let mut lines: Vec<Value> = o
+                        .found
+                        .iter()
+                        .map(|f| Ok(json!({"found": serde_json::to_value(f)?})))
+                        .collect::<Result<_>>()?;
+                    if o.complete {
+                        lines.push(json!({"done": key}));
+                    } else {
+                        incomplete += 1;
+                    }
+                    journal.write(&lines)?;
+                }
+                Err(e) => {
+                    failed += 1;
+                    note(&mut notes, &key, json!({"error": format!("{e:#}")}));
+                }
             }
-            f.sync_all()?;
+            if (k + 1) % 100 == 0 {
+                eprintln!(
+                    "{}",
+                    json!({"chain_backfill_progress": k + 1, "of": cands.len(), "found": found_n,
+                        "seconds": t0.elapsed().as_secs_f64(), "rpc": calls.stats()})
+                );
+            }
+        }
+        summary["candidates"] = json!({"given": before, "done_before": before - cands.len(),
+            "searched": cands.len(), "failed": failed, "incomplete": incomplete,
+            "transactions_found": found_n});
+    }
+    if flag("--collect-only") {
+        summary["rpc"] = calls.stats();
+        println!("{summary}");
+        return Ok(());
+    }
+    // Phase 2, under the patch lock (one writer of the patches at a time).
+    fs::create_dir_all(dir.join(PATCH_DIR))?;
+    let lock = File::create(dir.join(PATCH_DIR).join(".lock"))?;
+    lock.lock()?;
+    let lines = journal.lines();
+    let applied: HashSet<String> = lines
+        .iter()
+        .filter_map(|v| v["applied"].as_str().map(str::to_owned))
+        .collect();
+    let mut found: Vec<Found> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for v in &lines {
+        let Some(f) = v.get("found") else { continue };
+        let f: Found = serde_json::from_value(f.clone())?;
+        if applied.contains(&f.sig) {
+            continue;
+        }
+        // One transaction found by several candidates: one entry, all the
+        // pools any of them keeps, all their templates.
+        match index.get(&f.sig) {
+            Some(&i) => {
+                let g = &mut found[i];
+                if g.pool != f.pool {
+                    g.pool = None;
+                }
+                for (p, t) in f.templates {
+                    g.templates.entry(p).or_insert(t);
+                }
+                if g.tx.is_none() {
+                    g.tx = f.tx;
+                }
+            }
+            None => {
+                index.insert(f.sig.clone(), found.len());
+                found.push(f);
+            }
         }
     }
+    let mut seen = patched(dir)?;
+    let (rows, done) = build_found(&mut calls, &mut arch, &found, &mut seen, &mut notes)?;
+    let mut hours = Vec::new();
+    let mut sealed = BTreeSet::new();
+    let store = Store::open(dir).ok();
+    for (h, rows) in &rows {
+        let name = hour_name(h * HOUR_MS);
+        if dry {
+            for r in rows {
+                println!("{}", json!({"would_add": name, "row": r}));
+            }
+            hours.push(json!({"hour": name, "rows": rows.len(), "dry_run": true}));
+            continue;
+        }
+        let (added, refused, sha) = merge_patch(dir, &name, rows)?;
+        for r in refused {
+            note(&mut notes, &name, json!({"refused_row": r}));
+        }
+        sealed.insert(*h);
+        hours.push(json!({"hour": name, "rows": rows.len(), "added": added, "patch_sha256": sha,
+            "stored": store.as_ref().is_some_and(|s| s.hours.contains_key(h))}));
+    }
+    if !dry {
+        // Applied once their rows are in the patches (a crash before leaves
+        // them for the next run, which adds nothing twice).
+        journal.write(&done.iter().map(|s| json!({"applied": s})).collect::<Vec<_>>())?;
+        // One request per patched hour, at the end: every hour asked once,
+        // stored or not yet (the writer seals it once it is).
+        let mut asked = 0;
+        if !flag("--no-request") {
+            for h in &sealed {
+                if let Some((_, sha)) = read_patch(dir, &hour_name(h * HOUR_MS))? {
+                    asked += usize::from(request_reseal(dir, *h, &sha)?);
+                }
+            }
+        }
+        summary["reseal_requested"] = asked.into();
+    }
+    drop(lock);
+    arch.tidy(&sealed);
+    fs::write(
+        work.join("notes.jsonl"),
+        notes
+            .iter()
+            .map(|n| format!("{n}\n"))
+            .collect::<String>(),
+    )?;
+    summary["transactions_built"] = done.len().into();
+    summary["hours"] = hours.into();
+    summary["notes"] = notes.len().into();
     summary["rpc"] = calls.stats();
     println!("{summary}");
     Ok(())
+}
+
+// ---- census ----------------------------------------------------------------------
+
+/// `history2 chain-candidates --census gaps.csv [--summary summary.json]`:
+/// the census of breaks turned into candidates (JSON lines on stdout).
+/// `restart` and `isolated` breaks are `break` candidates (bounded by the
+/// two rows' signatures), `dropped_slot` ones `relanded` (the phantom row's
+/// signature), `missed_block` ones `missedBlock` (one per block, from the
+/// summary's `missed_blocks` when given). `sign_flip` (a provider row of the
+/// wrong direction, nothing missing) and `reorder` are left out.
+pub fn candidates(a: &Args) -> Result<()> {
+    let census = a.opt("--census").context("--census gaps.csv")?;
+    let text = fs::read_to_string(census)?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let n = census_candidates(&text, a.opt("--summary").map(fs::read_to_string).transpose()?.as_deref(), &mut |v| {
+        writeln!(out, "{v}")?;
+        Ok(())
+    })?;
+    out.flush()?;
+    eprintln!("{}", json!({"chain_candidates": n}));
+    Ok(())
+}
+
+fn iso_ms(s: &str) -> Option<i64> {
+    // 2026-11-01T00:07:37.809Z
+    let (d, t) = s.trim_end_matches('Z').split_once('T')?;
+    let mut dp = d.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (dp.next()??, dp.next()??, dp.next()??);
+    let mut tp = t.split(':');
+    let (hh, mm) = (tp.next()?.parse::<i64>().ok()?, tp.next()?.parse::<i64>().ok()?);
+    let sec: f64 = tp.next()?.parse().ok()?;
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + hh) * 60 + mm) * 60_000 + (sec * 1000.0).round() as i64)
+}
+
+fn census_candidates(
+    csv: &str,
+    summary: Option<&str>,
+    emit: &mut dyn FnMut(Value) -> Result<()>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut lines = csv.lines();
+    let head: Vec<&str> = lines.next().context("empty census")?.split(',').collect();
+    let col = |n: &str| head.iter().position(|h| *h == n).with_context(|| format!("census column {n}"));
+    let (c_mint, c_pool, c_class) = (col("mint")?, col("pool")?, col("class")?);
+    let (c_pt, c_ps, c_pg) = (col("prev_time")?, col("prev_slot")?, col("prev_sig")?);
+    let (c_nt, c_ns, c_ng) = (col("next_time")?, col("next_slot")?, col("next_sig")?);
+    let c_drop = col("dropped_slots")?;
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut missed: BTreeMap<u64, Option<i64>> = BTreeMap::new();
+    let mut relanded: BTreeMap<(i64, u64), BTreeSet<String>> = BTreeMap::new();
+    for l in lines {
+        let f: Vec<&str> = l.split(',').collect();
+        if f.len() < head.len() {
+            continue;
+        }
+        let hour = |t: &str| iso_ms(t).map(|ms| ms.div_euclid(HOUR_MS));
+        let class = f[c_class];
+        match class {
+            "restart" | "isolated" => {
+                let (Some(h), Ok(ps), Ok(ns)) = (hour(f[c_pt]), f[c_ps].parse::<u64>(), f[c_ns].parse::<u64>()) else {
+                    continue;
+                };
+                emit(json!({"kind": "break", "hour": hour_name(h * HOUR_MS), "mint": f[c_mint],
+                    "pool": f[c_pool], "prevSlot": ps, "nextSlot": ns, "prevSig": f[c_pg],
+                    "nextSig": f[c_ng], "prevMs": iso_ms(f[c_pt]), "class": class}))?;
+            }
+            "dropped_slot" => {
+                let dropped: BTreeSet<u64> =
+                    f[c_drop].split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                for (t, s, g) in [(c_pt, c_ps, c_pg), (c_nt, c_ns, c_ng)] {
+                    if let (Some(h), Ok(slot)) = (hour(f[t]), f[s].parse::<u64>())
+                        && dropped.contains(&slot)
+                    {
+                        relanded.entry((h, slot)).or_default().insert(f[g].to_owned());
+                    }
+                }
+            }
+            "missed_block" if summary.is_none() => {
+                for s in f[c_drop].split_whitespace().filter_map(|s| s.parse().ok()) {
+                    missed.entry(s).or_insert(None);
+                }
+            }
+            _ => {}
+        }
+        *counts.entry(class.to_owned()).or_default() += 1;
+    }
+    for ((h, slot), sigs) in relanded {
+        emit(json!({"kind": "relanded", "hour": hour_name(h * HOUR_MS), "skippedSlot": slot,
+            "signatures": sigs}))?;
+    }
+    if let Some(s) = summary {
+        let v: Value = serde_json::from_str(s)?;
+        for b in v["missed_blocks"].as_array().context("summary missed_blocks")? {
+            let slot = b["slot"].as_u64().context("missed block slot")?;
+            missed.insert(slot, b["time_utc"].as_str().and_then(iso_ms));
+        }
+    }
+    for (slot, ms) in missed {
+        let mut c = json!({"kind": "missedBlock", "slot": slot});
+        if let Some(ms) = ms {
+            c["hour"] = hour_name(ms.div_euclid(HOUR_MS) * HOUR_MS).into();
+        }
+        emit(c)?;
+    }
+    Ok(counts)
 }
 
 // ---- validation ------------------------------------------------------------------
@@ -1752,19 +2593,25 @@ fn validate(
     dump: Option<&Path>,
 ) -> Result<Value> {
     let mut dump = dump.map(File::create).transpose()?;
-    let (slots, pools) = (HashSet::new(), HashSet::new());
-    let want = Want {
-        slots: &slots,
-        pools: &pools,
+    let mut want = Want {
         sample_every: every,
         sample_max: n,
+        ..Default::default()
     };
-    let path = arch
-        .file(hour)?
+    // Read twice: the samples, then the rows of their pools and quotes.
+    let first = arch
+        .load(hour, &want)?
         .context("archive of the hour not published")?;
-    let h = load_archive(&path, hour, &want)?;
-    let samples = h.samples.clone();
-    arch.hours.insert(hour, h);
+    let samples = first.samples.clone();
+    drop(first);
+    for (r, _) in &samples {
+        want.pools.insert(r["poolId"].as_str().unwrap_or("").to_owned());
+        if let Some(q) = r["quoteMint"].as_str().filter(|q| *q != WSOL) {
+            want.quotes.insert(q.to_owned());
+        }
+    }
+    want.sample_every = 0;
+    let h = arch.load(hour, &want)?.context("archive of the hour")?;
     let mut fields: BTreeMap<String, (u64, Vec<Value>)> = BTreeMap::new();
     let (mut compared, mut exact, mut no_template, mut failed) = (0u64, 0u64, 0u64, Vec::new());
     for (actual, prev) in samples {
@@ -1780,7 +2627,7 @@ fn validate(
             };
             let slot = tx["slot"].as_u64().context("slot")?;
             let tx_index = calls.tx_index(slot, &sig)?;
-            let ts = arch.hours[&hour]
+            let ts = h
                 .timestamp(
                     slot,
                     tx_index,
@@ -1796,9 +2643,20 @@ fn validate(
                 tx_index,
                 timestamp_ms: ts,
             };
-            let mut template = |p: &str| (p == pool).then(|| prev.clone());
+            let mut template = |p: &str, _: &str| (p == pool).then(|| prev.clone());
             let (rows, _) = rows_from_tx(&tx, &at, &mut template)?;
-            Ok(rows.into_iter().find(|r| r["poolId"] == pool.as_str()))
+            let Some(mut row) = rows.into_iter().find(|r| r["poolId"] == pool.as_str()) else {
+                return Ok(None);
+            };
+            // As phase 2 does, the row itself left out.
+            let q = row["quoteMint"].as_str().unwrap_or("").to_owned();
+            refresh(
+                &mut row,
+                h.pool_row(&pool, ts, Some(&sig)),
+                h.quote_fields(&q, ts).map(|x| &x.1),
+                h.sol_usd_at(ts).map(|x| x.1),
+            );
+            Ok(Some(row))
         })();
         let built = match r {
             Ok(Some(b)) => b,
