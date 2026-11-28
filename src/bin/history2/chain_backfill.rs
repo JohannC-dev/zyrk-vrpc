@@ -436,7 +436,18 @@ impl Rpc {
         self.requests += 1;
         let mut r = self.agent.post(url).send_json(body)?;
         let code = r.status().as_u16();
-        ensure!(code == 200, "HTTP {code}");
+        // Overload and server errors pass; any other refusal (a bad key,
+        // a forbidden or malformed request) is not retried.
+        if code != 200 {
+            if code == 429 || code >= 500 {
+                bail!("HTTP {code}");
+            }
+            return Err(BadRequest(format!(
+                "HTTP {code} from {}",
+                token_history::order::finality::host_of(url)
+            ))
+            .into());
+        }
         let v: Value = r
             .body_mut()
             .with_config()
@@ -445,10 +456,14 @@ impl Rpc {
             .context("invalid or oversized answer")?;
         if let Some(e) = v.get("error") {
             let c = e["code"].as_i64().unwrap_or(0);
-            // Slot skipped (or not on this node): like a null answer, asked
-            // of every URL before it is believed.
-            if matches!(c, -32007 | -32009) {
+            // Slot skipped: like a null answer, asked of every URL before it
+            // is believed. Missing from the node's long-term storage: not a
+            // skip (the history is not there), asked elsewhere.
+            if c == -32007 {
                 return Ok(Value::Null);
+            }
+            if c == -32009 {
+                return Err(Unavailable(format!("RPC error {e}")).into());
             }
             if matches!(c, -32602..=-32600 | -32015) {
                 return Err(BadRequest(format!("RPC error {e}")).into());
@@ -466,7 +481,7 @@ impl Rpc {
         let started = Instant::now();
         let mut pause = Duration::from_secs(2);
         loop {
-            let mut nulls = 0;
+            let (mut nulls, mut unavailable) = (0, 0);
             for k in 0..self.urls.len() {
                 let i = (self.current + k) % self.urls.len();
                 let url = self.urls[i].clone();
@@ -484,6 +499,7 @@ impl Rpc {
                         return Ok(v);
                     }
                     Err(e) if e.downcast_ref::<BadRequest>().is_some() => return Err(e),
+                    Err(e) if e.downcast_ref::<Unavailable>().is_some() => unavailable += 1,
                     Err(e) => {
                         self.retries += 1;
                         eprintln!(
@@ -497,6 +513,11 @@ impl Rpc {
             if nulls == self.urls.len() {
                 return Ok(Value::Null);
             }
+            // No node has it, some say their history lacks it: the
+            // candidate fails (noted, tried again), never taken as skipped.
+            if nulls + unavailable == self.urls.len() {
+                bail!("{method}: missing in the long-term storage of every RPC");
+            }
             ensure!(
                 started.elapsed() < self.max_wait,
                 "no RPC answered {method} for {:?}",
@@ -507,6 +528,15 @@ impl Rpc {
         }
     }
 }
+
+#[derive(Debug)]
+struct Unavailable(String);
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
 
 #[derive(Debug)]
 struct BadRequest(String);
@@ -530,6 +560,9 @@ pub(super) struct Calls {
     /// Signatures of the last blocks read (`tx_index`).
     blocks: Vec<(u64, Vec<String>)>,
     pub hits: u64,
+    /// Whether the signature lists' `transactionIndex` matched the block's
+    /// own order (checked on the first one of a run).
+    pub index_trusted: Option<bool>,
 }
 
 impl Calls {
@@ -575,6 +608,7 @@ impl Calls {
             disk: disk.map(Path::to_path_buf),
             blocks: Vec::new(),
             hits: 0,
+            index_trusted: None,
         })
     }
 
@@ -1888,8 +1922,21 @@ fn collect_break(
             continue;
         }
         let tx_index = match s["transactionIndex"].as_u64() {
-            Some(i) => Some(i as u32),
-            None => calls.tx_index(slot, &sig)?,
+            // Checked once a run against the block's own list.
+            Some(i) if calls.index_trusted != Some(false) => {
+                if calls.index_trusted.is_none() {
+                    let b = calls.tx_index(slot, &sig)?;
+                    calls.index_trusted = Some(b == Some(i as u32));
+                    if b != Some(i as u32) {
+                        out.notes.push(json!({"signature": sig, "note": format!(
+                            "transactionIndex {i} of the signature list is not the block's {b:?}: block lists used")}));
+                    }
+                    b
+                } else {
+                    Some(i as u32)
+                }
+            }
+            _ => calls.tx_index(slot, &sig)?,
         };
         let block_time = s["blockTime"]
             .as_i64()
@@ -2380,7 +2427,11 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     fs::create_dir_all(&work)?;
     check_owner(dir)?;
     let flag = |k: &str| a.0.iter().any(|x| x == k);
-    let interval = Duration::from_millis(a.num("--rpc-interval-ms", 300)?);
+    // 120 ms suits a keyed RPC of 10 requests/s (Helius free); the public
+    // ones alone, 300 ms (40 requests per 10 s and method).
+    let keyed = std::env::var("CHAIN_RPC_URLS").is_ok_and(|v| !v.trim().is_empty());
+    let interval =
+        Duration::from_millis(a.num("--rpc-interval-ms", if keyed { 120 } else { 300 })?);
     let fixtures: Vec<std::path::PathBuf> = a
         .opt("--fixtures")
         .map(|s| s.split(',').map(std::path::PathBuf::from).collect())
@@ -3807,6 +3858,61 @@ mod tests {
         assert!(j.contains("\"found\"") && !j.contains("\"applied\""), "{j}");
         let notes = fs::read_to_string(d.join(WORK_DIR).join("notes.jsonl"))?;
         assert!(notes.contains("no template") && notes.contains("\"run\""));
+        Ok(())
+    }
+
+    /// A local RPC answering every request with `status` and `body`.
+    fn server(status: u16, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut buf = [0u8; 65536];
+                let _ = c.read(&mut buf);
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn rpc_errors_retry_only_what_can_pass() -> Result<()> {
+        let ok = server(200, r#"{"jsonrpc":"2.0","id":1,"result":42}"#);
+        let busy = server(429, "{}");
+        let denied = server(401, "{}");
+        let skipped = server(
+            200,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32007,"message":"skipped"}}"#,
+        );
+        let missing = server(
+            200,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"missing in long-term storage"}}"#,
+        );
+        let ms = Duration::from_millis(1);
+        // Overloaded: the next URL answers.
+        let mut r = Rpc::new(vec![busy.clone(), ok.clone()], ms)?;
+        assert_eq!(r.call("getSlot", &json!([]), false)?, json!(42));
+        // A refusal is not retried for minutes: it fails at once.
+        let mut r = Rpc::new(vec![denied, ok], ms)?;
+        let t = Instant::now();
+        assert!(
+            r.call("getSlot", &json!([]), false)
+                .unwrap_err()
+                .to_string()
+                .contains("401")
+        );
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Skipped everywhere: none; missing somewhere: an error.
+        let mut r = Rpc::new(vec![skipped.clone(), skipped.clone()], ms)?;
+        assert!(r.call("getBlock", &json!([1]), true)?.is_null());
+        let mut r = Rpc::new(vec![skipped, missing], ms)?;
+        assert!(r.call("getBlock", &json!([1]), true).is_err());
         Ok(())
     }
 
