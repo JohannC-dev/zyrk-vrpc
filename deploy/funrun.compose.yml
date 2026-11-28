@@ -170,6 +170,10 @@ services:
         source: funrun-data
         target: /data/funrun
       # THP2 store of token-api, read-only (thp2-live stays the only writer).
+      # Its index is in WAL mode; funrun and its sandboxes read it without
+      # writing its -shm (SQLite's read-only -shm mode,
+      # index_file::allow_readonly_shm): no writable index/ mount here, on
+      # purpose (sandboxes run untrusted code).
       - type: volume
         source: thp2-data
         target: /thp2

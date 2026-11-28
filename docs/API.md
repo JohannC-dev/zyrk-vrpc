@@ -97,8 +97,8 @@ ni sur pump.fun, ni sur PumpSwap, ni sur Meteora DBC / DAMM v2 n'a aucune opéra
   pages lues à l'avance en parallèle (un lot pendant que le précédent est
   traité). `429 query_work_limit` au-delà de 5 s de travail du serveur, sans
   compter l'attente de ces lectures anticipées (bornées à 1 Gio par requête),
-  ou de 6 s en tout (l'index est en `journal_mode=DELETE` : une lecture
-  longue retarde le commit du collecteur) : la même fenêtre répond à froid
+  ou de 6 s en tout (l'index est en WAL : une lecture longue ne retarde
+  plus le commit du collecteur, mais empêche de vider le WAL) : la même fenêtre répond à froid
   comme à chaud. Mesuré
   (disque simulé à 0,7 ms par lecture, données de 2,2 fois la production par
   jour) : 1 h ≈ 1 s, une journée ≈ 3–4 s à froid.

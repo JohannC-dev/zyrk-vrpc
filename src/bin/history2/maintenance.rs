@@ -1915,9 +1915,11 @@ fn du(path: &Path) -> u64 {
 /// `history2 drop-wallet-tables OUT [--force]`: replaces `index.sqlite` by a
 /// compact copy without the index version 0 wallet tables (`wallet_trades`,
 /// `wallet_trades_hours`, `wallet_trades_wallets`, `wallet_days`), which
-/// `wallets.t2` replaces. The copy is written next to the index under a read
-/// transaction (readers are not blocked), then renamed over it: readers that
-/// open the index afterwards see the copy. The collector must be stopped (its
+/// `wallets.t2` replaces. The copy is written in `index/` under a read
+/// transaction (readers are not blocked), then published as a new
+/// generation of the index (`token_history::index_file::publish`; a store
+/// of the old layout: written next to the index, renamed over it): readers
+/// that open the index afterwards see the copy. The collector must be stopped (its
 /// locks are taken), and every stored hour must have its current wallet file
 /// unless `--force`.
 pub fn drop_wallet_tables(dir: &Path, a: &Args) -> Result<()> {
@@ -1989,7 +1991,15 @@ pub fn drop_wallet_tables_with(
             &missing[..missing.len().min(10)]
         );
     }
+    use token_history::index_file;
     let path = dir.join("index.sqlite");
+    // WAL layout (`index/`): the copy is made in `index/` and published as a
+    // new generation, with its own `-wal` and `-shm`; the old file keeps its
+    // own for the readers still on it (`index_file::publish`). Its WAL, if
+    // any (left by readers open at the collector's stop), is read through
+    // SQLite: the copy has every commit. Old layout: copied next to the
+    // index, renamed over it, as before.
+    let split = index_file::is_split(dir);
     // A journal next to the index is a write the collector did not finish:
     // the index must be recovered (by opening it read-write) before it is
     // copied, and no journal may be lying there once the copy replaces it.
@@ -1999,11 +2009,21 @@ pub fn drop_wallet_tables_with(
         "{} exists: start the collector once to recover the index, then stop it",
         journal.display()
     );
-    let copy = dir.join("index.sqlite.compact");
-    let copy_journal = dir.join("index.sqlite.compact-journal");
+    let copy = if split {
+        index_file::temp_path(dir, "compact")?
+    } else {
+        dir.join("index.sqlite.compact")
+    };
+    let copy_journal = {
+        let mut s = copy.as_os_str().to_owned();
+        s.push("-journal");
+        std::path::PathBuf::from(s)
+    };
     let cleanup = || {
         let _ = fs::remove_file(&copy);
         let _ = fs::remove_file(&copy_journal);
+        let _ = fs::remove_file(index_file::wal_path(&copy));
+        let _ = fs::remove_file(index_file::shm_path(&copy));
     };
     cleanup();
     let result = (|| -> Result<Value> {
@@ -2091,7 +2111,11 @@ pub fn drop_wallet_tables_with(
             "{} appeared during the copy",
             journal.display()
         );
-        token_history::thp2::rename_durable(&copy, &path)?;
+        if split {
+            index_file::publish(dir, &copy)?;
+        } else {
+            token_history::thp2::rename_durable(&copy, &path)?;
+        }
         let after = fs::metadata(&path)?.len();
         Ok(
             json!({"dropped_tables": dropped, "kept_tables": tables, "bytes_before": before,

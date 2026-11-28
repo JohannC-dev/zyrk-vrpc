@@ -1,6 +1,12 @@
 # Ressource Coolify « Docker Compose » (Contabo) : collecteur THP2 + token-api.
 # Tout tourne en conteneurs. Même image, même volume nommé : thp2-live est le
 # seul écrivain (verrou live/run.lock), token-api le lit en lecture seule.
+# Index en WAL (index.sqlite -> index/index-<génération>.sqlite) : les
+# lecteurs écrivent le -shm de l'index. Chaque service qui lit l'index (tous
+# sauf thp2-quotes) monte donc le seul sous-dossier thp2/index en écriture,
+# par-dessus le magasin en lecture seule (subpath, comme thp2/order) ;
+# thp2-live le crée à son démarrage. Sans ce montage, un lecteur échoue au
+# démarrage (« must be writable ») au lieu de lire.
 # Gateway et dashboard sont des ressources séparées (redéployer Phoenix ne
 # redémarre jamais la collecte). Le tag est la variable RUST_SHA, mise à jour
 # par la CI (scripts/coolify-deploy.sh) via l'API Coolify.
@@ -41,6 +47,11 @@ services:
         target: /data/thp2/order
         volume:
           subpath: thp2/order
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
     read_only: true
     mem_limit: 1g
     cpus: 1.0
@@ -68,6 +79,11 @@ services:
         target: /data/thp2/derived
         volume:
           subpath: thp2/derived
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
     read_only: true
     mem_limit: 768m
     cpus: 1.0
@@ -93,6 +109,11 @@ services:
         target: /data/thp2/derived
         volume:
           subpath: thp2/derived
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
     read_only: true
     mem_limit: 2g
     cpus: 1.0
@@ -149,6 +170,11 @@ services:
         target: /data/thp2/burns
         volume:
           subpath: thp2/burns
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
     read_only: true
     mem_limit: 256m
     cpus: 0.5
@@ -173,6 +199,11 @@ services:
         source: thp2-data
         target: /data
         read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
       # Créé vide au premier démarrage, propriétaire `app` (le dossier de
       # l'image, voir Dockerfile).
       - type: volume

@@ -24,6 +24,8 @@ fn main() {
             .max(10),
     );
     let (thp2, out) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]));
+    // In funrun's container: the store read-only, the index's -shm not ours.
+    history_columns::allow_readonly_index_shm();
     let mut p = match Publisher::new(&thp2, &out) {
         Ok(p) => p,
         Err(e) => {

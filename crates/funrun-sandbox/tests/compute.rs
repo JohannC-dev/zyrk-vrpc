@@ -384,6 +384,46 @@ fn the_isolated_binary_runs_compute() {
     fake.shutdown();
 }
 
+/// The same over an index in WAL mode (`index/`), the collector's
+/// connection open and committing meanwhile: Landlock forbids writing the
+/// `-shm`, the sandbox reads in SQLite's read-only `-shm` mode.
+#[test]
+fn the_isolated_binary_reads_a_wal_index() {
+    use token_history::index_file;
+    let (built, index) = store();
+    let dir = built.dir.path();
+    index_file::migrate(dir).unwrap().unwrap();
+    let collector = index_file::open_write(dir).unwrap();
+    collector
+        .execute("INSERT INTO gaps VALUES(1, 2, 'x')", [])
+        .unwrap();
+    let real = index_file::real_path(dir).unwrap();
+    assert!(index_file::shm_path(&real).exists() && index_file::wal_path(&real).exists());
+    let probe = std::process::Command::new(env!("CARGO_BIN_EXE_funrun-sandbox"))
+        .args(["--probe", "--history-dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    if !probe.status.success() {
+        eprintln!("SKIP: no isolation here");
+        return;
+    }
+    let mut fake = Fake::process(&[
+        "--workers",
+        "2",
+        "--history-dir",
+        dir.to_str().unwrap(),
+        "--live-index",
+        index.path().to_str().unwrap(),
+    ]);
+    fake.load("p", &bundle()).unwrap();
+    check_both(&mut fake, H0 * H, (H0 + 2) * H + 50 * 60_000);
+    collector
+        .execute("INSERT INTO gaps VALUES(3, 4, 'y')", [])
+        .unwrap();
+    check_both(&mut fake, H0 * H, (H0 + 2) * H + 50 * 60_000);
+    fake.shutdown();
+}
+
 /// A reader whose compute calls wait `wait` first (a long computation of
 /// another execution, without spending the test's CPU).
 struct SlowCompute {

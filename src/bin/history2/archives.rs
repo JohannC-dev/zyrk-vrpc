@@ -410,7 +410,11 @@ mod tests {
         let (db, dict, mut persisted) = open_rw(dir.path())?;
         db.busy_timeout(Duration::from_millis(5))?;
         let mut prepared = fixture(dir.path(), 499_992, &dict)?;
+        // A long reader does not make the commit fail (WAL); another
+        // writer's transaction does.
         let reader = Store::snapshot(dir.path())?;
+        let writer = Connection::open(dir.path().join("index.sqlite"))?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
         let error = prepared
             .publish(dir.path(), &db, &dict, &mut persisted)
             .unwrap_err();
@@ -427,8 +431,9 @@ mod tests {
                 .join(&prepared.result.name)
                 .exists()
         );
-        drop(reader);
+        drop(writer);
         prepared.publish(dir.path(), &db, &dict, &mut persisted)?;
+        drop(reader);
         assert!(hour_present(&db, 499_992)?);
         assert!(persisted > 0);
         assert_eq!(

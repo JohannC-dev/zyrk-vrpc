@@ -431,6 +431,10 @@ async fn main() {
         );
     }
     let thp2_dir = PathBuf::from(var("FUNRUN_THP2_DIR", "/data/thp2"));
+    // The store is mounted read-only and this process (uid 0 without
+    // CAP_DAC_OVERRIDE) cannot write the index's -shm (owned by the
+    // collector): SQLite's read-only -shm mode, as the sandboxes.
+    history_columns::allow_readonly_index_shm();
     let mut sandbox_env = vec![(
         "FUNRUN_THP2_DIR".to_string(),
         thp2_dir.to_string_lossy().into_owned(),

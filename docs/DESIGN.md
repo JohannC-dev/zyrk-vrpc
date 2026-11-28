@@ -217,7 +217,10 @@ hours/<YYYY-MM-DD-HH>/
                               + copie des wallets actifs (P2a) + révision de l'heure
   sigs.bin                    2 h (inchangé)
   order.t2                    ordre on-chain des lignes (history2 order-hours, ORDER.md)
-index.sqlite                  hours (+ blocks_file), blocks, keys, gaps, meta,
+index.sqlite                  lien symbolique vers index/index-<génération>.sqlite
+index/                        l'index (WAL) avec son -wal et son -shm : seul
+                              dossier que les lecteurs écrivent (le -shm)
+                              hours (+ blocks_file), blocks, keys, gaps, meta,
                               token_days : une ligne par (token, jour, heure)
 ```
 
@@ -288,10 +291,13 @@ lors d'un trou comblé (`merge_hour_curves`) n'existe plus. Une réparation
 supprime les lignes de l'heure ; la découpe par minute ne reste que pour une
 ligne `hod = -1`.
 
-**Écriture sans bloquer les lecteurs.** En journal `DELETE`, un lecteur attend
-pendant un commit, dont la durée est surtout le fsync des pages modifiées
-(une page par ligne de token, les lignes étant rangées par token). Mesures :
-§ 9 de WALLET_READ_COST.md. `append_hour` écrit donc par petites transactions :
+**Écriture sans bloquer les lecteurs.** L'index est en WAL
+(`src/index_file.rs`) : un lecteur garde son instantané pendant un commit du
+collecteur, et le commit n'attend aucun lecteur (en journal `DELETE`, avant,
+le scellement attendait la fin du plus long instantané, puis le verrou
+PENDING bloquait tout nouveau lecteur jusqu'à 60 s : 503
+`history_unavailable` à chaque heure). Les écrivains s'attendent encore
+entre eux. `append_hour` écrit toujours par petites transactions :
 1. les nouvelles clés du dictionnaire (après `addrs.bin`) ;
 2. les lignes `token_days` de l'heure, par 500 (`TOKEN_ROWS_PER_COMMIT`),
    invisibles tant que l'heure n'est pas publiée : les lecteurs ignorent une
@@ -363,10 +369,35 @@ l'est après le renommage ; un scellement synchronise le dossier de l'heure et
 `hours/` avant le commit de l'index. Un fichier n'est supprimé qu'après le
 commit qui ne le désigne plus.
 
+**Index en WAL, générations.** `index.sqlite` est un lien symbolique vers
+`index/index-<génération>.sqlite`, en `journal_mode=WAL`, `synchronous=FULL`
+(chaque commit synchronise le WAL : une heure publiée survit à une coupure de
+courant), `journal_size_limit` 64 Mio. Les conteneurs montent le magasin en
+lecture seule et le seul sous-dossier `index/` en écriture : un lecteur en
+lecture seule (`SQLITE_OPEN_READ_ONLY`) y écrit le `-shm` (ses marques de
+lecture) ; s'il ne peut pas, il échoue à l'ouverture (« must be writable »)
+au lieu de lire dans le mode de repli de SQLite. Exception voulue : funrun et
+ses bacs à sable (qui exécutent du code non fiable) lisent dans le mode
+`-shm` en lecture seule de SQLite (`allow_readonly_shm`), sans rien écrire.
+Après chaque passe du materializer et chaque heure d'archive publiée :
+checkpoint `PASSIVE`, puis `TRUNCATE` si plus aucun lecteur ne lit le WAL ;
+la taille du WAL est journalisée (`index_wal`), avec un avertissement au-delà
+d'1 Gio. Remplacer l'index (migration, `drop-wallet-tables`) crée une
+nouvelle génération (un autre fichier, son propre `-wal`/`-shm`) puis
+renomme le lien : jamais un `-wal` laissé à côté d'un fichier qui n'est pas
+le sien. Les anciennes générations sont supprimées 10 min après le changement
+de lien. Un magasin de l'ancienne disposition (`index.sqlite` fichier,
+journal `DELETE`) est lu comme avant ; `history2 live` le copie dans
+`index/` au démarrage (copie octet par octet sous verrou de lecture, puis
+lien), sauf si `upgrade-hours`/`recurve-hours` tourne ou si l'espace manque
+(réessayé au démarrage suivant).
+
 **Retrait des anciennes tables.** `history2 drop-wallet-tables OUT` copie
 l'index sans les tables de la version 0, sous une transaction de lecture, dans
-`index.sqlite.compact`, vérifie les comptes de lignes et `quick_check`, puis
-renomme la copie sur `index.sqlite` (renommage durable). Les lecteurs ne sont
+`index/compact.tmp.sqlite` (`index.sqlite.compact` dans l'ancienne
+disposition), vérifie les comptes de lignes et `quick_check`, puis la publie
+comme nouvelle génération (l'ancienne disposition : renommage sur
+`index.sqlite`). Les lecteurs ne sont
 pas bloqués. Ceux qui ouvrent l'index ensuite voient la copie ; le pool de
 connexions de `history_columns` abandonne une connexion dont l'inode a changé.
 La commande refuse de tourner si le collecteur tient ses verrous, si une heure
@@ -424,7 +455,8 @@ Les limites fonctionnelles sont explicites dans [API.md](API.md) et
    complets pour les signaux.
 5. Aucun débit ni objectif de latence n’est validé sur Contabo. Les requêtes
    parcourant trop de blocs répondent `429 query_work_limit`. Les instantanés
-   SQLite DELETE peuvent retarder les commits du collecteur jusqu’à leur fin.
+   SQLite (WAL) ne retardent plus les commits du collecteur, mais un
+   instantané long empêche le checkpoint de vider le WAL jusqu’à sa fin.
 6. La compatibilité de déploiement requiert Rust et Phoenix du contrat 2. Les
    anciens clients doivent accepter les signatures nulles, le nouvel ordre,
    les nouveaux curseurs et les limites de cumul. Pas de façade prétendant

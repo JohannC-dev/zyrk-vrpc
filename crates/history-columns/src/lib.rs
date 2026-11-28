@@ -189,6 +189,13 @@ pub use flat::{
 /// under seccomp).
 #[doc(hidden)]
 pub use token_history::read_queue;
+/// Lets this process read the store's index (WAL mode) without writing its
+/// `-shm`: funrun's orchestrator and sandboxes, which must write nothing in
+/// the store ([`token_history::index_file::allow_readonly_shm`]). Call
+/// before the first [`ColumnsReader::open`].
+pub fn allow_readonly_index_shm() {
+    token_history::index_file::allow_readonly_shm();
+}
 
 pub const HOUR: i64 = 3_600_000;
 
@@ -308,7 +315,9 @@ struct Conn {
     located: bool,
     /// `index.sqlite` (the file of `store.db`), read to prefetch index pages
     /// ([`ReadOptions::index_prefetch`]).
-    index: Option<std::fs::File>,
+    /// A shared descriptor, never closed while in use
+    /// ([`token_history::index_file::handle`]).
+    index: Option<std::sync::Arc<std::fs::File>>,
     /// Root page and page size of table `blocks`, as of the plan's version.
     tree: Option<sealed::Tree>,
     /// What the last plan read of the index for its window, reused by the
@@ -674,12 +683,8 @@ impl ColumnsReader {
         #[cfg(feature = "profile")]
         store.db.trace(Some(profile::sql));
         // The same file as the connection's (the index can be replaced by a rename).
-        let index = std::fs::File::open(self.dir.join("index.sqlite"))
-            .ok()
-            .filter(|f| {
-                use std::os::unix::fs::MetadataExt;
-                f.metadata().is_ok_and(|m| m.ino() == store.index_ino)
-            });
+        let index =
+            token_history::index_file::handle(&self.dir.join("index.sqlite"), store.index_ino);
         Ok(Conn {
             store,
             version: None,
@@ -1124,7 +1129,7 @@ impl ColumnsReader {
         if !c.located {
             c.located = true;
             if let Some(w) = c.window.as_mut() {
-                let tree = c.index.as_ref().zip(c.tree.as_ref());
+                let tree = c.index.as_deref().zip(c.tree.as_ref());
                 if !w.locate(&c.store.db, tree)? {
                     // A commit since the plan: hours planned one by one.
                     c.window = None;

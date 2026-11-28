@@ -288,6 +288,18 @@ fn allow_list(arch: TargetArch) -> io::Result<SeccompFilter> {
         libc::SYS_fstat,
         libc::SYS_newfstatat,
         libc::SYS_statx,
+        // The store's index in WAL mode (`token_history::index_file`):
+        // `index.sqlite` is a symlink to its current file in `index/`,
+        // which SQLite resolves, and SQLite checks whether its `-wal`
+        // exists before opening it read-only (`access`). Metadata only, as
+        // `newfstatat`; Landlock still limits `openat`.
+        libc::SYS_readlinkat,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_readlink,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_access,
         libc::SYS_lseek,
         libc::SYS_getdents64,
         libc::SYS_fcntl,
