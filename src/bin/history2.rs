@@ -1752,32 +1752,6 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_archive(
-    dir: &Path,
-    db: &Connection,
-    dict: &Dict,
-    persisted: &mut usize,
-    hour: i64,
-    key: &str,
-    size: u64,
-    o: &Opts,
-) -> Result<Option<String>> {
-    let t0 = Instant::now();
-    let r = fetch_archive_hour(dir, dir, hour, key, size, o, dict)?;
-    let (name, rows) = (r.name.clone(), r.rows);
-    let patch = r.chain_patch.clone();
-    let t1 = Instant::now();
-    append_hour(dir, db, dict, persisted, &r)?;
-    eprintln!(
-        "{}",
-        json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64(),
-        "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
-        "index_seconds": t1.elapsed().as_secs_f64()})
-    );
-    Ok(patch)
-}
-
 /// Downloads and seals one archive hour (files only; the index is untouched),
 /// with the chain patch of the hour in store `patch_dir` if any.
 /// Safe to run in parallel: the dictionary is shared.
@@ -2492,14 +2466,35 @@ fn writer_pass(
                 json!({"chain_patch_refused": name, "error": format!("{e:#}")})
             );
         }
-        let Some((key, size)) = archive_entry(h)? else {
+        if archive_entry(h)?.is_none() {
             continue;
-        };
+        }
+        // Staged: the new seal is prepared beside the stored hour, which
+        // is removed only to swap them (seconds, not the minutes of a
+        // download and seal).
+        let t0 = Instant::now();
+        let mut prepared = live_archives::Prepared::fetch(dir, h, o, dict)?;
         if hour_present(db, h)? {
             remove_hours(dir, std::slice::from_ref(&name))?;
         }
-        let patch = import_archive(dir, db, dict, persisted, h, &key, size, o)?;
-        record_archive_coverage(dir, db, h, patch.as_deref())?;
+        loop {
+            match prepared.publish(dir, db, dict, persisted) {
+                Err(e) if live_archives::is_busy(&e) => {
+                    eprintln!(
+                        "{}",
+                        json!({"repair_retry": name, "error": format!("{e:#}")})
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                other => break other?,
+            }
+        }
+        record_archive_coverage(dir, db, h, prepared.result.chain_patch.as_deref())?;
+        eprintln!(
+            "{}",
+            json!({"archive_imported": name, "rows": prepared.result.rows,
+                "seconds": t0.elapsed().as_secs_f64()})
+        );
         eprintln!("{}", json!({"repaired_from_archive": name}));
         break;
     }
