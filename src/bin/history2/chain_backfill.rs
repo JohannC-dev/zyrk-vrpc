@@ -1504,6 +1504,10 @@ pub(super) enum Candidate {
         prev_sig: String,
         next_sig: String,
         prev_ms: Option<i64>,
+        /// The pool's token reserve change the missing trades make (the
+        /// census's `reserve_diff`): the search stops once the trades found
+        /// add up to it.
+        reserve_diff: Option<f64>,
     },
     /// A block the provider never sent: all its Pump trades.
     MissedBlock { hour: Option<i64>, slot: u64 },
@@ -1577,6 +1581,7 @@ pub(super) fn parse_candidate(v: &Value) -> Result<Candidate> {
                 prev_sig,
                 next_sig,
                 prev_ms: v["prevMs"].as_i64(),
+                reserve_diff: v["reserveDiff"].as_f64(),
             }
         }
         Some("missedBlock") => Candidate::MissedBlock {
@@ -1769,7 +1774,7 @@ fn collect_break(
     pool: &str,
     (prev_slot, next_slot): (u64, u64),
     (prev_sig, next_sig): (&str, &str),
-    prev_ms: Option<i64>,
+    (prev_ms, reserve_diff): (Option<i64>, Option<f64>),
     max_pages: usize,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
@@ -1812,7 +1817,10 @@ fn collect_break(
         out.notes
             .push(json!({"pool": pool, "note": "no row of the pool in the store: template from the archive"}));
     }
-    for s in found {
+    // Oldest first; only transactions with a trade on the pool are kept
+    // (bots touch pool accounts without trading on them).
+    let mut moved = 0f64;
+    for s in found.into_iter().rev() {
         let sig = s["signature"].as_str().unwrap_or("").to_owned();
         let slot = s["slot"].as_u64().context("slot")?;
         let Some(tx) = calls.transaction(&sig)? else {
@@ -1820,6 +1828,17 @@ fn collect_break(
                 .push(json!({"signature": sig, "skipped": "not found"}));
             continue;
         };
+        let trades = match pool_token_moves(&tx, pool) {
+            Ok(t) => t,
+            Err(e) => {
+                out.notes
+                    .push(json!({"signature": sig, "skipped": format!("{e:#}")}));
+                continue;
+            }
+        };
+        if trades.is_empty() {
+            continue;
+        }
         let tx_index = match s["transactionIndex"].as_u64() {
             Some(i) => Some(i as u32),
             None => calls.tx_index(slot, &sig)?,
@@ -1838,8 +1857,36 @@ fn collect_break(
             templates: template.clone(),
             tx: None,
         });
+        moved += trades.iter().sum::<f64>();
+        if let Some(rd) = reserve_diff
+            && (moved.abs() - rd.abs()).abs() <= (rd.abs() * 1e-9).max(1e-6)
+        {
+            out.notes.push(json!({"pool": pool, "note": "trades found add up to the reserve change: search stopped"}));
+            break;
+        }
     }
     out.complete = true;
+    Ok(out)
+}
+
+/// Token amount each trade on `pool` of `tx` moved into the pool (UI units;
+/// a buy takes tokens out: negative).
+fn pool_token_moves(tx: &Value, pool: &str) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for d in token_history::decode::trade_events(tx, 0, &pump_decode::Decoder::new())? {
+        let i = &d.trade.instrument;
+        if i.pool != pool {
+            continue;
+        }
+        let inverted = d.event.name != "TradeEvent" && i.mint == WSOL && i.quote != WSOL;
+        let (raw, dec, buy) = if inverted {
+            (d.trade.quote_raw, i.quote_decimals, !d.trade.buy)
+        } else {
+            (d.trade.base_raw, i.base_decimals, d.trade.buy)
+        };
+        let ui = raw as f64 / 10f64.powi(i32::from(dec));
+        out.push(if buy { -ui } else { ui });
+    }
     Ok(out)
 }
 
@@ -2397,6 +2444,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
                     prev_sig,
                     next_sig,
                     prev_ms,
+                    reserve_diff,
                 } => collect_break(
                     &mut calls,
                     &mut templates,
@@ -2406,7 +2454,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
                     pool,
                     (*prev_slot, *next_slot),
                     (prev_sig, next_sig),
-                    *prev_ms,
+                    (*prev_ms, *reserve_diff),
                     max_pages,
                 ),
                 Candidate::MissedBlock { slot, .. } => {
@@ -2628,6 +2676,7 @@ fn census_candidates(
     let (c_pt, c_ps, c_pg) = (col("prev_time")?, col("prev_slot")?, col("prev_sig")?);
     let (c_nt, c_ns, c_ng) = (col("next_time")?, col("next_slot")?, col("next_sig")?);
     let c_drop = col("dropped_slots")?;
+    let c_rd = col("reserve_diff").ok();
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut missed: BTreeMap<u64, Option<i64>> = BTreeMap::new();
     let mut relanded: BTreeMap<(i64, u64), BTreeSet<String>> = BTreeMap::new();
@@ -2650,7 +2699,8 @@ fn census_candidates(
                 emit(
                     json!({"kind": "break", "hour": hour_name(h * HOUR_MS), "mint": f[c_mint],
                     "pool": f[c_pool], "prevSlot": ps, "nextSlot": ns, "prevSig": f[c_pg],
-                    "nextSig": f[c_ng], "prevMs": iso_ms(f[c_pt]), "class": class}),
+                    "nextSig": f[c_ng], "prevMs": iso_ms(f[c_pt]), "class": class,
+                    "reserveDiff": c_rd.and_then(|c| f[c].parse::<f64>().ok())}),
                 )?;
             }
             "dropped_slot" => {
