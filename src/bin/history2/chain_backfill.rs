@@ -2290,8 +2290,10 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     let work = a
         .opt("--work")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dir.join("tmp/chain-backfill"));
+        .unwrap_or_else(|| dir.join(WORK_DIR));
+    check_work(dir, &work)?;
     fs::create_dir_all(&work)?;
+    check_owner(dir)?;
     let flag = |k: &str| a.0.iter().any(|x| x == k);
     let interval = Duration::from_millis(a.num("--rpc-interval-ms", 300)?);
     let fixtures: Vec<std::path::PathBuf> = a
@@ -2606,6 +2608,63 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     summary["notes"] = notes.len().into();
     summary["rpc"] = calls.stats();
     println!("{summary}");
+    Ok(())
+}
+
+/// Default work directory, in the store: kept across runs. Never under
+/// `tmp/`, which the writer empties at its start and by age.
+pub(super) const WORK_DIR: &str = "live/chain-backfill";
+
+fn check_work(dir: &Path, work: &Path) -> Result<()> {
+    let abs = |p: &Path| -> std::path::PathBuf {
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        };
+        // The deepest existing ancestor, resolved (the rest kept as is).
+        let mut base = p.as_path();
+        let mut rest = Vec::new();
+        while !base.exists() {
+            match (base.parent(), base.file_name()) {
+                (Some(b), Some(n)) => {
+                    rest.push(n.to_owned());
+                    base = b;
+                }
+                _ => break,
+            }
+        }
+        let mut out = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+        for n in rest.into_iter().rev() {
+            out.push(n);
+        }
+        out
+    };
+    ensure!(
+        !abs(work).starts_with(abs(&dir.join("tmp"))),
+        "--work {} is under the store's tmp/, which the writer empties: use a \
+         persistent directory (default {WORK_DIR})",
+        work.display()
+    );
+    Ok(())
+}
+
+/// The run writes files the writer must rewrite and remove (patches,
+/// requests, archive copies): it runs as the store's owner (the writer's
+/// uid, 10001 in the deployment).
+fn check_owner(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = fs::metadata(dir.join("live"))
+        .or_else(|_| fs::metadata(dir))?
+        .uid();
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    ensure!(
+        me == owner,
+        "chain-backfill runs as uid {me}, the store {} belongs to uid {owner}: run it as \
+         the writer's user (docker run --user {owner} ..)",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -3205,7 +3264,7 @@ mod tests {
         // `transactionIndex` of the signature list (no `txIndex` field
         // before 2026-11-25).
         assert!(r.get("txIndex").is_none());
-        let j = fs::read_to_string(d.join("tmp/chain-backfill/found.jsonl"))?;
+        let j = fs::read_to_string(d.join(WORK_DIR).join("found.jsonl"))?;
         assert!(j.contains("\"tx_index\":27"), "{j}");
         assert_eq!(r[REPAIRED_FROM], REPAIRED_CHAIN);
         // Not stored yet: asked anyway (the writer waits for the hour).
@@ -3294,7 +3353,7 @@ mod tests {
         let mut v = run_args(ds, cs, fs_, "");
         v.extend(["--max-pages", "1", "--collect-only"]);
         run(d, &args(&v))?;
-        let j = fs::read_to_string(d.join("tmp/chain-backfill/found.jsonl"))?;
+        let j = fs::read_to_string(d.join(WORK_DIR).join("found.jsonl"))?;
         assert!(!j.contains("\"done\""), "{j}");
         Ok(())
     }
@@ -3559,6 +3618,17 @@ mod tests {
         );
         assert!(!chain_gate(d, &db, now - 24 * 400, "chain:00000000")?);
         assert!(fs::read_to_string(d.join("live/repaired"))?.contains("chain:00000000"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_work_directory_under_tmp_is_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        assert!(check_work(d, &d.join("tmp/chain-backfill")).is_err());
+        assert!(check_work(d, &d.join("tmp/../tmp/x/y")).is_err());
+        assert!(check_work(d, &d.join(WORK_DIR)).is_ok());
+        check_owner(d)?;
         Ok(())
     }
 
