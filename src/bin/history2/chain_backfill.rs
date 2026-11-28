@@ -309,6 +309,40 @@ pub(super) fn cached_archive(
     (format!("{:x}", h.finalize()) == want).then_some((p, want))
 }
 
+/// How long a cached archive copy waits for its seal before it is removed
+/// (a seal never asked, a run cut before tidying): three days.
+pub(super) const ARCHIVE_CACHE_KEEP_MS: i64 = 72 * HOUR_MS;
+
+/// Removes cached archive copies older than `keep_ms` or whose hour is past
+/// the retention, and downloads cut in the middle (`.part*`) older than an
+/// hour; returns the bytes freed. Run by `chain-backfill` and the writer.
+pub(super) fn sweep_archive_cache(dir: &Path, keep_ms: i64) -> u64 {
+    let Ok(rd) = fs::read_dir(dir.join(ARCHIVE_CACHE)) else {
+        return 0;
+    };
+    let first = token_history::ingestion::retention_start(dir, now_ms());
+    let mut freed = 0;
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Ok(m) = e.metadata() else { continue };
+        let age = m
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(i64::MAX, |d| d.as_millis() as i64);
+        let hour = n.split('.').next().and_then(|h| hour_id(h).ok());
+        let stale = if n.contains(".part") {
+            age > HOUR_MS
+        } else {
+            age > keep_ms || hour.is_some_and(|h| h * HOUR_MS < first)
+        };
+        if stale && fs::remove_file(e.path()).is_ok() {
+            freed += m.len();
+        }
+    }
+    freed
+}
+
 pub(super) fn drop_cached_archive(dir: &Path, name: &str) {
     let (p, s) = cache_paths(dir, name);
     fs::remove_file(s).ok();
@@ -2041,6 +2075,37 @@ fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol
     }
 }
 
+/// Every patch of the store whose request (`<hour> chain:<sha8>`) is not in
+/// `live/repair_requests` is asked; how many were.
+fn request_all_patches(dir: &Path) -> Result<usize> {
+    let mut asked = 0;
+    let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
+        return Ok(0);
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".jsonl")
+                .filter(|n| hour_id(n).is_ok())
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        match read_patch(dir, &name) {
+            Ok(Some((_, sha))) => asked += usize::from(request_reseal(dir, hour_id(&name)?, &sha)?),
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            ),
+        }
+    }
+    Ok(asked)
+}
+
 /// Global (signature, poolId) of every patch row of the store.
 fn patched(dir: &Path) -> Result<HashSet<(String, String)>> {
     let mut out = HashSet::new();
@@ -2215,8 +2280,12 @@ fn build_found(
                 continue;
             }
         };
+        // A pool kept without template: the transaction is tried again by
+        // the next run (a template may come with a later archive or store).
+        let mut complete = true;
         for p in skipped {
             if f.pool.as_ref().is_none_or(|q| *q == p) {
+                complete = false;
                 notes.push(json!({"signature": f.sig, "pool": p, "skipped": "no template row of the pool"}));
             }
         }
@@ -2242,7 +2311,9 @@ fn build_found(
             );
             out.entry(ts.div_euclid(HOUR_MS)).or_default().push(r);
         }
-        done.insert(f.sig.clone());
+        if complete {
+            done.insert(f.sig.clone());
+        }
     }
     Ok((out, done))
 }
@@ -2326,7 +2397,8 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         Some(&work),
         live,
     )?;
-    let cap_gb: f64 = a.num("--archive-cache-gb", 30.0)?;
+    let cap_gb: f64 = a.num("--archive-cache-gb", 5.0)?;
+    sweep_archive_cache(dir, ARCHIVE_CACHE_KEEP_MS);
     let mut arch = Archives {
         store: dir,
         work: &work,
@@ -2566,6 +2638,11 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             }
         }
     }
+    let no_request = flag("--no-request");
+    // Patches of an earlier run cut before its requests: asked now.
+    if !dry && !no_request {
+        summary["reseal_requested_earlier_patches"] = request_all_patches(dir)?.into();
+    }
     let mut seen = patched(dir)?;
     let (rows, done) = build_found(&mut calls, &mut arch, &found, &mut seen, &mut notes)?;
     let mut hours = Vec::new();
@@ -2601,21 +2678,24 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         )?;
         // One request per patched hour, at the end: every hour asked once,
         // stored or not yet (the writer seals it once it is).
-        let mut asked = 0;
-        if !flag("--no-request") {
-            for h in &sealed {
-                if let Some((_, sha)) = read_patch(dir, &hour_name(h * HOUR_MS))? {
-                    asked += usize::from(request_reseal(dir, *h, &sha)?);
-                }
-            }
+        if !no_request {
+            summary["reseal_requested"] = request_all_patches(dir)?.into();
         }
-        summary["reseal_requested"] = asked.into();
     }
     drop(lock);
     arch.tidy(&sealed);
-    fs::write(
-        work.join("notes.jsonl"),
-        notes.iter().map(|n| format!("{n}\n")).collect::<String>(),
+    // Appended, by run.
+    let run_id = format!("{}-{}", now_ms(), std::process::id());
+    append_lines(
+        &work.join("notes.jsonl"),
+        &notes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n["run"] = run_id.clone().into();
+                n.to_string()
+            })
+            .collect::<Vec<_>>(),
     )?;
     summary["transactions_built"] = done.len().into();
     summary["hours"] = hours.into();
@@ -3651,6 +3731,82 @@ mod tests {
         let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
         assert!(done.contains(&(h, String::new())));
         assert!(!done.contains(&(h, "chain:11111111".into())));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_archive_copies_are_swept_and_every_patch_is_asked_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let c = d.join(ARCHIVE_CACHE);
+        fs::create_dir_all(&c)?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(4 * 86_400);
+        let recent = hour_name((now_ms().div_euclid(HOUR_MS) - 2) * HOUR_MS);
+        for (n, aged) in [
+            (format!("{recent}.jsonl.zst"), false),
+            (format!("{recent}.sha256"), false),
+            (format!("{recent}.jsonl.part77"), true),
+            ("2026-11-01-00.jsonl.zst".to_owned(), true),
+        ] {
+            let p = c.join(&n);
+            fs::write(&p, b"x")?;
+            if aged {
+                File::options().write(true).open(&p)?.set_modified(old)?;
+            }
+        }
+        assert_eq!(sweep_archive_cache(d, ARCHIVE_CACHE_KEEP_MS), 2);
+        let left: BTreeSet<String> = fs::read_dir(&c)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2);
+        // Two patches, one already asked: the other is asked, once.
+        let case = &cases()[0];
+        let mut row = case["provider"].clone();
+        row[REPAIRED_FROM] = REPAIRED_CHAIN.into();
+        fs::create_dir_all(d.join("live"))?;
+        let (_, _, sha) = merge_patch(d, "2026-11-27-10", std::slice::from_ref(&row))?;
+        merge_patch(d, "2026-11-27-11", &[row])?;
+        request_reseal(d, hour_id("2026-11-27-10")?, &sha)?;
+        assert_eq!(request_all_patches(d)?, 1);
+        assert_eq!(request_all_patches(d)?, 0);
+        assert_eq!(
+            repair_keys(&fs::read_to_string(d.join("live/repair_requests"))?).len(),
+            2
+        );
+        Ok(())
+    }
+
+    /// A transaction whose pool has no template row anywhere is not
+    /// applied: the next run tries it again.
+    #[test]
+    fn a_transaction_without_template_is_tried_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let cands = d.join("candidates.jsonl");
+        write_lines(&cands, &[break_candidate("2026-11-21-13")]);
+        // The hour's archive without any row of the pool.
+        let archive = d.join("archive.jsonl");
+        write_lines(
+            &archive,
+            &[
+                json!({"pool": "pump", "action": "buy", "poolId": "other", "mint": "m",
+                "block": 472177190, "timestamp": 1795272302500i64, "signature": "s"}),
+            ],
+        );
+        let files = format!("2026-11-21-14={}", archive.display());
+        let fixtures = fixture("rpc.jsonl.zst");
+        let (ds, cs, fs_) = (
+            d.to_str().unwrap(),
+            cands.to_str().unwrap(),
+            fixtures.to_str().unwrap(),
+        );
+        run(d, &args(&run_args(ds, cs, fs_, &files)))?;
+        assert!(read_patch(d, "2026-11-21-14")?.is_none());
+        let j = fs::read_to_string(d.join(WORK_DIR).join("found.jsonl"))?;
+        assert!(j.contains("\"found\"") && !j.contains("\"applied\""), "{j}");
+        let notes = fs::read_to_string(d.join(WORK_DIR).join("notes.jsonl"))?;
+        assert!(notes.contains("no template") && notes.contains("\"run\""));
         Ok(())
     }
 

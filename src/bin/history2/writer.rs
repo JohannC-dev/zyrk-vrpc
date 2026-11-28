@@ -149,7 +149,8 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     fs::create_dir_all(dir.join(token_history::transfers::BURNS_DIR))?;
     // Nothing in tmp/ is in use before this process starts: archive
     // preparations, downloads and seal spills of an interrupted run.
-    let freed = maintenance::sweep_tmp(dir, 0)?;
+    let freed = maintenance::sweep_tmp(dir, 0)?
+        + chain_backfill::sweep_archive_cache(dir, chain_backfill::ARCHIVE_CACHE_KEEP_MS);
     let (db, dict, mut persisted) = open_rw(dir)?;
     let swept = maintenance::sweep_hours(dir, &db)?;
     eprintln!(
@@ -316,6 +317,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         if let Err(error) = maintenance::sweep_tmp(dir, 24 * HOUR_MS) {
             eprintln!("{}", json!({"tmp_sweep_error":format!("{error:#}")}));
         }
+        chain_backfill::sweep_archive_cache(dir, chain_backfill::ARCHIVE_CACHE_KEEP_MS);
         if pending.is_empty() {
             recompression.start(dir);
             // Per-day wallet indexes of complete days, on their own thread.
