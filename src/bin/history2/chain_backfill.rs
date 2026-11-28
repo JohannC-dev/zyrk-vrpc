@@ -167,13 +167,95 @@ fn request_reseal(dir: &Path, h: i64, sha: &str) -> Result<bool> {
         return Ok(false);
     }
     fs::create_dir_all(dir.join("live"))?;
+    append_lines(&path, &[format!("{} {}", key.0, key.1)])?;
+    Ok(true)
+}
+
+/// Appends whole lines to a request file, durably. A last line cut by a
+/// crash (no final newline) is ended first, so it never joins a new one.
+pub(super) fn append_lines(path: &Path, lines: &[String]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
     let mut fd = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(&path)?;
-    writeln!(fd, "{} {}", key.0, key.1)?;
+        .open(path)?;
+    let len = fd.metadata()?.len();
+    let mut out = String::new();
+    if len > 0 {
+        let mut last = [0u8];
+        fd.seek(SeekFrom::Start(len - 1))?;
+        fd.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            out.push('\n');
+        }
+    }
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    fd.write_all(out.as_bytes())?;
     fd.sync_all()?;
-    Ok(true)
+    Ok(())
+}
+
+/// A request tag the writer acts on: none (a gap) or `chain:` and 8 hex
+/// digits. Anything else (a line cut by a crash) is ignored, never
+/// re-imported forever.
+pub(super) fn valid_tag(tag: &str) -> bool {
+    tag.is_empty()
+        || tag
+            .strip_prefix(REQUEST_TAG)
+            .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether a seal answers request `tag` of its hour: a gap request always;
+/// a chain request when the seal imported that patch (`imported`), or when
+/// the patch on disk is another one (`current`: the request is stale, the
+/// current patch has its own request) or does not read (refused, logged).
+pub(super) fn answered(tag: &str, imported: Option<&str>, current: Option<&str>) -> bool {
+    let Some(want) = tag.strip_prefix(REQUEST_TAG) else {
+        return tag.is_empty();
+    };
+    let short = |s: &str| s.get(..8).map(str::to_owned);
+    imported.and_then(short).as_deref() == Some(want)
+        || current.and_then(short).as_deref() != Some(want)
+}
+
+/// Archive copies `chain-backfill` keeps for the seals it asks for
+/// (`live/archive-cache/<hour>.jsonl.zst` and its `.sha256`), so a re-seal
+/// does not download the hour again.
+pub(super) const ARCHIVE_CACHE: &str = "live/archive-cache";
+
+fn cache_paths(dir: &Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = dir.join(ARCHIVE_CACHE);
+    (
+        d.join(format!("{name}.jsonl.zst")),
+        d.join(format!("{name}.sha256")),
+    )
+}
+
+/// The cached archive of hour `name` and its SHA-256, when its size is the
+/// manifest's and its content hashes to the recorded SHA-256.
+pub(super) fn cached_archive(
+    dir: &Path,
+    name: &str,
+    size: u64,
+) -> Option<(std::path::PathBuf, String)> {
+    let (p, s) = cache_paths(dir, name);
+    let want = fs::read_to_string(&s).ok()?.trim().to_owned();
+    if fs::metadata(&p).ok()?.len() != size {
+        return None;
+    }
+    let mut h = Sha256::new();
+    std::io::copy(&mut File::open(&p).ok()?, &mut h).ok()?;
+    (format!("{:x}", h.finalize()) == want).then_some((p, want))
+}
+
+pub(super) fn drop_cached_archive(dir: &Path, name: &str) {
+    let (p, s) = cache_paths(dir, name);
+    fs::remove_file(s).ok();
+    fs::remove_file(p).ok();
 }
 
 /// Requests of `live/repair_requests` or `live/repaired`: `(hour, tag)`, the
@@ -2102,7 +2184,7 @@ mod tests {
         let req = fs::read_to_string(d.join("live/repair_requests"))?;
         assert_eq!(req, format!("{hour} {REQUEST_TAG}{}\n", &sha[..8]));
         let db = token_history::index_file::open_write(d)?;
-        record_archive_coverage(d, &db, hour)?;
+        record_archive_coverage(d, &db, hour, Some(&sha))?;
         let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
         assert_eq!(done, repair_keys(&req));
         // A later patch of the same hour is a new request.

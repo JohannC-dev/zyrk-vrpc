@@ -70,6 +70,9 @@ struct BlockMeta {
 #[derive(Default)]
 struct HourResult {
     name: String,
+    /// SHA-256 (hex) of the chain patch sealed with the hour, if any
+    /// (`chain-backfill`): its repair request is answered by this seal.
+    chain_patch: Option<String>,
     rows: u64,
     blocks: Vec<BlockMeta>,
     mints: Vec<MintBlocks>,
@@ -1759,10 +1762,11 @@ fn import_archive(
     key: &str,
     size: u64,
     o: &Opts,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let t0 = Instant::now();
     let r = fetch_archive_hour(dir, dir, hour, key, size, o, dict)?;
     let (name, rows) = (r.name.clone(), r.rows);
+    let patch = r.chain_patch.clone();
     let t1 = Instant::now();
     append_hour(dir, db, dict, persisted, &r)?;
     eprintln!(
@@ -1771,7 +1775,7 @@ fn import_archive(
         "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
         "index_seconds": t1.elapsed().as_secs_f64()})
     );
-    Ok(())
+    Ok(patch)
 }
 
 /// Downloads and seals one archive hour (files only; the index is untouched),
@@ -1789,13 +1793,31 @@ fn fetch_archive_hour(
     let name = hour_name(hour * HOUR_MS);
     let tmp = dir.join("tmp");
     fs::create_dir_all(&tmp)?;
-    let part = tmp.join(format!("{name}.archive"));
     let url = format!("{ARCHIVE_ORIGIN}{key}");
-    let sha = download_archive(&part, &url, size)?;
+    // A copy `chain-backfill` downloaded already (size and SHA-256 checked)
+    // saves the download; it is consumed by this seal.
+    let (part, sha, cached) = match chain_backfill::cached_archive(patch_dir, &name, size) {
+        Some((p, sha)) => (p, sha, true),
+        None => {
+            let part = tmp.join(format!("{name}.archive"));
+            let sha = download_archive(&part, &url, size)?;
+            (part, sha, false)
+        }
+    };
     // Trades the provider never sent, recovered from the chain
     // (`chain-backfill`): read after the archive lines, as lines
-    // `lines + 1 ..`, by every import of the hour.
-    let patch = chain_backfill::read_patch(patch_dir, &name)?;
+    // `lines + 1 ..`, by every import of the hour. A patch that does not
+    // read is left out (logged): the hour is imported as before.
+    let patch = match chain_backfill::read_patch(patch_dir, &name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            );
+            None
+        }
+    };
     let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
         "provider_order_only": true, "projection": "pumpapi-economic-v2"});
     if let Some((rows, sha)) = &patch {
@@ -1804,7 +1826,7 @@ fn fetch_archive_hour(
     let receipt = receipt.to_string();
     let mut lines = 0u64;
     let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
-    let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
+    let mut r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
         let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
         d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
         for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
@@ -1842,7 +1864,12 @@ fn fetch_archive_hour(
             &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha}),
         )?,
     )?;
-    fs::remove_file(&part)?;
+    if cached {
+        chain_backfill::drop_cached_archive(patch_dir, &name);
+    } else {
+        fs::remove_file(&part)?;
+    }
+    r.chain_patch = patch.map(|p| p.1);
     Ok(r)
 }
 
@@ -2083,7 +2110,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
 
 // A complete archive replaces any recorded live gap in this hour. Recording it
 // also prevents the later live catch-up from downloading the same archive again.
-fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
+fn record_archive_coverage(dir: &Path, db: &Connection, h: i64, patch: Option<&str>) -> Result<()> {
     let (hs, he) = (h * HOUR_MS, (h + 1) * HOUR_MS);
     let t = db.unchecked_transaction()?;
     t.execute(
@@ -2105,32 +2132,34 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
     t.commit()?;
     // Only acknowledge requests already recorded by the collector. A future
     // reconnect can still report a gap starting before this publication.
-    // Every request of the hour (a gap's, a chain patch's) is answered.
+    // The gap requests of the hour are answered, and the chain requests this
+    // seal covers (`chain_backfill::answered`): a patch written after the
+    // import read it keeps its request.
     let lv = dir.join("live");
     let done =
         chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
-    let todo: Vec<(i64, String)> = chain_backfill::repair_keys(
+    let current = chain_backfill::read_patch(dir, &hour_name(h * HOUR_MS))
+        .ok()
+        .flatten()
+        .map(|p| p.1);
+    let todo: Vec<String> = chain_backfill::repair_keys(
         &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
     )
     .into_iter()
     .filter(|k| k.0 == h && !done.contains(k))
+    .filter(|k| chain_backfill::answered(&k.1, patch, current.as_deref()))
+    .map(|(h, tag)| {
+        if tag.is_empty() {
+            format!("{h}")
+        } else {
+            format!("{h} {tag}")
+        }
+    })
     .collect();
     if todo.is_empty() {
         return Ok(());
     }
-    let mut fd = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(lv.join("repaired"))?;
-    for (h, tag) in todo {
-        if tag.is_empty() {
-            writeln!(fd, "{h}")?;
-        } else {
-            writeln!(fd, "{h} {tag}")?;
-        }
-    }
-    fd.sync_all()?;
-    Ok(())
+    chain_backfill::append_lines(&lv.join("repaired"), &todo)
 }
 
 /// Removes the sealed journals moved more than `keep_ms` ago (mtime set at
@@ -2333,7 +2362,11 @@ fn writer_pass(
     );
     let done =
         chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
-    for (h, tag) in req.iter().rev().filter(|k| !done.contains(*k)) {
+    for (h, tag) in req
+        .iter()
+        .rev()
+        .filter(|k| !done.contains(*k) && chain_backfill::valid_tag(&k.1))
+    {
         let h = *h;
         let name = hour_name(h * HOUR_MS);
         if open.contains(&h)
@@ -2342,16 +2375,25 @@ fn writer_pass(
         {
             continue;
         }
-        // A chain patch of an hour gone meanwhile (retention): nothing to
-        // seal again, never an old hour brought back.
+        // A chain patch of an hour not stored: past the retention, done
+        // (never an old hour brought back); a younger one waits for its
+        // seal (live, or the archive catch-up, which both leave the request
+        // pending: it is answered by the archive import that follows).
         if !tag.is_empty() && !hour_present(db, h)? {
-            let mut fd = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(lv.join("repaired"))?;
-            writeln!(fd, "{h} {tag}")?;
-            fd.sync_all()?;
+            if h * HOUR_MS < token_history::ingestion::retention_start(dir, now_ms()) {
+                chain_backfill::append_lines(&lv.join("repaired"), &[format!("{h} {tag}")])?;
+            }
             continue;
+        }
+        // A patch that does not read: logged, the hour imported without it
+        // (`fetch_archive_hour`); it is checked before the hour is removed.
+        if !tag.is_empty()
+            && let Err(e) = chain_backfill::read_patch(dir, &name)
+        {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            );
         }
         let Some((key, size)) = archive_entry(h)? else {
             continue;
@@ -2359,8 +2401,8 @@ fn writer_pass(
         if hour_present(db, h)? {
             remove_hours(dir, std::slice::from_ref(&name))?;
         }
-        import_archive(dir, db, dict, persisted, h, &key, size, o)?;
-        record_archive_coverage(dir, db, h)?;
+        let patch = import_archive(dir, db, dict, persisted, h, &key, size, o)?;
+        record_archive_coverage(dir, db, h, patch.as_deref())?;
         eprintln!("{}", json!({"repaired_from_archive": name}));
         break;
     }
@@ -2465,14 +2507,10 @@ fn record_gap(
 ) -> Result<()> {
     if to > from {
         // Ask the writer to replace the touched hours by their archives.
-        let mut fd = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("live").join("repair_requests"))?;
-        for h in from.div_euclid(HOUR_MS)..=(to - 1).div_euclid(HOUR_MS) {
-            writeln!(fd, "{h}")?;
-        }
-        fd.sync_all()?;
+        let lines: Vec<String> = (from.div_euclid(HOUR_MS)..=(to - 1).div_euclid(HOUR_MS))
+            .map(|h| h.to_string())
+            .collect();
+        chain_backfill::append_lines(&dir.join("live").join("repair_requests"), &lines)?;
         pending.add(from, to, reason)?;
         pending.write(db)?;
         eprintln!(

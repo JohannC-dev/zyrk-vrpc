@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 /// the materializer thread, in newest-first order, regardless of worker timing.
 pub(super) struct Prepared {
     stage: PathBuf,
-    result: HourResult,
+    pub(super) result: HourResult,
     files_published: bool,
 }
 
@@ -388,8 +388,8 @@ mod tests {
             "INSERT INTO gaps VALUES(?1,?2,'inside')",
             params![start + 1000, end - 1000],
         )?;
-        record_archive_coverage(dir.path(), &db, hour)?;
-        record_archive_coverage(dir.path(), &db, hour)?;
+        record_archive_coverage(dir.path(), &db, hour, None)?;
+        record_archive_coverage(dir.path(), &db, hour, None)?;
         let gaps = db
             .prepare("SELECT from_ms,to_ms FROM gaps ORDER BY from_ms")?
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?

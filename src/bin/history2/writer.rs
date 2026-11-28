@@ -243,7 +243,12 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                                     }
                                 }
                             }
-                            record_archive_coverage(dir, &db, h)?;
+                            record_archive_coverage(
+                                dir,
+                                &db,
+                                h,
+                                prepared.result.chain_patch.as_deref(),
+                            )?;
                             wal.step(dir, &db);
                             // Keep old signatures bounded without pruning the shared dictionary.
                             drop_old_sigs(dir, &db, 2, now_ms())?;
