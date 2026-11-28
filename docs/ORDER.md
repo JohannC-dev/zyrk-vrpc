@@ -192,8 +192,9 @@ Ces lignes vont dans `live/relanded/<heure>.jsonl`, lu par **chaque** import
 d'archive de l'heure après ses lignes (`_archiveLine` = nombre de lignes de
 l'archive + 1, + 2, …) ; l'heure est rescellée (`live/repair_requests`, ligne
 `<heure> chain:<sha8>`), ce qui refait blocs, courbes, `order.t2`, `tx.t2`,
-fichiers dérivés. Les lignes fantômes restent (`NOT_FINALIZED`) ; la ligne
-réparée est la vraie, à son slot, ordonnée comme les autres par
+fichiers dérivés. La ligne fantôme d'une transaction ré-atterrie (même
+signature et pool, autre slot) n'est pas rescellée : seule reste la ligne
+réparée, la vraie, à son slot, ordonnée comme les autres par
 `order-hours`. Dans l'ordre du fournisseur (sans `order.t2`), elle vient après
 les autres lignes de son token dans l'heure.
 

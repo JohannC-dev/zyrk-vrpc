@@ -178,7 +178,12 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   patch-là seulement (un patch écrit pendant l'import garde sa demande) : même
   effet qu'une réparation (`ord`/`id` revus, `409 cursor_expired`). Le reçu
   de l'heure porte `chain_patch: {rows, sha256}`. Les lignes fantômes à
-  l'origine restent, marquées `NOT_FINALIZED` par `order.t2`.
+  l'origine sont retirées par l'import qui lit le patch : une ligne de
+  l'archive de même `(signature, poolId)` qu'une ligne du patch mais d'un
+  autre `block` n'est pas scellée (`chain_phantoms_dropped` dans
+  `source-report.json`), indépendamment de `order.t2`. Un patch invalide est
+  écarté (journalisé) et l'heure importée sans lui ; un scellement qui échoue
+  avec le patch est refait sans lui.
 * **Coût.** Les heures ouvertes n'ajoutent pas de requête SQLite : la lecture
   SQLite est la même que pour la seule fenêtre scellée. Chaque
   trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans

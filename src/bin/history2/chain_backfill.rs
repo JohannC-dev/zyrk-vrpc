@@ -28,8 +28,9 @@
 //! keeps them. The hour is then sealed again through `live/repair_requests`
 //! (a line `<hour> chain:<sha8 of the patch>`, done in `live/repaired`): the
 //! seal rebuilds blocks, curves, `order.t2` (by `order-hours`), `tx.t2`,
-//! derived files and sidecars. The phantom rows stay (still
-//! `NOT_FINALIZED`).
+//! derived files and sidecars. A provider row of a transaction the patch
+//! has at another block (the phantom of a skipped slot) is left out by that
+//! import, independently of `order.t2`.
 //!
 //! A third kind, **missedBlock**: a whole block the provider never sent
 //! (`getBlock`, every Pump trade of it).
@@ -124,17 +125,29 @@ pub(super) fn read_patch(dir: &Path, name: &str) -> Result<Option<(Vec<Value>, S
         if l.is_empty() {
             continue;
         }
-        let v: Value =
-            serde_json::from_slice(l).with_context(|| format!("{} line {}", p.display(), i + 1))?;
-        ensure!(
-            v[REPAIRED_FROM] == REPAIRED_CHAIN && token_history::pumpapi::accept_row(&v),
-            "{} line {}: not a chain row of a supported pool",
-            p.display(),
-            i + 1
-        );
+        let bad = |why: String| InvalidPatch(format!("{} line {}: {why}", p.display(), i + 1));
+        let v: Value = serde_json::from_slice(l).map_err(|e| bad(e.to_string()))?;
+        if v[REPAIRED_FROM] != REPAIRED_CHAIN || !token_history::pumpapi::accept_row(&v) {
+            return Err(bad("not a chain row of a supported pool".into()).into());
+        }
         rows.push(v);
     }
     Ok(Some((rows, sha)))
+}
+
+/// A patch whose content no import can take (as opposed to one that
+/// cannot be read now).
+#[derive(Debug)]
+pub(super) struct InvalidPatch(String);
+impl std::fmt::Display for InvalidPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for InvalidPatch {}
+
+pub(super) fn is_invalid(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<InvalidPatch>().is_some()
 }
 
 /// Adds `new` rows to the patch of hour `name` (those whose (signature,
@@ -153,7 +166,8 @@ fn merge_patch(dir: &Path, name: &str, new: &[Value]) -> Result<(usize, Vec<Valu
         // that the projection takes.
         let ok = r[REPAIRED_FROM] == REPAIRED_CHAIN
             && token_history::pumpapi::accept_row(r)
-            && matches!(project_archive(1, r.clone()), Ok(Some(_)));
+            && matches!(project_archive(1, r.clone()), Ok(Some(p))
+                if token_history::history::as_stored(&p, SIG).is_ok());
         if !ok {
             refused.push(r.clone());
             continue;
@@ -3515,9 +3529,13 @@ mod tests {
                 fs::write(patch_path(d, &name), format!("{b}\n"))?;
                 assert!(read_patch(d, &name).is_err());
             }
-            // The archive: three lines, one row.
+            // The archive: four lines, two rows, one of them the phantom of
+            // the patch's transaction (same signature and pool, another
+            // block): left out when the patch is imported.
+            let mut phantom = case["provider"].clone();
+            phantom["block"] = (phantom["block"].as_u64().unwrap() - 3).into();
             let raw = format!(
-                "{}\n\n{}\n",
+                "{}\n\n{}\n{phantom}\n",
                 case["template"],
                 json!({"action": "transfer"})
             );
@@ -3530,7 +3548,7 @@ mod tests {
             let r = fetch_archive_hour(d, d, hour, "no-download", z.len() as u64, &opts(), &dict)?;
             assert!(!p.exists(), "the cached copy is consumed");
             assert_eq!(r.chain_patch.is_some(), !bad);
-            assert_eq!(r.rows, if bad { 1 } else { 2 });
+            assert_eq!(r.rows, 2);
             if !bad {
                 assert_eq!(r.chain_patch.as_deref(), Some(sha.as_str()));
                 let (db2, _, mut persisted) = open_rw(d)?;
@@ -3545,7 +3563,8 @@ mod tests {
                     .filter(|r| r[REPAIRED_FROM] == REPAIRED_CHAIN)
                     .collect();
                 assert_eq!(rep.len(), 1);
-                assert_eq!(rep[0]["_archiveLine"], 4);
+                assert_eq!(rep[0]["_archiveLine"], 5);
+                assert!(!stored.iter().any(|r| r["block"] == phantom["block"]));
             }
         }
         // Rows no import would take are refused at the merge.
@@ -3618,6 +3637,20 @@ mod tests {
         );
         assert!(!chain_gate(d, &db, now - 24 * 400, "chain:00000000")?);
         assert!(fs::read_to_string(d.join("live/repaired"))?.contains("chain:00000000"));
+        // A patch that cannot be read now (here a directory): its chain
+        // requests stay open, the gap ones are answered.
+        let h = now - 3;
+        let name = hour_name(h * HOUR_MS);
+        fs::create_dir_all(patch_path(d, &name))?;
+        assert!(read_patch(d, &name).is_err_and(|e| !is_invalid(&e)));
+        append_lines(
+            &d.join("live/repair_requests"),
+            &[format!("{h}"), format!("{h} chain:11111111")],
+        )?;
+        record_archive_coverage(d, &db, h, None)?;
+        let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
+        assert!(done.contains(&(h, String::new())));
+        assert!(!done.contains(&(h, "chain:11111111".into())));
         Ok(())
     }
 

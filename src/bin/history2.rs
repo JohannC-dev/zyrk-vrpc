@@ -1806,52 +1806,148 @@ fn fetch_archive_hour(
     };
     // Trades the provider never sent, recovered from the chain
     // (`chain-backfill`): read after the archive lines, as lines
-    // `lines + 1 ..`, by every import of the hour. A patch that does not
-    // read is left out (logged): the hour is imported as before.
+    // `lines + 1 ..`, by every import of the hour. A patch that is not
+    // valid is left out (logged): the hour is imported as before; one that
+    // cannot be read now (I/O) fails the import, tried again later.
     let patch = match chain_backfill::read_patch(patch_dir, &name) {
         Ok(p) => p,
-        Err(e) => {
+        Err(e) if chain_backfill::is_invalid(&e) => {
             eprintln!(
                 "{}",
                 json!({"chain_patch_refused": name, "error": format!("{e:#}")})
             );
             None
         }
+        Err(e) => return Err(e),
     };
-    let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
-        "provider_order_only": true, "projection": "pumpapi-economic-v2"});
-    if let Some((rows, sha)) = &patch {
-        receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
-    }
-    let receipt = receipt.to_string();
+    // The provider's rows of a transaction the patch has at another block
+    // (the phantom of a skipped slot, `NOT_FINALIZED`): the patch row is
+    // the transaction as finalized, the phantom is left out.
+    let landed: HashMap<(String, String), u64> = patch
+        .iter()
+        .flat_map(|p| &p.0)
+        .filter_map(|r| {
+            Some((
+                (
+                    r["signature"].as_str()?.to_owned(),
+                    r["poolId"].as_str()?.to_owned(),
+                ),
+                r["block"].as_u64()?,
+            ))
+        })
+        .collect();
     let mut lines = 0u64;
+    let mut phantoms = 0u64;
     let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
-    let mut r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
-        let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-        d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
-        for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
-            let line = line?;
-            lines += 1;
-            if line.is_empty() {
-                continue;
-            }
-            let v: Value =
-                serde_json::from_slice(&line).with_context(|| format!("archive line {lines}"))?;
-            if token_history::pumpapi::accept_row(&v) {
-                if let Some(row) = project_archive(lines, v)? {
-                    emit(row)?;
+    let mut attempt = |patch: Option<&(Vec<Value>, String)>| -> Result<HourResult> {
+        let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
+            "provider_order_only": true, "projection": "pumpapi-economic-v2"});
+        if let Some((rows, sha)) = patch {
+            receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
+        }
+        lines = 0;
+        phantoms = 0;
+        raw_transfers.clear();
+        seal_hour(
+            dir,
+            &name,
+            receipt.to_string(),
+            None,
+            o,
+            dict,
+            &mut |emit| {
+                let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
+                d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+                for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
+                    let line = line?;
+                    lines += 1;
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let v: Value = serde_json::from_slice(&line)
+                        .with_context(|| format!("archive line {lines}"))?;
+                    if token_history::pumpapi::accept_row(&v) {
+                        if patch.is_some()
+                            && let (Some(s), Some(p), Some(b)) = (
+                                v["signature"].as_str(),
+                                v["poolId"].as_str(),
+                                v["block"].as_u64(),
+                            )
+                            && landed
+                                .get(&(s.to_owned(), p.to_owned()))
+                                .is_some_and(|l| *l != b)
+                        {
+                            phantoms += 1;
+                            continue;
+                        }
+                        if let Some(row) = project_archive(lines, v)? {
+                            emit(row)?;
+                        }
+                    } else {
+                        raw_transfers
+                            .extend(token_history::transfers::extract_pumpapi_transfers(&v));
+                    }
                 }
-            } else {
-                raw_transfers.extend(token_history::transfers::extract_pumpapi_transfers(&v));
-            }
+                if let Some((rows, _)) = patch {
+                    for row in chain_backfill::patch_rows(rows, lines)? {
+                        emit(row)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    // The patch must never cost the hour: sealed again without it.
+    let (r, used) = match attempt(patch.as_ref()) {
+        Ok(r) => (r, patch.map(|p| p.1)),
+        Err(e) if patch.is_some() => {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_seal_failed": name, "error": format!("{e:#}")})
+            );
+            (attempt(None)?, None)
         }
-        if let Some((rows, _)) = &patch {
-            for row in chain_backfill::patch_rows(rows, lines)? {
-                emit(row)?;
-            }
-        }
-        Ok(())
-    })?;
+        Err(e) => return Err(e),
+    };
+    let mut r = r;
+    r.chain_patch = used;
+    finish_archive_hour(
+        dir,
+        patch_dir,
+        hour,
+        &name,
+        &url,
+        &sha,
+        &part,
+        cached,
+        r,
+        raw_transfers,
+        lines,
+        phantoms,
+        o,
+        dict,
+    )
+}
+
+/// The end of [`fetch_archive_hour`]: the hour's transfers and source
+/// report written, the archive copy removed.
+#[allow(clippy::too_many_arguments)]
+fn finish_archive_hour(
+    dir: &Path,
+    patch_dir: &Path,
+    hour: i64,
+    name: &str,
+    url: &str,
+    sha: &str,
+    part: &Path,
+    cached: bool,
+    r: HourResult,
+    mut raw_transfers: Vec<token_history::transfers::TransferRow>,
+    lines: u64,
+    phantoms: u64,
+    o: &Opts,
+    dict: &Dict,
+) -> Result<HourResult> {
     retain_tracked_transfers(&mut raw_transfers, &r, dict);
     // Written even without rows: the hour's transfers are known (readers
     // count it as covered).
@@ -1859,17 +1955,17 @@ fn fetch_archive_hour(
     token_history::transfers::write_transfers_file(&tpath, raw_transfers, o.level)?;
     let rows = r.rows;
     fs::write(
-        dir.join("hours").join(&name).join("source-report.json"),
+        dir.join("hours").join(name).join("source-report.json"),
         serde_json::to_vec(
-            &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha}),
+            &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha,
+                "chain_phantoms_dropped": phantoms}),
         )?,
     )?;
     if cached {
-        chain_backfill::drop_cached_archive(patch_dir, &name);
+        chain_backfill::drop_cached_archive(patch_dir, name);
     } else {
-        fs::remove_file(&part)?;
+        fs::remove_file(part)?;
     }
-    r.chain_patch = patch.map(|p| p.1);
     Ok(r)
 }
 
@@ -2138,16 +2234,20 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64, patch: Option<&s
     let lv = dir.join("live");
     let done =
         chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
-    let current = chain_backfill::read_patch(dir, &hour_name(h * HOUR_MS))
-        .ok()
-        .flatten()
-        .map(|p| p.1);
+    // The patch on disk: invalid ones are answered (logged at import), one
+    // that cannot be read now keeps every chain request open.
+    let (current, readable) = match chain_backfill::read_patch(dir, &hour_name(h * HOUR_MS)) {
+        Ok(p) => (p.map(|p| p.1), true),
+        Err(e) => (None, chain_backfill::is_invalid(&e)),
+    };
     let todo: Vec<String> = chain_backfill::repair_keys(
         &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
     )
     .into_iter()
     .filter(|k| k.0 == h && !done.contains(k))
-    .filter(|k| chain_backfill::answered(&k.1, patch, current.as_deref()))
+    .filter(|k| {
+        k.1.is_empty() || (readable && chain_backfill::answered(&k.1, patch, current.as_deref()))
+    })
     .map(|(h, tag)| {
         if tag.is_empty() {
             format!("{h}")

@@ -600,6 +600,9 @@ Ce qui est garanti :
   jamais envoyés (transactions ré-atterries après un slot sauté, premier
   trade de chaque mint froid au redémarrage du fournisseur du 21 novembre
   ~14:44:57 UTC) sont reconstruits depuis la chaîne et ajoutés à leur heure.
+  Quand le trade réparé est la version finalisée d'un trade fantôme (même
+  signature, même pool, autre slot), le fantôme est retiré de l'heure au
+  rescellement : on ne lit plus qu'un trade, au bon slot.
   Ils se lisent comme les autres : mêmes champs, mêmes montants, même ordre
   (`txIndex`/`eventIndex` une fois l'heure ordonnée). Leur ligne brute porte
   `"_repairedFrom": "chain"`. Leur `timestamp` est estimé depuis les autres
