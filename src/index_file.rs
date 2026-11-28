@@ -21,6 +21,11 @@
 //! file's). Old generations are removed once the link has named another
 //! for a while ([`remove_old`]).
 //!
+//! Every connection that writes the index holds the store's write lock
+//! shared ([`open_write`], [`WRITE_LOCK`]); replacing the file holds it
+//! exclusive. The writers keep the `-wal` and `-shm` when they close
+//! ([`persist_wal`]): readers that cannot create them need them.
+//!
 //! A store of the old layout (`index.sqlite` a plain file, rollback journal)
 //! is still read as before; the collector moves it ([`migrate`]) at its
 //! start.
@@ -97,18 +102,103 @@ pub fn shm_path(file: &Path) -> PathBuf {
 /// files and `addrs.bin`, synced before, stay; one fsync per commit, fewer
 /// than the rollback journal's). The WAL is truncated to
 /// [`WAL_SIZE_LIMIT`] when it restarts.
+/// The `-wal` and `-shm` are kept when the connection closes
+/// ([`persist_wal`]).
 pub fn writer_pragmas(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
         "PRAGMA synchronous=FULL; PRAGMA journal_size_limit={WAL_SIZE_LIMIT};"
     ))?;
+    persist_wal(db, "main")
+}
+
+/// `SQLITE_FCNTL_PERSIST_WAL` on database `schema` of `db`: when it is the
+/// last connection to close, SQLite checkpoints and empties the `-wal` but
+/// keeps it and the `-shm`, instead of deleting both. Readers in SQLite's
+/// read-only `-shm` mode (funrun, [`allow_readonly_shm`]) cannot create
+/// them, and fail without them ("attempt to write a readonly database").
+/// Every connection that writes the index sets it.
+pub fn persist_wal(db: &Connection, schema: &str) -> Result<()> {
+    let name = std::ffi::CString::new(schema)?;
+    let mut on: std::ffi::c_int = 1;
+    // SAFETY: a valid connection handle, a NUL-terminated name and a
+    // pointer to an int, as SQLITE_FCNTL_PERSIST_WAL takes.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            db.handle(),
+            name.as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&mut on as *mut std::ffi::c_int).cast(),
+        )
+    };
+    ensure!(
+        rc == rusqlite::ffi::SQLITE_OK,
+        "SQLITE_FCNTL_PERSIST_WAL on {schema}: {rc}"
+    );
     Ok(())
 }
 
-/// Opens the index for writing (through the link), with [`writer_pragmas`].
-pub fn open_write(dir: &Path) -> Result<Connection> {
+/// The store-wide write lock, `index/write.lock` (`flock`): every
+/// connection that writes the index holds it shared for its life
+/// ([`open_write`]); replacing the index file (migration, [`publish`])
+/// holds it exclusive, so that no write lands in a file about to be
+/// replaced (it would be lost).
+pub const WRITE_LOCK: &str = "write.lock";
+
+fn lock_file(dir: &Path) -> Result<File> {
+    let idir = dir.join(DIR);
+    fs::create_dir_all(&idir)?;
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(idir.join(WRITE_LOCK))?)
+}
+
+/// The write lock held exclusive ([`WRITE_LOCK`]): no connection writes
+/// the index meanwhile.
+pub struct Exclusive(#[allow(dead_code)] File);
+
+/// Takes the write lock exclusive, without waiting: an error while any
+/// process (the collector, a maintenance tool) has the index open for
+/// writing.
+pub fn lock_exclusive(dir: &Path) -> Result<Exclusive> {
+    let f = lock_file(dir)?;
+    f.try_lock().map_err(|_| {
+        anyhow::anyhow!(
+            "{} is held: a process writes the index (the collector or a maintenance tool); stop it first",
+            dir.join(DIR).join(WRITE_LOCK).display()
+        )
+    })?;
+    Ok(Exclusive(f))
+}
+
+/// A connection that writes the index ([`open_write`]), with the write
+/// lock held shared until it is dropped (the connection closes first).
+pub struct Writer {
+    db: Connection,
+    _lock: File,
+}
+impl std::ops::Deref for Writer {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+impl std::ops::DerefMut for Writer {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+}
+
+/// Opens the index for writing (through the link), with [`writer_pragmas`]
+/// and the write lock held shared (waits while the index is replaced:
+/// seconds per GB for a migration). Every writer of the index opens it so.
+pub fn open_write(dir: &Path) -> Result<Writer> {
+    let lock = lock_file(dir)?;
+    lock.lock_shared()?;
     let db = Connection::open(link(dir))?;
     writer_pragmas(&db)?;
-    Ok(db)
+    Ok(Writer { db, _lock: lock })
 }
 
 /// Opens `path` (a store's `index.sqlite`) read-only for reading, and
@@ -160,18 +250,28 @@ pub fn check_reader(db: &Connection, path: &Path, readonly_shm: bool) -> Result<
     };
     let dir = real.parent().unwrap_or(Path::new("/")).to_path_buf();
     let hint = || {
-        format!(
-            "{}: an index in WAL mode is read with its -shm, which readers write: \
-             the directory {} must be writable (it is mounted read-write; see docs/DEPLOY.md, \
-             \"index/\")",
-            path.display(),
-            dir.display()
-        )
+        if readonly_shm {
+            format!(
+                "{}: an index in WAL mode read with a read-only -shm needs its -wal and \
+                 -shm in {} to exist and be readable (the collector's connections keep them, \
+                 SQLITE_FCNTL_PERSIST_WAL); start the collector once",
+                path.display(),
+                dir.display()
+            )
+        } else {
+            format!(
+                "{}: an index in WAL mode is read with its -shm, which readers write: \
+                 the directory {} must be writable (it is mounted read-write; see docs/DEPLOY.md, \
+                 \"index/\")",
+                path.display(),
+                dir.display()
+            )
+        }
     };
     // The header read opens the WAL when the file is in WAL mode (and
     // there is a -wal).
     if let Err(e) = db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)) {
-        if !writable(&dir) && real.exists() {
+        if (readonly_shm || !writable(&dir)) && real.exists() {
             return Err(anyhow::Error::from(e).context(hint()));
         }
         return Err(anyhow::Error::from(e).context(format!("read {}", path.display())));
@@ -212,35 +312,41 @@ fn writable(dir: &Path) -> bool {
 
 /// A descriptor of the index file of inode `ino` (`path`, when it still is
 /// that file), for reads beside SQLite (the B-tree read-ahead). Never closed
-/// while the file is the current index: POSIX locks are per process and
-/// file, and closing any descriptor of the file drops the locks of every
-/// SQLite connection of the process to it (a WAL reader's shared lock tells
-/// the collector it is not the last connection, which would otherwise
-/// delete the `-wal` and `-shm` in use). Descriptors of replaced files are
-/// closed once unused (nothing writes a replaced file).
+/// while the file is the current index of its store: POSIX locks are per
+/// process and file, and closing any descriptor of the file drops the locks
+/// of every SQLite connection of the process to it (a WAL reader's shared
+/// lock tells the collector it is not the last connection, which would
+/// otherwise empty the `-wal` in use). Shared by `(device, inode)`, so a
+/// file is never opened twice; descriptors of files `path` no longer names
+/// are closed once unused (nothing writes a replaced file), other stores'
+/// left alone.
 pub fn handle(path: &Path, ino: u64) -> Option<Arc<File>> {
-    static OPEN: Mutex<Option<HashMap<u64, Arc<File>>>> = Mutex::new(None);
+    type Key = (u64, u64);
+    /// Per file: the store path it was opened by, the descriptor.
+    type Open = HashMap<Key, (PathBuf, Arc<File>)>;
+    static OPEN: Mutex<Option<Open>> = Mutex::new(None);
     let mut g = OPEN.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
-    let current = fs::metadata(path).ok().map(|m| m.ino());
-    map.retain(|i, f| Some(*i) == current || Arc::strong_count(f) > 1);
-    if let Some(f) = map.get(&ino) {
+    let current: Option<Key> = fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    map.retain(|k, (p, f)| p != path || Some(*k) == current || Arc::strong_count(f) > 1);
+    let current = current.filter(|c| c.1 == ino)?;
+    if let Some((_, f)) = map.get(&current) {
         return Some(f.clone());
     }
-    let f = File::open(path).ok()?;
-    let Ok(got) = f.metadata().map(|m| m.ino()) else {
-        std::mem::forget(f);
-        return None;
-    };
-    if map.contains_key(&got) {
-        // Another descriptor of a file already held: closing this one would
-        // drop the locks.
-        std::mem::forget(f);
-        return None;
+    // The mutex is held: nothing else opens it meanwhile. The file can be
+    // replaced between the `stat` and the `open`: then the descriptor is of
+    // the new current file, kept all the same (under its own key).
+    let f = Arc::new(File::open(path).ok()?);
+    let got = f.metadata().ok().map(|m| (m.dev(), m.ino()))?;
+    if let Some((_, held)) = map.get(&got) {
+        // Only if the link went back to a file still held: keep both
+        // (closing either would drop the locks), the second for good.
+        static SPARE: Mutex<Vec<Arc<File>>> = Mutex::new(Vec::new());
+        SPARE.lock().unwrap().push(f);
+        return (got == current).then(|| held.clone());
     }
-    let f = Arc::new(f);
-    map.insert(got, f.clone());
-    (got == ino).then_some(f)
+    map.insert(got, (path.to_path_buf(), f.clone()));
+    (got == current).then_some(f)
 }
 
 /// A name for a new generation, unused in `index/`.
@@ -294,7 +400,7 @@ pub fn sweep_temp(dir: &Path) -> Result<u64> {
 /// layout included). Every step is synced: after a power loss the link
 /// names either the old index or the new one, whole. Returns the new
 /// generation.
-pub fn publish(dir: &Path, file: &Path) -> Result<PathBuf> {
+pub fn publish(dir: &Path, file: &Path, _lock: &Exclusive) -> Result<PathBuf> {
     let idir = dir.join(DIR);
     ensure!(
         file.parent() == Some(idir.as_path()),
@@ -344,7 +450,7 @@ pub fn create(dir: &Path, schema: &str) -> Result<()> {
         let db = Connection::open(&tmp)?;
         db.execute_batch(schema)?;
     }
-    publish(dir, &tmp)?;
+    publish(dir, &tmp, &lock_exclusive(dir)?)?;
     Ok(())
 }
 
@@ -358,6 +464,16 @@ pub fn create(dir: &Path, schema: &str) -> Result<()> {
 /// held): a connection that writes the old file after the copy would lose
 /// its writes.
 pub fn migrate(dir: &Path) -> Result<Option<Value>> {
+    if is_split(dir) || !link(dir).exists() {
+        return Ok(None);
+    }
+    migrate_locked(dir, &lock_exclusive(dir)?)
+}
+
+/// [`migrate`] under a write lock taken by the caller: from the copy to the
+/// new link, no write to the old file (a connection that writes the index
+/// waits for the lock, then opens the new file).
+pub fn migrate_locked(dir: &Path, lock: &Exclusive) -> Result<Option<Value>> {
     let l = link(dir);
     if is_split(dir) || !l.exists() {
         return Ok(None);
@@ -406,7 +522,7 @@ pub fn migrate(dir: &Path) -> Result<Option<Value>> {
                 bytes
             );
         }
-        publish(dir, &tmp)
+        publish(dir, &tmp, lock)
     })();
     let generation = match result {
         Ok(g) => g,
@@ -520,9 +636,14 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn root() -> bool {
+    /// The permission tests need permissions enforced: as root (or with
+    /// `CAP_DAC_OVERRIDE`) they would pass for nothing, so they fail.
+    fn require_non_root() {
         // SAFETY: no arguments, cannot fail.
-        unsafe { libc::geteuid() == 0 }
+        assert!(
+            unsafe { libc::geteuid() } != 0,
+            "run these tests as a non-root user: root ignores the permissions they test"
+        );
     }
 
     fn count(db: &Connection) -> i64 {
@@ -585,10 +706,7 @@ mod tests {
     /// ends.
     #[test]
     fn a_long_reader_neither_blocks_the_writer_nor_new_readers() {
-        if root() {
-            eprintln!("skipped as root (permissions are not enforced)");
-            return;
-        }
+        require_non_root();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         create(dir, "CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
@@ -678,10 +796,7 @@ mod tests {
     /// SQLite's fallback mode.
     #[test]
     fn a_reader_without_a_writable_shm_fails_clearly() {
-        if root() {
-            eprintln!("skipped as root (permissions are not enforced)");
-            return;
-        }
+        require_non_root();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         create(dir, "CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
@@ -744,11 +859,38 @@ mod tests {
         old.execute_batch("BEGIN").unwrap();
         assert_eq!(count(&old), 1000);
         let old_ino = fs::metadata(link(dir)).unwrap().ino();
-        // A reader's open read transaction does not stop the move (shared
-        // locks); writes are the collector's alone, none meanwhile.
         old.execute_batch("COMMIT").unwrap();
-        let v = migrate(dir).unwrap().expect("migrated");
+        // A connection open for writing (it holds the write lock shared):
+        // no move, which would lose its later writes.
+        let tool = open_write(dir).unwrap();
+        let e = migrate(dir).unwrap_err();
+        assert!(format!("{e:#}").contains("write.lock is held"), "{e:#}");
+        assert!(!is_split(dir));
+        drop(tool);
+        // A writer that opens during the move waits for it, then writes the
+        // new file: its write is not lost in the old one.
+        let lock = lock_exclusive(dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                let w = open_write(&dir).unwrap();
+                tx.send(()).unwrap();
+                w.execute("INSERT INTO t VALUES(-1)", []).unwrap();
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(rx.try_recv().is_err(), "the writer waits for the move");
+        let v = migrate_locked(dir, &lock).unwrap().expect("migrated");
         eprintln!("{v}");
+        drop(lock);
+        writer.join().unwrap();
+        assert_eq!(count(&open_read(&link(dir)).unwrap()), 1001);
+        assert_eq!(count(&old), 1000, "the old file, unchanged");
+        Connection::open(link(dir))
+            .unwrap()
+            .execute("DELETE FROM t WHERE x=-1", [])
+            .unwrap();
         assert!(is_split(dir));
         assert_eq!(migrate(dir).unwrap(), None);
         assert_ne!(fs::metadata(link(dir)).unwrap().ino(), old_ino);
@@ -771,7 +913,7 @@ mod tests {
             c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(7);")
                 .unwrap();
         }
-        let second = publish(dir, &tmpf).unwrap();
+        let second = publish(dir, &tmpf, &lock_exclusive(dir).unwrap()).unwrap();
         assert_ne!(first, second);
         assert_eq!(real_path(dir).unwrap(), second);
         assert!(!wal_path(&second).exists() && !shm_path(&second).exists());
@@ -790,6 +932,60 @@ mod tests {
         // Leftovers of an interrupted publish.
         fs::write(temp_path(dir, "migrate").unwrap(), b"partial").unwrap();
         assert_eq!(sweep_temp(dir).unwrap(), 1);
+    }
+
+    /// The writers keep the `-wal` and `-shm` when they close: a reader in
+    /// SQLite's read-only `-shm` mode, in a read-only directory, still reads
+    /// once the last writer is gone (and sees its commits); without them
+    /// it fails with a message about them, not about mounting writable.
+    #[test]
+    fn a_readonly_shm_reader_reads_after_the_last_writer_closed() {
+        require_non_root();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        create(dir, "CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
+        let w = open_write(dir).unwrap();
+        w.execute("INSERT INTO t VALUES(2)", []).unwrap();
+        drop(w);
+        let real = real_path(dir).unwrap();
+        assert!(wal_path(&real).exists() && shm_path(&real).exists());
+        let idir = dir.join(DIR);
+        chmod(dir, 0o555);
+        chmod(&idir, 0o555);
+        let path = link(dir);
+        let open = || {
+            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            check_reader(&db, &path, true).map(|_| db)
+        };
+        assert_eq!(count(&open().unwrap()), 2);
+        // A writer comes back, commits (into the WAL), goes.
+        chmod(&idir, 0o755);
+        let w = open_write(dir).unwrap();
+        w.execute_batch("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3)")
+            .unwrap();
+        let r = open().unwrap();
+        assert_eq!(count(&r), 3);
+        drop(w);
+        chmod(&idir, 0o555);
+        assert_eq!(count(&r), 3);
+        assert_eq!(count(&open().unwrap()), 3);
+        drop(r);
+        // Gone (a writer without PERSIST_WAL): a clear error for funrun.
+        chmod(&idir, 0o755);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute("INSERT INTO t VALUES(4)", []).unwrap();
+        }
+        assert!(!wal_path(&real).exists());
+        chmod(&idir, 0o555);
+        let e = open().expect_err("no -wal, no -shm");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("start the collector once") && !e.contains("must be writable"),
+            "{e}"
+        );
+        chmod(&idir, 0o755);
+        chmod(dir, 0o755);
     }
 
     /// Descriptors for the read-ahead: one per file, kept while the file is

@@ -1232,28 +1232,49 @@ lit pas l'index). Un lecteur sans ce montage échoue à l'ouverture
 sable lisent sans rien écrire (mode `-shm` en lecture seule de SQLite) : pas
 de montage pour eux, exprès.
 
-**Ordre** (une fois) :
-1. Créer le dossier (Docker refuse un `subpath` absent ; `thp2-live` le crée
-   aussi, mais trop tard pour les autres conteneurs) :
-   `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/index`.
-2. Recoller `deploy/rust.compose.yml` dans Coolify (les montages `thp2/index`
-   ne changent rien tant que l'index n'est pas déplacé) ; `funrun.compose.yml`
-   n'a changé que par un commentaire.
-3. **funrun d'abord** (comme toujours) : son seccomp autorise maintenant
-   `readlink`/`access`, sans quoi un bac à sable ne peut pas ouvrir l'index
-   derrière le lien. Un funrun ancien face à l'index déplacé répond
-   `history_unavailable`.
-4. Puis rust : au démarrage, `thp2-live` copie l'index dans `index/` (octet
-   par octet, sous un verrou de lecture : quelques secondes par Go), passe la
-   copie en WAL et pose le lien ; journal
-   `{"index_migrated_to_wal": ..., "bytes": ..., "seconds": ...}`. La
-   collecte reprend ensuite (le trou de réception du redémarrage est noté
-   comme d'habitude). Pas de déplacement (journal
-   `index_wal_migration_error`, réessayé au démarrage suivant) si
-   `upgrade-hours`/`recurve-hours` tourne, ou si l'espace libre ne couvre pas
-   une copie de l'index + 10 % + 256 Mio. Les lecteurs ouverts sur l'ancien
-   fichier le gardent jusqu'à leur prochaine requête (le pool compare
-   l'inode) ; son espace revient quand le dernier l'a fermé.
+**Pourquoi l'ordre compte.** Les images rust et funrun d'avant ce changement
+ouvrent et referment leur propre descripteur d'`index.sqlite` à chaque
+requête (préchargement du B-tree) : sous Linux, fermer un descripteur d'un
+fichier retire tous les verrous POSIX du processus sur ce fichier, ceux de
+SQLite compris. En journal `DELETE` c'était déjà un défaut ; en WAL, un
+écrivain qui se ferme en se croyant le dernier peut alors vider le `-wal`
+qu'un tel lecteur lit encore (lectures en erreur, voire fausses). Aucun
+lecteur ancien ne doit donc lire l'index une fois en WAL. Les nouvelles
+images gardent ce descripteur ouvert (`index_file::handle`).
+
+**Liste de bascule** (une fois, dans cet ordre) :
+- [ ] Créer le dossier (Docker refuse un `subpath` absent ; `thp2-live` le
+  crée aussi, mais trop tard pour les autres conteneurs) :
+  `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/index`,
+  puis `ls -ld` : propriétaire 10001.
+- [ ] Recoller `deploy/rust.compose.yml` dans Coolify (montage `thp2/index`
+  en écriture dans thp2-order, thp2-derived, thp2-snapshots, thp2-burns,
+  token-api ; rien dans thp2-quotes). `funrun.compose.yml` : un commentaire
+  seulement (le recoller ou non, sans effet).
+- [ ] **funrun d'abord** (comme toujours) et vérifier qu'il tourne sur la
+  nouvelle image : son seccomp autorise `readlink`/`access`, sans quoi un bac
+  à sable ne peut pas ouvrir l'index derrière le lien (un funrun ancien face
+  à l'index déplacé répond `history_unavailable`).
+- [ ] **Arrêter toute la ressource rust** (Coolify : *Stop*), pour qu'aucun
+  ancien lecteur ne tourne quand `thp2-live` déplace l'index (un
+  `docker compose up` recrée `thp2-live` en premier, les anciens lecteurs
+  tournent encore pendant ce temps). Si on ne l'arrête pas : risque
+  transitoire, limité à la fenêtre où un ancien lecteur lit le nouvel index
+  et où un écrivain se ferme (redémarrage de `thp2-live`).
+- [ ] Déployer rust. Au démarrage, `thp2-live` copie l'index dans `index/`
+  (octet par octet, sous le verrou d'écriture du magasin
+  `index/write.lock` pris en exclusif : quelques secondes par Go), passe la
+  copie en WAL et pose le lien ; journal
+  `{"index_migrated_to_wal": ..., "bytes": ..., "seconds": ...}`. La
+  collecte reprend ensuite (le trou de réception du redémarrage est noté
+  comme d'habitude). Pas de déplacement (journal
+  `index_wal_migration_error`, réessayé au démarrage suivant) si un outil
+  écrit l'index (`split-token-rows`, `fill-hour-bounds`, `build-wallet-days`,
+  `drop-sigs`… : ils tiennent ce verrou en partagé), si
+  `upgrade-hours`/`recurve-hours` tourne, ou si l'espace libre ne couvre pas
+  une copie de l'index + 10 % + 256 Mio. Un outil lancé pendant le
+  déplacement attend sa fin, puis écrit le nouveau fichier.
+- [ ] Vérifier (ci-dessous).
 
 **Vérifier** : `sh_ 'ls -l /data/thp2/index.sqlite /data/thp2/index/'` (le
 lien, le fichier, son `-wal` et son `-shm`) ; dans les journaux de
@@ -1266,14 +1287,15 @@ moment. Attendu : 0 à quelques dizaines de Mo, avertissement
 (`"warning"` dans `index_wal`) au-delà d'1 Gio. `-shm` : 32 Kio par 4096
 pages du WAL (≈ 128 Kio pour 64 Mio).
 
-**Retour arrière** : une image rust plus ancienne lit et écrit l'index en WAL
-à travers le lien (SQLite garde le mode WAL du fichier) tant que les
-montages `thp2/index` restent ; ne pas les retirer. Pour revenir à un
-fichier simple, collecteur et lecteurs arrêtés :
-passer le fichier en `journal_mode=DELETE` (`sqlite3 /data/thp2/index.sqlite
-"PRAGMA journal_mode=DELETE"`, en 10001), puis
-`sh_ 'cd /data/thp2 && cp -L index.sqlite index.sqlite.plain && mv index.sqlite.plain index.sqlite && rm -f index/*'`
-(le collecteur actuel le redéplace à son démarrage).
+**Retour arrière** : d'abord revenir à un fichier simple en journal
+`DELETE`, **puis** seulement démarrer une image plus ancienne (elle ne doit
+jamais lire l'index en WAL, voir plus haut). Toute la ressource rust arrêtée
+(collecteur et lecteurs ; funrun aussi s'il revient à une image ancienne) :
+`sh_ 'cd /data/thp2 && sqlite3 index.sqlite "PRAGMA journal_mode=DELETE" && cp -L index.sqlite index.sqlite.plain && mv index.sqlite.plain index.sqlite && rm -f index/*'`
+(`sqlite3` en 10001 : `journal_mode=DELETE` vide le WAL dans le fichier ;
+vérifier ensuite `sqlite3 -readonly index.sqlite "PRAGMA journal_mode"` →
+`delete`). Les montages `thp2/index` peuvent rester. Une image actuelle
+redéplacerait l'index à son démarrage.
 
 **Sauvegarde** : copier `index.sqlite` *et* `index/` (le WAL peut contenir
 les derniers commits tant qu'un lecteur reste ouvert), ou

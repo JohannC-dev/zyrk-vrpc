@@ -37,7 +37,7 @@ assert live_mount['type'] == 'volume' and live_mount['source'] == 'thp2-data' an
 # en écriture ; priorité basse et plafonné pour ne pas affamer thp2-live.
 order = services['thp2-order']
 assert order['command'] == ['nice', '-n', '10', 'history2', 'order-hours', '/data/thp2', '--loop', '60']
-order_mount, order_rw = order['volumes']
+order_mount, order_rw, order_index = order['volumes']
 assert order_mount['type'] == 'volume' and order_mount['source'] == 'thp2-data' and order_mount['target'] == '/data'
 assert order_mount.get('read_only')
 assert order_rw['source'] == 'thp2-data' and order_rw['target'] == '/data/thp2/order'
@@ -49,7 +49,7 @@ assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
 # (cols.t2) en écriture ; priorité basse et plafonné comme thp2-order.
 derived = services['thp2-derived']
 assert derived['command'] == ['nice', '-n', '10', 'thp2-derived', 'fill', '/data/thp2', '--loop', '60']
-derived_mount, derived_rw = derived['volumes']
+derived_mount, derived_rw, derived_index = derived['volumes']
 assert derived_mount['source'] == 'thp2-data' and derived_mount['target'] == '/data' and derived_mount.get('read_only')
 assert derived_rw['source'] == 'thp2-data' and derived_rw['target'] == '/data/thp2/derived'
 assert derived_rw['volume']['subpath'] == 'thp2/derived' and not derived_rw.get('read_only')
@@ -59,7 +59,7 @@ assert derived['mem_limit'] and derived['cpus'] and 'healthcheck' not in derived
 # Instantanés de tokens : mêmes montages que thp2-derived (snap.t2 dans thp2/derived).
 snaps = services['thp2-snapshots']
 assert snaps['command'] == ['nice', '-n', '10', 'thp2-snapshots', 'fill', '/data/thp2', '--loop', '60']
-snaps_mount, snaps_rw = snaps['volumes']
+snaps_mount, snaps_rw, snaps_index = snaps['volumes']
 assert snaps_mount['source'] == 'thp2-data' and snaps_mount['target'] == '/data' and snaps_mount.get('read_only')
 assert snaps_rw['target'] == '/data/thp2/derived' and snaps_rw['volume']['subpath'] == 'thp2/derived'
 assert not snaps_rw.get('read_only') and snaps['read_only'] and 'thp2-live' in snaps['depends_on']
@@ -75,14 +75,23 @@ assert quotes['mem_limit'] and quotes['cpus'] and 'healthcheck' not in quotes
 # Burns SPL (SQD Portal) : le magasin en lecture seule, seul thp2/burns en écriture.
 burns = services['thp2-burns']
 assert burns['command'] == ['nice', '-n', '10', 'thp2-burns', '/data/thp2', '--loop', '60']
-burns_mount, burns_rw = burns['volumes']
+burns_mount, burns_rw, burns_index = burns['volumes']
 assert burns_mount['source'] == 'thp2-data' and burns_mount['target'] == '/data' and burns_mount.get('read_only')
 assert burns_rw['target'] == '/data/thp2/burns' and burns_rw['volume']['subpath'] == 'thp2/burns'
 assert not burns_rw.get('read_only') and burns['read_only'] and 'thp2-live' in burns['depends_on']
 assert burns['mem_limit'] and burns['cpus'] and 'healthcheck' not in burns
 assert 'thp2-burns' in (root / 'Dockerfile').read_text()
+# Index en WAL : chaque lecteur de l'index écrit son -shm, dans le seul
+# sous-dossier thp2/index monté en écriture ; thp2-quotes ne lit pas l'index.
+def index_rw(m):
+    return (m['type'] == 'volume' and m['source'] == 'thp2-data' and m['target'] == '/data/thp2/index'
+            and m.get('volume', {}).get('subpath') == 'thp2/index' and not m.get('read_only'))
+for m in (order_index, derived_index, snaps_index, burns_index):
+    assert index_rw(m), m
+assert not any(m['target'] == '/data/thp2/index' for m in quotes['volumes'])
 assert services['token-api']['read_only']
-mount, cache = services['token-api']['volumes']
+mount, api_index, cache = services['token-api']['volumes']
+assert index_rw(api_index), api_index
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']
 # The only place token-api writes (its root is read-only): replay runs and
 # SQLite's temporary files, on a volume of its own the image's `app` owns.
@@ -175,6 +184,8 @@ assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 # THP2 is the token-api volume, read-only here (thp2-live stays the only writer).
 thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
 assert len(thp2) == 1 and thp2[0]['read_only']
+# funrun reads the WAL index without writing its -shm (untrusted sandboxes): no index mount.
+assert not any(m.get('volume', {}).get('subpath') == 'thp2/index' for m in runtime['volumes'])
 assert funrun_config['volumes']['thp2-data']['external']
 # User storage lives on the writable funrun data volume (the root fs is read-only).
 storage_dir = runtime['environment']['FUNRUN_STORAGE_DIR']

@@ -152,7 +152,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                 scope.spawn(|| -> Result<()> {
                     lower_priority();
                     let store = Store::open(dir)?;
-                    let db = Connection::open(dir.join("index.sqlite"))?;
+                    let db = token_history::index_file::open_write(dir)?;
                     db.busy_timeout(std::time::Duration::from_secs(60))?;
                     loop {
                         let i = next.fetch_add(1, Ordering::SeqCst);
@@ -837,7 +837,7 @@ impl Background {
         self.running = Some(std::thread::spawn(move || {
             lower_priority();
             let step = (|| -> Result<bool> {
-                let db = Connection::open(dir.join("index.sqlite"))?;
+                let db = token_history::index_file::open_write(&dir)?;
                 db.busy_timeout(std::time::Duration::from_secs(60))?;
                 recompress_step(&dir, &db, &mut failures)
             })();
@@ -1051,7 +1051,7 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
     if token_history::thp2::store_id(&db).is_none() || wallet_days::epoch(&db).is_none() {
         // A store made before store ids or day index epochs (or whose epoch
         // row was removed): given them (one short write).
-        let rw = Connection::open(dir.join("index.sqlite"))?;
+        let rw = token_history::index_file::open_write(dir)?;
         rw.busy_timeout(std::time::Duration::from_secs(60))?;
         rw.execute_batch(token_history::thp2::STORE_ID)?;
         rw.execute_batch(wallet_days::EPOCH_INIT)?;
@@ -1238,7 +1238,7 @@ pub fn split_token_rows(dir: &Path, a: &Args) -> Result<()> {
         a.num("--max-bytes", token_history::thp2::SPLIT_BYTES_PER_COMMIT)?,
         a.num("--max-batches", u64::MAX)?,
     );
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     db.execute_batch("PRAGMA cache_size=-262144")?;
     let pages = |db: &Connection| -> Result<(i64, i64)> {
@@ -1308,7 +1308,7 @@ pub fn recompress(dir: &Path, a: &Args) -> Result<()> {
     let started = Instant::now();
     let _locks = writer_locks(dir)?;
     let max: usize = a.num("--max-hours", usize::MAX)?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     migrate_index(&db)?;
     let (mut n, mut before, mut after) = (0usize, 0u64, 0u64);
@@ -1708,7 +1708,7 @@ pub fn fill_hour_bounds(dir: &Path, a: &Args) -> Result<()> {
     let workers: usize = a.num("--workers", 1)?;
     ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
     let max: usize = a.num("--max-hours", usize::MAX)?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     hour_bounds::ensure_columns(&db)?;
     let mut todo = hour_bounds::pending(&db)?;
@@ -1755,7 +1755,7 @@ pub fn fill_hour_bounds(dir: &Path, a: &Args) -> Result<()> {
         total.failed.extend(r.failed);
         total.longest_commit_s = total.longest_commit_s.max(r.longest_commit_s);
     }
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     println!(
         "{}",
         json!({"hours": todo.len(), "written": total.written, "already_known": total.known,
@@ -1796,7 +1796,7 @@ impl BoundsFill {
         self.running = Some(std::thread::spawn(move || {
             lower_priority();
             let pass = (|| -> Result<()> {
-                let db = Connection::open(dir.join("index.sqlite"))?;
+                let db = token_history::index_file::open_write(&dir)?;
                 db.busy_timeout(std::time::Duration::from_secs(60))?;
                 let now = now_ms();
                 let todo: Vec<i64> = token_history::hour_bounds::pending(&db)?
@@ -2000,6 +2000,9 @@ pub fn drop_wallet_tables_with(
     // SQLite: the copy has every commit. Old layout: copied next to the
     // index, renamed over it, as before.
     let split = index_file::is_split(dir);
+    // No connection writes the index from the copy to the publication (a
+    // write meanwhile would be lost).
+    let exclusive = index_file::lock_exclusive(dir)?;
     // A journal next to the index is a write the collector did not finish:
     // the index must be recovered (by opening it read-write) before it is
     // copied, and no journal may be lying there once the copy replaces it.
@@ -2036,6 +2039,10 @@ pub fn drop_wallet_tables_with(
             "ATTACH DATABASE ?1 AS old",
             [path.to_str().context("path")?],
         )?;
+        // Possibly the index's last connection: its -wal and -shm stay.
+        if split {
+            index_file::persist_wal(&db, "old")?;
+        }
         db.busy_timeout(std::time::Duration::from_secs(60))?;
         let version: i64 = db.query_row("PRAGMA old.user_version", [], |r| r.get(0))?;
         ensure!(
@@ -2112,7 +2119,7 @@ pub fn drop_wallet_tables_with(
             journal.display()
         );
         if split {
-            index_file::publish(dir, &copy)?;
+            index_file::publish(dir, &copy, &exclusive)?;
         } else {
             token_history::thp2::rename_durable(&copy, &path)?;
         }
@@ -2160,7 +2167,7 @@ pub fn recurve_hours(dir: &Path, a: &Args) -> Result<()> {
     )?;
     lower_priority();
     let mut store = Store::open(dir)?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     let mut days: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for &h in store.hours.keys() {

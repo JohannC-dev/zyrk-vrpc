@@ -386,7 +386,12 @@ d'1 Gio. Remplacer l'index (migration, `drop-wallet-tables`) crée une
 nouvelle génération (un autre fichier, son propre `-wal`/`-shm`) puis
 renomme le lien : jamais un `-wal` laissé à côté d'un fichier qui n'est pas
 le sien. Les anciennes générations sont supprimées 10 min après le changement
-de lien. Un magasin de l'ancienne disposition (`index.sqlite` fichier,
+de lien. Toute connexion qui écrit l'index tient le verrou
+`index/write.lock` en partagé (`index_file::open_write`) et garde le `-wal`
+et le `-shm` à sa fermeture (`SQLITE_FCNTL_PERSIST_WAL` : les lecteurs en
+`-shm` lecture seule ne peuvent pas les recréer) ; remplacer le fichier
+(migration, `drop-wallet-tables`) tient ce verrou en exclusif, si bien
+qu'aucune écriture ne se perd dans un fichier remplacé. Un magasin de l'ancienne disposition (`index.sqlite` fichier,
 journal `DELETE`) est lu comme avant ; `history2 live` le copie dans
 `index/` au démarrage (copie octet par octet sous verrou de lecture, puis
 lien), sauf si `upgrade-hours`/`recurve-hours` tourne ou si l'espace manque

@@ -811,7 +811,7 @@ fn drop_sigs(dir: &Path, a: &Args) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64,
     )?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     let old: Vec<(i64, String, u64)> = db
         .prepare("SELECT hour,name,sig_bytes FROM hours WHERE sig_bytes>0 AND (hour+1)*3600000 <= ?1 ORDER BY hour")?
         .query_map([now_ms - keep * 3_600_000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1045,7 +1045,7 @@ const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT N
 /// Opens (or creates) a store for appending. Loads the address dictionary and
 /// truncates `addrs.bin` to the committed keys (an interrupted append may have
 /// written ids that no committed block references).
-fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
+fn open_rw(dir: &Path) -> Result<(token_history::index_file::Writer, Dict, usize)> {
     let db = open_index(dir)?;
     let (dict, n) = load_dict(dir, &db)?;
     Ok((db, dict, n))
@@ -1065,7 +1065,7 @@ const INDEX_BUSY: std::time::Duration = std::time::Duration::from_secs(30);
 /// WAL mode in `index/` ([`token_history::index_file`]); one of the old
 /// layout (a plain file, rollback journal) is moved there by `live` at its
 /// start ([`migrate_to_wal`]), before any other connection of the collector.
-fn open_index(dir: &Path) -> Result<Connection> {
+fn open_index(dir: &Path) -> Result<token_history::index_file::Writer> {
     use token_history::index_file;
     let fresh = fs::symlink_metadata(dir.join("index.sqlite")).is_err();
     fs::create_dir_all(dir.join("hours"))?;
@@ -1097,11 +1097,16 @@ fn open_index(dir: &Path) -> Result<Connection> {
 /// Moves an index of the old layout into `index/` in WAL mode
 /// ([`token_history::index_file::migrate`]), at the collector's start:
 /// `live`, `live/run.lock` held, before it opens the index or starts the
-/// materializer (no other connection of the collector to the old file). Skipped, the store left as
-/// it is (read and written as before, with a rollback journal), while
-/// `upgrade-hours` or `recurve-hours` runs (their connection to the old file
-/// would lose its writes), or without room for the copy; logged, tried again
-/// at the next start.
+/// materializer. The copy and the new link are made under the store's
+/// write lock held exclusive (`index/write.lock`): every connection that
+/// writes the index (the collector's, `split-token-rows`,
+/// `fill-hour-bounds`, `build-wallet-days`, `drop-sigs`, `recurve-hours`…)
+/// holds it shared, so none writes the old file meanwhile (its writes
+/// would be lost), and one opened during the move waits, then writes the
+/// new file. Skipped, the store left as it is (read and written as before,
+/// with a rollback journal), while such a connection is open, while
+/// `upgrade-hours` or `recurve-hours` runs, or without room for the copy;
+/// logged, tried again at the next start.
 fn migrate_to_wal(dir: &Path) {
     use token_history::index_file;
     if index_file::is_split(dir) || !dir.join("index.sqlite").exists() {
@@ -2596,7 +2601,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
         .try_lock()
         .map_err(|_| anyhow::anyhow!("another live ingester holds {}", lock.display()))?;
     // Before any connection of the collector to the index, the
-    // materializer not started yet: nothing writes the old file.
+    // materializer not started yet (other writers: the write lock).
     fs::create_dir_all(dir.join(token_history::index_file::DIR))?;
     let _ = token_history::index_file::sweep_temp(dir);
     migrate_to_wal(dir);
@@ -2918,7 +2923,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         }
     }
     drop(s);
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     let t = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
     let layout = TokenLayout::of(&t)?;
     for name in names {
@@ -5429,7 +5434,7 @@ mod storage_v2_tests {
     }
 
     /// A store of version 1 that still holds the wallet tables of version 0.
-    fn with_old_tables(d: &Path) -> Result<(Connection, Dict, usize)> {
+    fn with_old_tables(d: &Path) -> Result<(token_history::index_file::Writer, Dict, usize)> {
         let (db, dict, mut persisted) = open_rw(d)?;
         let base = 500_000 * 24;
         add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
