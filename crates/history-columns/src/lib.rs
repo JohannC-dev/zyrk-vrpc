@@ -44,6 +44,7 @@ mod ahead;
 mod allhours;
 mod b58;
 mod batch;
+pub mod checks;
 pub mod compute;
 mod days;
 pub mod derived;

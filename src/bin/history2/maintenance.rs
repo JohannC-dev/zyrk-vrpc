@@ -1612,6 +1612,7 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
                 token_history::thp2::DERIVED_BUILDING,
                 token_history::derived_summary::BUILDING,
                 token_history::thp2::SIGNALS_BUILDING,
+                token_history::coverage_checks::BUILDING,
             ] {
                 let building = e.path().join(b);
                 if age_ms(&building) >= STALE_AFTER_MS && fs::remove_file(&building).is_ok() {

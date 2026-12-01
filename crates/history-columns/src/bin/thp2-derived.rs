@@ -3,13 +3,21 @@
 //! `ctx.compute` instead of the hours' blocks.
 //!
 //! ```text
-//! thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]
+//! thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--checks-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]
 //! thp2-derived build DIR --hours NAME,... [--force]
 //! thp2-derived status DIR [--verbose] [--full]
 //! thp2-derived verify DIR [--hours NAME,...] [--sample N]
 //! thp2-derived signals-status DIR [--verbose]
 //! thp2-derived signals-build DIR --hours NAME,... [--force]
+//! thp2-derived checks-status DIR [--verbose]
+//! thp2-derived checks-build DIR --hours NAME,... [--force]
 //! ```
+//!
+//! Each `fill` pass then writes the completeness checks of the sealed
+//! hours (`history_columns::checks`, `derived/<name>/checks.t2`, read by
+//! `coverage.checks`), oldest first (an hour's file needs the one of the
+//! hour before), at most `--checks-max-hours` per pass (default 24);
+//! `checks-status` and `checks-build` are its `status` and `build`.
 //!
 //! Each `fill` pass also writes the manipulation signals of the sealed
 //! hours whose next hour is sealed (`history_columns::signals`,
@@ -106,6 +114,7 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
     let _lock = fill_lock(dir)?;
     let max = num(args, "--max-hours", u64::MAX)?;
     let signals_max = num(args, "--signals-max-hours", 8)?;
+    let checks_max = num(args, "--checks-max-hours", 24)?;
     let oldest = flag(args, "--oldest-first");
     let every = opt(args, "--loop").map(str::parse::<u64>).transpose()?;
     let check = num(args, "--check-hours", 4)?;
@@ -186,6 +195,7 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
                 "checked": checks, "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
         );
         signals_pass(&mut signals, now_hour, signals_max);
+        checks_pass(dir, checks_max);
         match every {
             Some(s) => std::thread::sleep(std::time::Duration::from_secs(s.max(1))),
             None => return Ok(()),
@@ -219,6 +229,83 @@ fn signals_pass(b: &mut history_columns::signals::Builder, now_hour: i64, max: u
         ),
         Err(e) => eprintln!("{}", json!({"signals_error": format!("{e:#}")})),
     }
+}
+
+/// The checks files due (`fill`): errors are logged, never fatal.
+fn checks_pass(dir: &Path, max: u64) {
+    use history_columns::checks::{Builder, Built};
+    let t = Instant::now();
+    let r = Builder::open(dir).and_then(|mut b| {
+        b.fill(max, &mut |h, r| {
+            let name = hour_name(h * HOUR_MS);
+            match r {
+                Ok(Built::Written { .. }) => {
+                    eprintln!("{}", json!({"checks": name, "result": r.as_ref().ok()}))
+                }
+                Ok(Built::Skipped(why)) => {
+                    eprintln!("{}", json!({"checks_skipped": name, "why": why}))
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "{}",
+                    json!({"checks_error": name, "error": format!("{e:#}")})
+                ),
+            }
+        })
+    });
+    match r {
+        Ok(st) => println!(
+            "{}",
+            json!({"checks_fill": st, "seconds": t.elapsed().as_secs_f64()})
+        ),
+        Err(e) => eprintln!("{}", json!({"checks_error": format!("{e:#}")})),
+    }
+}
+
+fn checks_status(dir: &Path, args: &[String]) -> Result<()> {
+    use history_columns::checks::{Builder, Status};
+    let verbose = flag(args, "--verbose");
+    let b = Builder::open(dir)?;
+    let (mut current, mut due, mut waiting, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    for h in b.hours()? {
+        let st = b.status(h)?;
+        let name = hour_name(h * HOUR_MS);
+        match &st {
+            Status::Current => {
+                current += 1;
+                bytes += std::fs::metadata(history_columns::checks::path(dir, &name))
+                    .map_or(0, |m| m.len());
+            }
+            Status::Due(_) => due += 1,
+            Status::Waiting(_) => waiting += 1,
+            Status::NotStored => continue,
+        }
+        if verbose {
+            println!("{}", json!({"hour": name, "state": st}));
+        }
+    }
+    println!(
+        "{}",
+        json!({"current": current, "due": due, "waiting": waiting, "bytes": bytes,
+            "bytes_per_current_hour": if current > 0 { bytes / current } else { 0 }})
+    );
+    Ok(())
+}
+
+fn checks_build(dir: &Path, args: &[String]) -> Result<()> {
+    let hours = hours_of(args)?.context("--hours NAME,... is required")?;
+    let force = flag(args, "--force");
+    let _lock = fill_lock(dir)?;
+    let mut b = history_columns::checks::Builder::open(dir)?;
+    for h in hours {
+        let t = Instant::now();
+        let r = b.build(h, force)?;
+        println!(
+            "{}",
+            json!({"hour": hour_name(h * HOUR_MS), "result": r, "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
+    Ok(())
 }
 
 fn signals_status(dir: &Path, args: &[String]) -> Result<()> {
@@ -368,13 +455,17 @@ fn main() -> Result<()> {
         (Some("verify"), Some(d)) => verify(d, &args[3..]),
         (Some("signals-status"), Some(d)) => signals_status(d, &args[3..]),
         (Some("signals-build"), Some(d)) => signals_build(d, &args[3..]),
+        (Some("checks-status"), Some(d)) => checks_status(d, &args[3..]),
+        (Some("checks-build"), Some(d)) => checks_build(d, &args[3..]),
         _ => bail!(
-            "usage: thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
+            "usage: thp2-derived fill DIR [--max-hours N] [--signals-max-hours N] [--checks-max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
              | build DIR --hours NAME,... [--force]\n\
              | status DIR [--verbose] [--full]\n\
              | verify DIR [--hours NAME,...] [--sample N]\n\
              | signals-status DIR [--verbose]\n\
-             | signals-build DIR --hours NAME,... [--force]"
+             | signals-build DIR --hours NAME,... [--force]\n\
+             | checks-status DIR [--verbose]\n\
+             | checks-build DIR --hours NAME,... [--force]"
         ),
     }
 }
