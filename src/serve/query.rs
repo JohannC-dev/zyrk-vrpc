@@ -408,7 +408,7 @@ pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrd
         v.as_ref()
             .map(|v| json!({"value":v,"source":"pumpapi","kind":"provider_reported_unvalidated"}))
     };
-    json!({"id":id,"mint":op.mint,"pool":op.pool_id,"protocol":crate::pumpapi::protocol_public_name(&op.protocol),
+    let mut item = json!({"id":id,"mint":op.mint,"pool":op.pool_id,"protocol":crate::pumpapi::protocol_public_name(&op.protocol),
         "trader":op.trader,"signature":op.signature,"side":if op.side==Side::Buy{"buy"}else{"sell"},
         "token":{"raw":op.token_raw.to_string(),"amount":dec_text(op.token_raw as i128,op.decimals as u32),"decimals":op.decimals},
         "quote":{"mint":op.quote_mint,"raw":op.quote_raw.to_string(),"amount":dec_text(op.quote_raw as i128,op.quote_decimals as u32),"decimals":op.quote_decimals},
@@ -421,7 +421,17 @@ pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrd
             "price":price(&op.price),"priceSol":price(&op.price_sol),"priceUsd":price(&op.price_usd),"quotePriceUsd":price(&op.quote_price_usd),"quotePriceSol":price(&op.quote_price_sol)},
         "usdValue":op.usd_micro.map(|u|json!({"amount":dec_text(u as i128,6),"method":"quoteAmount*quotePriceUsd","validated":false})),
         "publishSeq":null,"cumulativeQuoteRawAfter":null,
-        "market":op.market.as_deref()})
+        "market":op.market.as_deref()});
+    // Router trade: the wallet whose tokens moved (`crate::router_hops`),
+    // only when known.
+    if let Some(w) = &op.token_owner {
+        let k = match op.side {
+            Side::Buy => crate::router_hops::RECIPIENT,
+            Side::Sell => crate::router_hops::SOURCE,
+        };
+        item[k] = w.as_str().into();
+    }
+    item
 }
 
 /// `HourBatch::op` of a pool event (`funrun_proto::columns::EVENT_OP`).
@@ -2481,6 +2491,10 @@ pub fn token_transfers(
                 Vec::new()
             }
         };
+        // A live journal holds the hops the provider also sent as transfers
+        // (`transfers.t2` has them dropped already).
+        let mut trs = trs;
+        crate::transfers::drop_duplicate_hops(&mut trs);
         for t in trs {
             if t.time_ms < since || t.time_ms >= until {
                 continue;
@@ -2488,24 +2502,25 @@ pub fn token_transfers(
             let amount_raw = decimals
                 .and_then(|d| ops::raw_units(&Value::String(t.amount.clone()), d))
                 .map(|n| n.to_string());
-            hour_rows.push((
-                t.slot,
-                t.time_ms,
-                0,
-                json!({
-                    "kind": "transfer",
-                    "mint": t.mint,
-                    "from": t.from,
-                    "to": t.to,
-                    "amount": t.amount,
-                    "amountRaw": amount_raw,
-                    "decimals": decimals,
-                    "slot": t.slot,
-                    "timeMs": t.time_ms,
-                    "signer": t.signer,
-                    "signature": t.signature,
-                }),
-            ));
+            let mut item = json!({
+                "kind": "transfer",
+                "mint": t.mint,
+                "from": t.from,
+                "to": t.to,
+                "amount": t.amount,
+                "amountRaw": amount_raw,
+                "decimals": decimals,
+                "slot": t.slot,
+                "timeMs": t.time_ms,
+                "signer": t.signer,
+                "signature": t.signature,
+            });
+            // A router hop (`crate::router_hops`): derived from a trade's
+            // balances, not a transfer instruction.
+            if let Some(k) = &t.kind {
+                item["derivedFrom"] = k.as_str().into();
+            }
+            hour_rows.push((t.slot, t.time_ms, 0, item));
         }
         if sealed {
             match crate::transfers::read_burns_for_mint_opt(dir, hour, mint) {

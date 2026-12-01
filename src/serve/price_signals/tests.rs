@@ -19,6 +19,7 @@ fn op(t: i64, price: i64) -> Op {
         protocol: "pump".into(),
         quote_mint: SOL_MINT.into(),
         trader: None,
+        token_owner: None,
         side: Side::Buy,
         token_raw: 1_000_000,
         quote_raw: price * MIN_QUOTE_RAW,

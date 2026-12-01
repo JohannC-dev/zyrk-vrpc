@@ -125,6 +125,13 @@ fn main() -> Result<()> {
                 } else {
                     sells += 1
                 }
+                // Every 500th hop, to check against the chain.
+                if (buys + sells) % 500 == 1 {
+                    eprintln!(
+                        "hop {sig} mint {} trader {} owner {} raw {} buy {}",
+                        v["mint"], h.trader, h.owner, h.raw, h.buy
+                    );
+                }
                 if h.owner == signer {
                     owner_signer += 1
                 } else {
