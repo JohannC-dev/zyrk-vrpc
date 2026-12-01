@@ -1,4 +1,5 @@
 pub mod btree;
+pub mod chain_check;
 pub mod decode;
 pub mod derived_summary;
 pub mod history;

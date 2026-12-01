@@ -1404,7 +1404,7 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
 /// Archive files of a run: local copies, the store's archive cache
 /// ([`ARCHIVE_CACHE`], kept for the seals the run asks for, up to `cap`
 /// bytes), or downloads to `work` deleted after use.
-struct Archives<'a> {
+pub(super) struct Archives<'a> {
     store: &'a Path,
     work: &'a Path,
     local: HashMap<String, std::path::PathBuf>,
@@ -2129,13 +2129,23 @@ fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol
 
 /// Every patch of the store whose request (`<hour> chain:<sha8>`) is not in
 /// `live/repair_requests` is asked; how many were.
-fn request_all_patches(dir: &Path) -> Result<usize> {
+/// Asks a seal for each patch without its request, among those unchanged
+/// for at least `settled_ms` (file time).
+fn request_all_patches(dir: &Path, settled_ms: i64) -> Result<usize> {
     let mut asked = 0;
     let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
         return Ok(0);
     };
     let mut names: Vec<String> = rd
         .flatten()
+        .filter(|e| {
+            settled_ms <= 0
+                || e.metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d.as_millis() as i64 >= settled_ms)
+        })
         .filter_map(|e| {
             e.file_name()
                 .to_str()?
@@ -2373,13 +2383,13 @@ fn build_found(
 /// The work files of a run: what phase 1 found (`found` lines), the
 /// candidates finished (`done`) and the transactions turned into patch rows
 /// (`applied`), one JSON line each, appended durably.
-struct Journal {
+pub(super) struct Journal {
     path: std::path::PathBuf,
     file: File,
 }
 
 impl Journal {
-    fn open(path: std::path::PathBuf) -> Result<Journal> {
+    pub(super) fn open(path: std::path::PathBuf) -> Result<Journal> {
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2477,7 +2487,6 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let dry = flag("--dry-run");
     let mut journal = Journal::open(work.join("found.jsonl"))?;
     let mut notes: Vec<Value> = Vec::new();
     let mut summary = json!({});
@@ -2509,159 +2518,23 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             a.opt("--candidates").is_some() || a.opt("--from-order").is_some(),
             "chain-backfill needs --candidates FILE, --from-order HOURS or --apply-only"
         );
-        let done: HashSet<String> = journal
-            .lines()
-            .into_iter()
-            .filter_map(|v| v["done"].as_str().map(str::to_owned))
-            .collect();
-        let before = cands.len();
-        cands.retain(|c| !done.contains(&c.key()));
-        // Relanded candidates without signatures: the phantom rows of their
-        // slots, from their hour's archive (each hour read once).
-        let mut phantoms: HashMap<(i64, u64), Vec<Value>> = HashMap::new();
-        let mut need: BTreeMap<i64, Want> = BTreeMap::new();
-        for c in &cands {
-            if let Candidate::Relanded {
-                hour,
-                skipped_slot,
-                signatures: None,
-            } = c
-            {
-                need.entry(*hour).or_default().slots.insert(*skipped_slot);
-            }
-        }
-        for (h, w) in need {
-            if let Some(a) = arch.load(h, &w)? {
-                for s in w.slots {
-                    phantoms.insert((h, s), a.at_slots.get(&s).cloned().unwrap_or_default());
-                }
-            }
-        }
-        // Ordered so that the store templates of one hour are read together.
-        cands.sort_by_key(|c| match c {
-            Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
-            Candidate::Relanded { hour, .. } => (*hour, String::new()),
-            Candidate::MissedBlock { hour, slot } => (hour.unwrap_or(0), slot.to_string()),
-        });
-        let mut templates = Templates::open(dir);
-        let max_pages: usize = a.num("--max-pages", 50)?;
-        let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
-        let t0 = Instant::now();
-        for (k, c) in cands.iter().enumerate() {
-            let key = c.key();
-            let r = match c {
-                Candidate::Relanded {
-                    hour,
-                    skipped_slot,
-                    signatures,
-                } => {
-                    let ph = phantoms
-                        .get(&(*hour, *skipped_slot))
-                        .cloned()
-                        .unwrap_or_default();
-                    let sigs: Vec<String> = match signatures {
-                        Some(s) => s.clone(),
-                        None => {
-                            let mut seen = HashSet::new();
-                            ph.iter()
-                                .filter_map(|r| r["signature"].as_str().map(str::to_owned))
-                                .filter(|s| seen.insert(s.clone()))
-                                .collect()
-                        }
-                    };
-                    collect_relanded(
-                        &mut calls,
-                        &mut templates,
-                        &key,
-                        *hour,
-                        *skipped_slot,
-                        &sigs,
-                        &ph,
-                    )
-                }
-                Candidate::Break {
-                    hour,
-                    mint,
-                    pool,
-                    prev_slot,
-                    next_slot,
-                    prev_sig,
-                    next_sig,
-                    prev_ms,
-                    reserve_diff,
-                } => collect_break(
-                    &mut calls,
-                    &mut templates,
-                    &key,
-                    *hour,
-                    mint,
-                    pool,
-                    (*prev_slot, *next_slot),
-                    (prev_sig, next_sig),
-                    (*prev_ms, *reserve_diff),
-                    max_pages,
-                ),
-                Candidate::MissedBlock { slot, .. } => {
-                    collect_missed_block(&mut calls, &mut templates, &key, *slot)
-                }
-            };
-            match r {
-                Ok(o) => {
-                    for n in o.notes {
-                        note(&mut notes, &key, n);
-                    }
-                    found_n += o.found.len();
-                    let mut lines: Vec<Value> = o
-                        .found
-                        .iter()
-                        .map(|f| Ok(json!({"found": serde_json::to_value(f)?})))
-                        .collect::<Result<_>>()?;
-                    if o.complete {
-                        lines.push(json!({"done": key}));
-                    } else {
-                        incomplete += 1;
-                    }
-                    journal.write(&lines)?;
-                }
-                // A refused key stops the run (every candidate would fail).
-                Err(e)
-                    if ["HTTP 401", "HTTP 403"]
-                        .iter()
-                        .any(|c| format!("{e:#}").contains(c)) =>
-                {
-                    return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
-                }
-                Err(e) => {
-                    failed += 1;
-                    note(&mut notes, &key, json!({"error": format!("{e:#}")}));
-                }
-            }
-            if (k + 1) % 100 == 0 {
-                eprintln!(
-                    "{}",
-                    json!({"chain_backfill_progress": k + 1, "of": cands.len(), "found": found_n,
-                        "seconds": t0.elapsed().as_secs_f64(), "rpc": calls.stats()})
-                );
-            }
-        }
-        summary["candidates"] = json!({"given": before, "done_before": before - cands.len(),
-            "searched": cands.len(), "failed": failed, "incomplete": incomplete,
-            "transactions_found": found_n});
+        summary["candidates"] = collect(
+            dir,
+            &mut calls,
+            &mut arch,
+            &mut journal,
+            &mut notes,
+            cands,
+            a.num("--max-pages", 50)?,
+            &mut |_| true,
+        )?
+        .summary;
     }
     if flag("--collect-only") {
         summary["rpc"] = calls.stats();
         println!("{summary}");
         return Ok(());
     }
-    // Phase 2, under the patch lock (one writer of the patches at a time).
-    fs::create_dir_all(dir.join(PATCH_DIR))?;
-    let lock = File::create(dir.join(PATCH_DIR).join(".lock"))?;
-    lock.lock()?;
-    let lines = journal.lines();
-    let applied: HashSet<String> = lines
-        .iter()
-        .filter_map(|v| v["applied"].as_str().map(str::to_owned))
-        .collect();
     // `--apply-hours FROM,TO` (hour names): only the transactions whose
     // block is in these hours, so that a batch of seals fits the archive
     // cache (the writer consumes it before the next batch).
@@ -2672,6 +2545,89 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         }
         None => None,
     };
+    let dry = flag("--dry-run");
+    let request = if dry || flag("--no-request") {
+        Request::Never
+    } else {
+        Request::All
+    };
+    let applied = apply(
+        dir,
+        &mut calls,
+        &mut arch,
+        &mut journal,
+        &mut notes,
+        range,
+        dry,
+        request,
+    )?;
+    let sealed = applied.patched;
+    if let Some(o) = applied.summary.as_object() {
+        for (k, v) in o {
+            summary[k] = v.clone();
+        }
+    }
+    arch.tidy(&sealed);
+    // Appended, by run.
+    let run_id = format!("{}-{}", now_ms(), std::process::id());
+    append_lines(
+        &work.join("notes.jsonl"),
+        &notes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n["run"] = run_id.clone().into();
+                n.to_string()
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    summary["notes"] = notes.len().into();
+    summary["rpc"] = calls.stats();
+    println!("{summary}");
+    Ok(())
+}
+
+/// When [`apply`] asks the writer to seal the patched hours again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Never,
+    /// Every patch without its request.
+    All,
+    /// Patches unchanged for this many ms (several rounds of repair of one
+    /// hour grouped into one seal).
+    Settled(i64),
+}
+
+/// What [`apply`] did: its summary, the hours patched, the transactions
+/// found but not built (archive not published, no template), by signature.
+pub(super) struct Applied {
+    pub summary: Value,
+    pub patched: BTreeSet<i64>,
+    pub pending: Vec<String>,
+}
+
+/// Phase 2, under the patch lock (one writer of the patches at a time):
+/// the transactions found and not applied (in `range` of block hours) built
+/// into rows over their archive hours, merged into the patches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply(
+    dir: &Path,
+    calls: &mut Calls,
+    arch: &mut Archives,
+    journal: &mut Journal,
+    notes: &mut Vec<Value>,
+    range: Option<(i64, i64)>,
+    dry: bool,
+    request: Request,
+) -> Result<Applied> {
+    fs::create_dir_all(dir.join(PATCH_DIR))?;
+    let lock = File::create(dir.join(PATCH_DIR).join(".lock"))?;
+    lock.lock()?;
+    let lines = journal.lines();
+    let applied: HashSet<String> = lines
+        .iter()
+        .filter_map(|v| v["applied"].as_str().map(str::to_owned))
+        .collect();
     let mut found: Vec<Found> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for v in &lines {
@@ -2702,13 +2658,13 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             }
         }
     }
-    let no_request = flag("--no-request");
+    let mut summary = json!({});
     // Patches of an earlier run cut before its requests: asked now.
-    if !dry && !no_request {
-        summary["reseal_requested_earlier_patches"] = request_all_patches(dir)?.into();
+    if request == Request::All {
+        summary["reseal_requested_earlier_patches"] = request_all_patches(dir, 0)?.into();
     }
     let mut seen = patched(dir)?;
-    let (rows, done) = build_found(&mut calls, &mut arch, &found, &mut seen, &mut notes)?;
+    let (rows, done) = build_found(calls, arch, &found, &mut seen, notes)?;
     let mut hours = Vec::new();
     let mut sealed = BTreeSet::new();
     let store = Store::open(dir).ok();
@@ -2723,7 +2679,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         }
         let (added, refused, sha) = merge_patch(dir, &name, rows)?;
         for r in refused {
-            note(&mut notes, &name, json!({"refused_row": r}));
+            note(notes, &name, json!({"refused_row": r}));
         }
         sealed.insert(*h);
         hours.push(
@@ -2742,31 +2698,202 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         )?;
         // One request per patched hour, at the end: every hour asked once,
         // stored or not yet (the writer seals it once it is).
-        if !no_request {
-            summary["reseal_requested"] = request_all_patches(dir)?.into();
+        match request {
+            Request::All => summary["reseal_requested"] = request_all_patches(dir, 0)?.into(),
+            Request::Settled(ms) => {
+                summary["reseal_requested"] = request_all_patches(dir, ms)?.into()
+            }
+            Request::Never => {}
         }
     }
     drop(lock);
-    arch.tidy(&sealed);
-    // Appended, by run.
-    let run_id = format!("{}-{}", now_ms(), std::process::id());
-    append_lines(
-        &work.join("notes.jsonl"),
-        &notes
-            .iter()
-            .map(|n| {
-                let mut n = n.clone();
-                n["run"] = run_id.clone().into();
-                n.to_string()
-            })
-            .collect::<Vec<_>>(),
-    )?;
     summary["transactions_built"] = done.len().into();
     summary["hours"] = hours.into();
-    summary["notes"] = notes.len().into();
-    summary["rpc"] = calls.stats();
-    println!("{summary}");
-    Ok(())
+    let pending = found
+        .iter()
+        .map(|f| f.sig.clone())
+        .filter(|s| !done.contains(s))
+        .collect();
+    Ok(Applied {
+        summary,
+        patched: sealed,
+        pending,
+    })
+}
+
+/// What [`collect`] did: its summary, the candidates finished, those that
+/// failed or did not finish (tried again later), and those left for lack
+/// of budget.
+pub(super) struct Collected {
+    pub summary: Value,
+    pub done: Vec<String>,
+    pub failed: Vec<String>,
+    pub left: Vec<Candidate>,
+}
+
+/// Phase 1: each candidate not done yet is searched on the chain and its
+/// transactions journaled; `go_on` is asked before each one (a budget).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect(
+    dir: &Path,
+    calls: &mut Calls,
+    arch: &mut Archives,
+    journal: &mut Journal,
+    notes: &mut Vec<Value>,
+    mut cands: Vec<Candidate>,
+    max_pages: usize,
+    go_on: &mut dyn FnMut(&Calls) -> bool,
+) -> Result<Collected> {
+    let done: HashSet<String> = journal
+        .lines()
+        .into_iter()
+        .filter_map(|v| v["done"].as_str().map(str::to_owned))
+        .collect();
+    let before = cands.len();
+    cands.retain(|c| !done.contains(&c.key()));
+    // Relanded candidates without signatures: the phantom rows of their
+    // slots, from their hour's archive (each hour read once).
+    let mut phantoms: HashMap<(i64, u64), Vec<Value>> = HashMap::new();
+    let mut need: BTreeMap<i64, Want> = BTreeMap::new();
+    for c in &cands {
+        if let Candidate::Relanded {
+            hour,
+            skipped_slot,
+            signatures: None,
+        } = c
+        {
+            need.entry(*hour).or_default().slots.insert(*skipped_slot);
+        }
+    }
+    for (h, w) in need {
+        if let Some(a) = arch.load(h, &w)? {
+            for s in w.slots {
+                phantoms.insert((h, s), a.at_slots.get(&s).cloned().unwrap_or_default());
+            }
+        }
+    }
+    // Ordered so that the store templates of one hour are read together.
+    cands.sort_by_key(|c| match c {
+        Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
+        Candidate::Relanded { hour, .. } => (*hour, String::new()),
+        Candidate::MissedBlock { hour, slot } => (hour.unwrap_or(0), slot.to_string()),
+    });
+    let mut templates = Templates::open(dir);
+    let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
+    let (mut searched, mut done_now, mut failed_keys) = (0usize, Vec::new(), Vec::new());
+    let t0 = Instant::now();
+    for (k, c) in cands.iter().enumerate() {
+        if !go_on(calls) {
+            break;
+        }
+        searched = k + 1;
+        let key = c.key();
+        let r = match c {
+            Candidate::Relanded {
+                hour,
+                skipped_slot,
+                signatures,
+            } => {
+                let ph = phantoms
+                    .get(&(*hour, *skipped_slot))
+                    .cloned()
+                    .unwrap_or_default();
+                let sigs: Vec<String> = match signatures {
+                    Some(s) => s.clone(),
+                    None => {
+                        let mut seen = HashSet::new();
+                        ph.iter()
+                            .filter_map(|r| r["signature"].as_str().map(str::to_owned))
+                            .filter(|s| seen.insert(s.clone()))
+                            .collect()
+                    }
+                };
+                collect_relanded(
+                    calls,
+                    &mut templates,
+                    &key,
+                    *hour,
+                    *skipped_slot,
+                    &sigs,
+                    &ph,
+                )
+            }
+            Candidate::Break {
+                hour,
+                mint,
+                pool,
+                prev_slot,
+                next_slot,
+                prev_sig,
+                next_sig,
+                prev_ms,
+                reserve_diff,
+            } => collect_break(
+                calls,
+                &mut templates,
+                &key,
+                *hour,
+                mint,
+                pool,
+                (*prev_slot, *next_slot),
+                (prev_sig, next_sig),
+                (*prev_ms, *reserve_diff),
+                max_pages,
+            ),
+            Candidate::MissedBlock { slot, .. } => {
+                collect_missed_block(calls, &mut templates, &key, *slot)
+            }
+        };
+        match r {
+            Ok(o) => {
+                for n in o.notes {
+                    note(notes, &key, n);
+                }
+                found_n += o.found.len();
+                let mut lines: Vec<Value> = o
+                    .found
+                    .iter()
+                    .map(|f| Ok(json!({"found": serde_json::to_value(f)?})))
+                    .collect::<Result<_>>()?;
+                if o.complete {
+                    lines.push(json!({"done": key}));
+                    done_now.push(key.clone());
+                } else {
+                    incomplete += 1;
+                    failed_keys.push(key.clone());
+                }
+                journal.write(&lines)?;
+            }
+            // A refused key stops the run (every candidate would fail).
+            Err(e)
+                if ["HTTP 401", "HTTP 403"]
+                    .iter()
+                    .any(|c| format!("{e:#}").contains(c)) =>
+            {
+                return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
+            }
+            Err(e) => {
+                failed += 1;
+                failed_keys.push(key.clone());
+                note(notes, &key, json!({"error": format!("{e:#}")}));
+            }
+        }
+        if (k + 1) % 100 == 0 {
+            eprintln!(
+                "{}",
+                json!({"chain_backfill_progress": k + 1, "of": cands.len(), "found": found_n,
+                    "seconds": t0.elapsed().as_secs_f64(), "rpc": calls.stats()})
+            );
+        }
+    }
+    Ok(Collected {
+        summary: json!({"given": before, "done_before": before - cands.len(),
+            "searched": searched, "failed": failed, "incomplete": incomplete,
+            "transactions_found": found_n, "stopped_by_budget": cands.len() - searched}),
+        done: done_now,
+        failed: failed_keys,
+        left: cands[searched..].to_vec(),
+    })
 }
 
 /// Default work directory, in the store: kept across runs. Never under
@@ -3961,8 +4088,8 @@ mod tests {
         let (_, _, sha) = merge_patch(d, "2026-11-27-10", std::slice::from_ref(&row))?;
         merge_patch(d, "2026-11-27-11", &[row])?;
         request_reseal(d, hour_id("2026-11-27-10")?, &sha)?;
-        assert_eq!(request_all_patches(d)?, 1);
-        assert_eq!(request_all_patches(d)?, 0);
+        assert_eq!(request_all_patches(d, 0)?, 1);
+        assert_eq!(request_all_patches(d, 0)?, 0);
         assert_eq!(
             repair_keys(&fs::read_to_string(d.join("live/repair_requests"))?).len(),
             2
