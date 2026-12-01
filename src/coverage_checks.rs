@@ -152,12 +152,16 @@ pub struct PoolEnd {
     pub trail: Option<(i128, i128, u64)>,
 }
 
+/// A stored hour's identity: its content revision and content hash.
+pub type Identity = ([u8; 32], Option<[u8; 32]>);
+
 /// What a file was computed from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Deps {
     pub revision: [u8; 32],
     pub seal: Option<[u8; 32]>,
     /// The previous hour: revision, content hash, chain digest of its file.
+    #[allow(clippy::type_complexity)]
     pub prev: Option<([u8; 32], Option<[u8; 32]>, [u8; 32])>,
     /// Digest of the tail of `order.t2` when the counts include it.
     pub order: Option<[u8; 32]>,
@@ -540,7 +544,7 @@ impl std::fmt::Display for Unusable {
 }
 
 /// Revision and content hash of a stored hour.
-pub fn identity(db: &Connection, hour: i64) -> Result<Option<([u8; 32], Option<[u8; 32]>)>> {
+pub fn identity(db: &Connection, hour: i64) -> Result<Option<Identity>> {
     Ok(match hour_row(db, hour)? {
         Some(r) => Some((
             r.revision(),
