@@ -1813,7 +1813,16 @@ fn collect_relanded(
                 .push(json!({"signature": sig, "slot": slot, "skipped": "failed on chain"}));
             continue;
         }
-        let pools = trade_pools(&tx, 0)?;
+        // One transaction the decoder refuses (truncated logs) must not
+        // cost the other transactions of the slot.
+        let pools = match trade_pools(&tx, 0) {
+            Ok(p) => p,
+            Err(e) => {
+                out.notes.push(json!({"signature": sig, "slot": slot,
+                    "skipped": format!("not decodable: {e:#}")}));
+                continue;
+            }
+        };
         // The phantom row of the same transaction and pool, else the
         // store's row of the pool at the skipped slot (the phantom too).
         let mut templates = BTreeMap::new();
@@ -2405,6 +2414,22 @@ impl Journal {
     }
 }
 
+/// Notes appended to `notes.jsonl`, tagged by run (collect and apply alike).
+fn append_notes(work: &Path, notes: &[Value]) -> Result<()> {
+    let run_id = format!("{}-{}", now_ms(), std::process::id());
+    append_lines(
+        &work.join("notes.jsonl"),
+        &notes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n["run"] = run_id.clone().into();
+                n.to_string()
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn note(notes: &mut Vec<Value>, key: &str, mut n: Value) {
     n["candidate"] = key.into();
     eprintln!("{}", json!({"chain_backfill_note": n}));
@@ -2649,6 +2674,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             "transactions_found": found_n});
     }
     if flag("--collect-only") {
+        append_notes(&work, &notes)?;
         summary["rpc"] = calls.stats();
         println!("{summary}");
         return Ok(());
@@ -2748,19 +2774,7 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
     }
     drop(lock);
     arch.tidy(&sealed);
-    // Appended, by run.
-    let run_id = format!("{}-{}", now_ms(), std::process::id());
-    append_lines(
-        &work.join("notes.jsonl"),
-        &notes
-            .iter()
-            .map(|n| {
-                let mut n = n.clone();
-                n["run"] = run_id.clone().into();
-                n.to_string()
-            })
-            .collect::<Vec<_>>(),
-    )?;
+    append_notes(&work, &notes)?;
     summary["transactions_built"] = done.len().into();
     summary["hours"] = hours.into();
     summary["notes"] = notes.len().into();
