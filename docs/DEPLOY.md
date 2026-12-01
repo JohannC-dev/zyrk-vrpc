@@ -1114,15 +1114,23 @@ marque faites dans `live/repaired`. Règles de priorité :
 - une heure sortie de la rétention n'est jamais ramenée (demande marquée
   faite sans import) ; une heure pas encore stockée attend son scellement ;
 - une réimportation qui échoue est réessayée plus tard, après une attente qui
-  double à chaque échec (10 min, 20 min, … 6 h au plus) ; un échec passager
-  (réseau, erreur 5xx/429 du fournisseur, disque, index occupé) ne compte pas
-  pour l'abandon ; après trois échecs durables (archive refusée, illisible)
-  elle est abandonnée (`rebuild_given_up` dans les journaux). État dans
-  `live/rebuild_state.json` ;
-- une archive pas encore publiée, ou un manifeste illisible, ne bloque que
-  son heure : elle est recherchée toutes les 30 minutes, les autres
-  continuent ; pas publiée 3 jours après, la demande est marquée faite
-  (`rebuild_no_archive`) ;
+  double à chaque échec (10 min, 20 min, … 6 h au plus). Un échec passager
+  (réseau, fournisseur qui ne répond pas ou répond 5xx/408/429, disque plein,
+  index occupé) ne compte pas pour l'abandon ; une archive qui ne se décode
+  pas (zstd, données invalides, fin inattendue) ou un 4xx est un échec
+  durable. Abandon (`rebuild_given_up` dans les journaux, avec la raison)
+  après trois échecs durables ou vingt essais en tout. État dans
+  `live/rebuild_state.json` (une erreur d'écriture est journalisée,
+  `rebuild_state_error`, sans arrêter le passage) ;
+- une archive pas encore publiée ne bloque que son heure : elle est
+  recherchée toutes les 30 minutes, les autres continuent. Un manifeste
+  illisible (fournisseur en panne ou lent : 45 s au plus par lecture, chaque
+  manifeste de jour lu une fois par passage) arrête la recherche des
+  réimportations pour ce passage. Dans les deux cas, au bout de 3 jours la
+  demande est marquée faite sans import (`rebuild_given_up`,
+  `no_archive_3_days` ou `manifest_error_3_days`) : l'index wallet d'un jour
+  n'attend donc jamais plus de 3 jours de plus (plus les attentes des
+  échecs, 20 essais au plus) ;
 - durée d'une réimportation : quelques minutes d'habitude ; le
   téléchargement est borné à 30 minutes par essai, 4 essais. Une panne du
   fournisseur pendant un téléchargement peut donc retarder le scellement

@@ -1469,26 +1469,49 @@ thread_local! {
 /// Archive file (key, size) of one hour, from the day manifest; None if not
 /// published yet.
 fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
+    archive_entry_in(hour, &mut |prefix| {
+        day_manifest(prefix, std::time::Duration::from_secs(1800))
+    })
+}
+
+/// [`archive_entry`] with the day manifests of `manifest` (by prefix
+/// `YYYY/MM/DD/`, None when not published).
+fn archive_entry_in(
+    hour: i64,
+    manifest: &mut dyn FnMut(&str) -> Result<Option<Value>>,
+) -> Result<Option<(String, u64)>> {
     let name = hour_name(hour * HOUR_MS);
     let (day, hh) = name.rsplit_once('-').unwrap();
     let prefix = format!("{}/", day.replace('-', "/"));
     let key = format!("{prefix}{hh}.jsonl.zst");
+    match manifest(&prefix)? {
+        None => Ok(None),
+        Some(m) => manifest_entry(&m, &key),
+    }
+}
+
+/// The day manifest of `prefix` (`YYYY/MM/DD/`), None when the day has none
+/// yet (its first hour not published: 404); `timeout` for the whole request.
+fn day_manifest(prefix: &str, timeout: std::time::Duration) -> Result<Option<Value>> {
     #[cfg(test)]
-    if let Some(m) = TEST_MANIFESTS.with(|t| t.borrow().as_ref().map(|t| t.get(&prefix).cloned())) {
+    if let Some(m) = TEST_MANIFESTS.with(|t| t.borrow().as_ref().map(|t| t.get(prefix).cloned())) {
         return match m {
             None => Ok(None),
             Some(Value::String(e)) => bail!("{e}"),
-            Some(m) => manifest_entry(&m, &key),
+            Some(m) => Ok(Some(m)),
         };
     }
-    // No manifest for the day yet (its first hour not published): 404.
-    let mut r = match agent().get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let mut r = match agent.get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         r => r?,
     };
     let m: Value = r.body_mut().read_json()?;
-    ensure!(m["prefix"] == prefix.as_str(), "unexpected manifest prefix");
-    manifest_entry(&m, &key)
+    ensure!(m["prefix"] == prefix, "unexpected manifest prefix");
+    Ok(Some(m))
 }
 
 /// The (key, size) of `key` in a day manifest; a size above
@@ -2380,7 +2403,7 @@ fn next_reimport(
     open: &[i64],
     sealing: bool,
     now: i64,
-    published: &mut dyn FnMut(i64) -> Result<bool>,
+    published: &mut dyn FnMut(i64, bool) -> Result<bool>,
 ) -> Result<Option<(i64, String)>> {
     let lv = dir.join("live");
     // A request is `<hour>` (a gap), `<hour> chain:<sha8>` (a chain patch,
@@ -2424,7 +2447,7 @@ fn next_reimport(
                 json!({"chain_patch_refused": name, "error": format!("{e:#}")})
             );
         }
-        if published(h)? {
+        if published(h, false)? {
             return Ok(Some((h, tag.clone())));
         }
     }
@@ -2438,12 +2461,16 @@ fn next_reimport(
         if !sealed(h) || !state.ready(h, &tag, now) || !rebuild::gate(dir, db, h, &tag, now)? {
             continue;
         }
-        // Not published, or a manifest that does not read: that hour waits
-        // (30 min), the others go on.
-        match published(h) {
+        // Not published: that hour waits (30 min), the others go on. A
+        // manifest that does not read (the provider down, slow): that hour
+        // waits and no other is looked for this pass.
+        match published(h, true) {
             Ok(true) => return Ok(Some((h, tag))),
-            Ok(false) => state.unpublished(dir, h, &tag, now, None)?,
-            Err(e) => state.unpublished(dir, h, &tag, now, Some(&e))?,
+            Ok(false) => state.unpublished(dir, h, &tag, now, None),
+            Err(e) => {
+                state.unpublished(dir, h, &tag, now, Some(&e));
+                break;
+            }
         }
     }
     Ok(None)
@@ -2663,30 +2690,43 @@ fn writer_pass(
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester); a
     // chain patch or a rebuild likewise.
-    let next = next_reimport(dir, db, open, sealing, now_ms(), &mut |h| {
-        Ok(archive_entry(h)?.is_some())
+    // Rebuilds read each day manifest once per pass, with a short timeout.
+    let mut days: HashMap<String, Option<Value>> = HashMap::new();
+    let next = next_reimport(dir, db, open, sealing, now_ms(), &mut |h, rebuild| {
+        Ok(if rebuild {
+            archive_entry_in(h, &mut |prefix| {
+                if let Some(m) = days.get(prefix) {
+                    return Ok(m.clone());
+                }
+                let m = day_manifest(prefix, rebuild::MANIFEST_TIMEOUT)?;
+                days.insert(prefix.to_owned(), m.clone());
+                Ok(m)
+            })?
+        } else {
+            archive_entry(h)?
+        }
+        .is_some())
     })?;
     if let Some((h, tag)) = next {
         let name = hour_name(h * HOUR_MS);
         if rebuild::is_rebuild(&tag) {
             let t0 = Instant::now();
-            let r = reimport_from_archive(dir, db, dict, persisted, o, h);
-            let counted = match r {
-                Ok(()) => {
-                    eprintln!(
-                        "{}",
-                        json!({"rebuilt_from_archive": name, "tag": tag,
-                            "seconds": t0.elapsed().as_secs_f64()})
-                    );
-                    Ok(())
-                }
+            match reimport_from_archive(dir, db, dict, persisted, o, h) {
+                Ok(()) => eprintln!(
+                    "{}",
+                    json!({"rebuilt_from_archive": name, "tag": tag,
+                        "seconds": t0.elapsed().as_secs_f64()})
+                ),
                 Err(e) => rebuild::State::load(dir).failed(dir, h, &tag, &e, now_ms()),
-            };
-            // Spaced from its end, failed or not; both recorded before
-            // either error is returned.
-            let stamped = rebuild::stamp(dir, now_ms());
-            counted?;
-            stamped?;
+            }
+            // Spaced from its end, failed or not. Errors are logged: the
+            // pass goes on to the retention.
+            if let Err(e) = rebuild::stamp(dir, now_ms()) {
+                eprintln!(
+                    "{}",
+                    json!({"rebuild_state_error": "rebuild_last_ms", "error": format!("{e:#}")})
+                );
+            }
         } else {
             reimport_from_archive(dir, db, dict, persisted, o, h)?;
             eprintln!("{}", json!({"repaired_from_archive": name}));

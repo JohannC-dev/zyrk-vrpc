@@ -28,6 +28,9 @@ const DEFAULT_MIN_GAP_S: i64 = 120;
 /// No rebuild starts when the next live hour becomes sealable within this
 /// long (a rebuild takes minutes; the seal must not wait for it).
 pub(super) const SEAL_GUARD_MS: i64 = 15 * 60_000;
+/// Timeout of a day manifest read for a rebuild (the provider slow or
+/// down: the pass goes on, live sealing does not wait).
+pub(super) const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// End time (ms) of the last rebuild, for the spacing.
 const LAST_FILE: &str = "live/rebuild_last_ms";
 
@@ -111,8 +114,11 @@ pub(super) fn gate(dir: &Path, db: &Connection, h: i64, tag: &str, now: i64) -> 
 
 /// Permanent failures of a rebuild before it is given up (done, logged): a
 /// broken archive never holds the other rebuilds back for good. Transient
-/// ones (network, provider 5xx/429, local I/O, a busy index) only delay it.
+/// ones (network, provider 5xx/429, a full disk, a busy index) only delay
+/// it, up to [`MAX_ATTEMPTS`] tries in all.
 const MAX_FAILURES: u32 = 3;
+/// Tries of one rebuild in all (transient failures included).
+const MAX_ATTEMPTS: u32 = 20;
 /// First wait after a failure, doubled at each further one, at most
 /// [`MAX_BACKOFF_MS`].
 const FAILURE_BACKOFF_MS: i64 = 10 * 60_000;
@@ -120,9 +126,10 @@ const MAX_BACKOFF_MS: i64 = 6 * HOUR_MS;
 /// An archive not published (or a manifest that cannot be read) is looked
 /// for again after this long.
 const UNPUBLISHED_RECHECK_MS: i64 = 30 * 60_000;
-/// An archive still not published this long after the first look: the
-/// rebuild is done without import (`rebuild_no_archive`).
-const UNPUBLISHED_GIVE_UP_MS: i64 = 3 * 24 * HOUR_MS;
+/// An archive not published, or a manifest not read, this long after the
+/// first look: the rebuild is done without import (`rebuild_no_archive`).
+/// It bounds how long the wallet day index of its day waits.
+pub(super) const UNPUBLISHED_GIVE_UP_MS: i64 = 3 * 24 * HOUR_MS;
 /// Per request `"<hour> <tag>"`: failures, when to try again, since when its
 /// archive is missing.
 const STATE_FILE: &str = "live/rebuild_state.json";
@@ -148,6 +155,23 @@ fn key(h: i64, tag: &str) -> String {
     format!("{h} {tag}")
 }
 
+/// Marks `(h, tag)` done without import; logged with `why`. A write that
+/// fails is logged too (the request is tried again later).
+fn give_up(dir: &Path, h: i64, tag: &str, why: Value) {
+    let name = hour_name(h * HOUR_MS);
+    match chain_backfill::append_lines(&dir.join("live/repaired"), &[key(h, tag)]) {
+        Ok(()) => eprintln!(
+            "{}",
+            json!({"rebuild_given_up": name, "tag": tag, "why": why})
+        ),
+        Err(e) => eprintln!(
+            "{}",
+            json!({"rebuild_state_error": name, "tag": tag, "why": why,
+                "error": format!("could not mark it done: {e:#}")})
+        ),
+    }
+}
+
 impl State {
     /// An unreadable file counts as empty (only delays are lost).
     pub(super) fn load(dir: &Path) -> State {
@@ -159,7 +183,9 @@ impl State {
         )
     }
 
-    fn save(&mut self, dir: &Path) -> Result<()> {
+    /// Saved; an error (a full disk) is logged, never returned: the writer
+    /// pass goes on to the retention.
+    fn save(&mut self, dir: &Path) {
         let done = chain_backfill::repair_keys(
             &fs::read_to_string(dir.join("live/repaired")).unwrap_or_default(),
         );
@@ -170,9 +196,17 @@ impl State {
                 .is_some_and(|k| done.contains(k))
         });
         let p = dir.join(STATE_FILE);
-        fs::write(p.with_extension("tmp"), serde_json::to_vec(&self.0)?)?;
-        fs::rename(p.with_extension("tmp"), p)?;
-        Ok(())
+        let r = (|| -> Result<()> {
+            fs::write(p.with_extension("tmp"), serde_json::to_vec(&self.0)?)?;
+            fs::rename(p.with_extension("tmp"), &p)?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            eprintln!(
+                "{}",
+                json!({"rebuild_state_error": STATE_FILE, "error": format!("{e:#}")})
+            );
+        }
     }
 
     /// Whether `(h, tag)` may be tried at `now` (no backoff running).
@@ -181,7 +215,7 @@ impl State {
     }
 
     /// The archive of `h` not published, or its manifest not read (`error`):
-    /// looked for again in 30 min; not published for 3 days, done.
+    /// looked for again in 30 min; either for 3 days, done.
     pub(super) fn unpublished(
         &mut self,
         dir: &Path,
@@ -189,7 +223,7 @@ impl State {
         tag: &str,
         now: i64,
         error: Option<&anyhow::Error>,
-    ) -> Result<()> {
+    ) {
         let name = hour_name(h * HOUR_MS);
         let e = self.0.entry(key(h, tag)).or_default();
         e.retry_at = now + UNPUBLISHED_RECHECK_MS;
@@ -198,28 +232,28 @@ impl State {
                 "{}",
                 json!({"rebuild_manifest_error": name, "tag": tag, "error": format!("{err:#}")})
             );
-        } else {
-            let since = *e.unpublished_since.get_or_insert(now);
-            if now - since >= UNPUBLISHED_GIVE_UP_MS {
-                chain_backfill::append_lines(&dir.join("live/repaired"), &[key(h, tag)])?;
-                eprintln!("{}", json!({"rebuild_no_archive": name, "tag": tag}));
-            }
         }
-        self.save(dir)
+        let since = *e.unpublished_since.get_or_insert(now);
+        if now - since >= UNPUBLISHED_GIVE_UP_MS {
+            give_up(
+                dir,
+                h,
+                tag,
+                json!(if error.is_some() {
+                    "manifest_error_3_days"
+                } else {
+                    "no_archive_3_days"
+                }),
+            );
+        }
+        self.save(dir);
     }
 
     /// A failed import of `(h, tag)`: logged, tried again after a growing
-    /// wait; the third permanent failure marks it done
+    /// wait; the third permanent failure, or the 20th try, marks it done
     /// (`rebuild_given_up`). Its hour, if removed meanwhile, is stored again
     /// by the archive catch-up.
-    pub(super) fn failed(
-        &mut self,
-        dir: &Path,
-        h: i64,
-        tag: &str,
-        err: &anyhow::Error,
-        now: i64,
-    ) -> Result<()> {
+    pub(super) fn failed(&mut self, dir: &Path, h: i64, tag: &str, err: &anyhow::Error, now: i64) {
         let name = hour_name(h * HOUR_MS);
         let transient = transient(err);
         let e = self.0.entry(key(h, tag)).or_default();
@@ -229,30 +263,45 @@ impl State {
         eprintln!(
             "{}",
             json!({"rebuild_error": name, "tag": tag, "transient": transient,
-                "failures": e.failures, "retry_at_ms": e.retry_at, "error": format!("{err:#}")})
+                "failures": e.failures, "permanent_failures": e.permanent,
+                "retry_at_ms": e.retry_at, "error": format!("{err:#}")})
         );
-        if e.permanent >= MAX_FAILURES {
-            chain_backfill::append_lines(&dir.join("live/repaired"), &[key(h, tag)])?;
-            eprintln!(
-                "{}",
-                json!({"rebuild_given_up": name, "tag": tag, "failures": e.permanent})
-            );
+        let (failures, permanent) = (e.failures, e.permanent);
+        if permanent >= MAX_FAILURES {
+            give_up(dir, h, tag, json!({"permanent_failures": permanent}));
+        } else if failures >= MAX_ATTEMPTS {
+            give_up(dir, h, tag, json!({"attempts": failures}));
         }
-        self.save(dir)
+        self.save(dir);
     }
 }
 
 /// A failure that says nothing of the archive: the network or the provider
-/// (timeouts, 5xx, 429, 408), local I/O (a full disk), a busy index, a cut
-/// download.
+/// (no answer, timeouts, 5xx, 408, 429, a cut download), a full disk or
+/// another local I/O error, a busy index. An archive that does not decode
+/// (invalid data, unexpected end, a zstd error), a 4xx or anything else:
+/// permanent.
 pub(super) fn transient(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind as K;
+    let web = |u: &ureq::Error| match u {
+        ureq::Error::StatusCode(s) => *s >= 500 || *s == 408 || *s == 429,
+        ureq::Error::Io(e) => !matches!(e.kind(), K::InvalidData | K::UnexpectedEof),
+        _ => true,
+    };
     live_archives::is_busy(err)
         || err.chain().any(|c| {
             if let Some(u) = c.downcast_ref::<ureq::Error>() {
-                return !matches!(u, ureq::Error::StatusCode(s)
-                    if (400..500).contains(s) && *s != 408 && *s != 429);
+                return web(u);
             }
-            c.is::<std::io::Error>() || c.to_string().starts_with("short download")
+            if let Some(io) = c.downcast_ref::<std::io::Error>() {
+                // An error of the HTTP body read, passed as I/O.
+                if let Some(u) = io.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()) {
+                    return web(u);
+                }
+                // `Other`: what zstd and the line reader give for bad data.
+                return !matches!(io.kind(), K::InvalidData | K::UnexpectedEof | K::Other);
+            }
+            c.to_string().starts_with("short download")
         })
 }
 
@@ -478,7 +527,7 @@ mod tests {
             &lv.join("repair_requests"),
             &[format!("{old} rebuild:r1"), format!("{gap}")],
         )?;
-        let all = &mut |_| Ok(true);
+        let all = &mut |_, _| Ok(true);
         let r1 = Some((old, "rebuild:r1".to_owned()));
         // A gap request that can be served comes first, sealing or not.
         assert_eq!(
@@ -491,7 +540,7 @@ mod tests {
         );
         // Its archive not published yet: the rebuild, unless a live hour
         // was sealed this pass.
-        let only_old = &mut |h| Ok(h == old);
+        let only_old = &mut |h, _| Ok(h == old);
         assert_eq!(next_reimport(d, &db, &[], false, now, only_old)?, r1);
         assert_eq!(next_reimport(d, &db, &[], true, now, only_old)?, None);
         // The gap done: the rebuild; not within 15 min of the next seal.
@@ -507,13 +556,13 @@ mod tests {
         assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, r1);
         // Transient failures (network, I/O) back off, doubling from 10 min,
         // and never give up.
-        let io = || anyhow::Error::from(std::io::Error::other("connection reset"));
+        let io = || anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         assert!(transient(&io().context("download failed")));
         assert!(!transient(&anyhow::anyhow!(
             "archive exceeds manifest size"
         )));
         for i in 0..4 {
-            State::load(d).failed(d, old, "rebuild:r1", &io(), now)?;
+            State::load(d).failed(d, old, "rebuild:r1", &io(), now);
             let st = State::load(d);
             assert!(!st.ready(old, "rebuild:r1", now + (10 << i) * 60_000 - 1));
             assert!(st.ready(old, "rebuild:r1", now + (10 << i) * 60_000));
@@ -524,9 +573,96 @@ mod tests {
         assert_eq!(next_reimport(d, &db, &[], false, later, all)?, r1);
         // Three permanent failures: given up (done), never retried.
         for _ in 0..3 {
-            State::load(d).failed(d, old, "rebuild:r1", &anyhow::anyhow!("broken"), now)?;
+            State::load(d).failed(d, old, "rebuild:r1", &anyhow::anyhow!("broken"), now);
         }
         assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, None);
+        Ok(())
+    }
+
+    /// Corrupt archives are permanent failures, outages transient; 20
+    /// tries in all at most.
+    #[test]
+    fn failures_are_classified_and_bounded() -> Result<()> {
+        use std::io::{Error as E, ErrorKind as K};
+        let zstd_err = zstd::stream::decode_all(&b"not zstd at all"[..]).unwrap_err();
+        for (e, want) in [
+            (anyhow::Error::from(zstd_err).context("read archive"), false),
+            (E::from(K::InvalidData).into(), false),
+            (E::from(K::UnexpectedEof).into(), false),
+            (anyhow::anyhow!("archive exceeds manifest size"), false),
+            (ureq::Error::StatusCode(404).into(), false),
+            (E::from(K::StorageFull).into(), true),
+            (E::from(K::TimedOut).into(), true),
+            (ureq::Error::StatusCode(503).into(), true),
+            (ureq::Error::StatusCode(429).into(), true),
+            (
+                anyhow::Error::from(E::other(ureq::Error::StatusCode(502))),
+                true,
+            ),
+            (anyhow::anyhow!("short download: 1 of 2"), true),
+        ] {
+            assert_eq!(transient(&e), want, "{e:#}");
+        }
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        let done = |h: i64| {
+            chain_backfill::repair_keys(
+                &fs::read_to_string(d.join("live/repaired")).unwrap_or_default(),
+            )
+            .contains(&(h, "rebuild:r1".to_owned()))
+        };
+        let full = || anyhow::Error::from(E::from(K::StorageFull));
+        for i in 1..=20 {
+            assert!(!done(7));
+            State::load(d).failed(d, 7, "rebuild:r1", &full(), i);
+        }
+        assert!(done(7));
+        // A manifest that does not read, or an archive not published, for
+        // 3 days: done (the day's wallet index waits no longer).
+        let mut st = State::load(d);
+        let err = anyhow::anyhow!("manifest 503");
+        st.unpublished(d, 8, "rebuild:r1", 0, Some(&err));
+        st.unpublished(d, 8, "rebuild:r1", UNPUBLISHED_GIVE_UP_MS - 1, Some(&err));
+        assert!(!done(8));
+        st.unpublished(d, 8, "rebuild:r1", UNPUBLISHED_GIVE_UP_MS, Some(&err));
+        assert!(done(8));
+        st.unpublished(d, 9, "rebuild:r1", 0, None);
+        st.unpublished(d, 9, "rebuild:r1", UNPUBLISHED_GIVE_UP_MS, None);
+        assert!(done(9));
+        // A state that cannot be saved: logged, not an error.
+        fs::create_dir_all(d.join(STATE_FILE).with_extension("tmp"))?;
+        State::load(d).failed(d, 10, "rebuild:r1", &full(), 0);
+        Ok(())
+    }
+
+    /// The first manifest error of a pass stops the rebuild scan: a
+    /// provider that hangs costs one short timeout per pass.
+    #[test]
+    fn a_manifest_error_stops_the_rebuild_scan_for_the_pass() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let cur = now_ms().div_euclid(HOUR_MS);
+        let now = cur * HOUR_MS - 30 * 60_000;
+        let (a, b) = (cur - 30, cur - 60);
+        let db = store_with(d, &[a, b])?;
+        chain_backfill::append_lines(
+            &d.join("live/repair_requests"),
+            &[format!("{a} rebuild:r1"), format!("{b} rebuild:r1")],
+        )?;
+        let mut asked = Vec::new();
+        let failing = &mut |h, _| {
+            asked.push(h);
+            bail!("manifest timed out")
+        };
+        assert_eq!(next_reimport(d, &db, &[], false, now, failing)?, None);
+        assert_eq!(asked, vec![a]);
+        // That hour waits 30 min; the next pass goes to the other one.
+        let all = &mut |_, _| Ok(true);
+        assert_eq!(
+            next_reimport(d, &db, &[], false, now, all)?,
+            Some((b, "rebuild:r1".to_owned()))
+        );
         Ok(())
     }
 
