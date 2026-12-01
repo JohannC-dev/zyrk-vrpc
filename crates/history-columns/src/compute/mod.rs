@@ -1487,6 +1487,7 @@ fn all_target(key: &str) -> Target<'_> {
         tx: false,
         signed_virtual: false,
         quote_price_sol: false,
+        token_owner: false,
     }
 }
 

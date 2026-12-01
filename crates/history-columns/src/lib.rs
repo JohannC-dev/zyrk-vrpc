@@ -916,6 +916,9 @@ impl ColumnsReader {
             quote_price_sol: r
                 .columns
                 .is_some_and(|m| m & funrun_proto::columns::column::QUOTE_PRICE_SOL != 0),
+            token_owner: r
+                .columns
+                .is_some_and(|m| m & funrun_proto::columns::column::TOKEN_OWNER != 0),
         };
         let mut c = self.conn(Some(key)).map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r, stop, ahead);
@@ -1354,6 +1357,9 @@ pub(crate) struct Target<'a> {
     /// `ReadRequest::columns` names `column::QUOTE_PRICE_SOL`: the batch
     /// holds `quote_price_sol`.
     pub quote_price_sol: bool,
+    /// `ReadRequest::columns` names `column::TOKEN_OWNER`: the batch holds
+    /// `token_owner`.
+    pub token_owner: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

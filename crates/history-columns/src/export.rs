@@ -131,6 +131,12 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
     {
         w.column("quotePriceSol", &b.quote_price_sol);
     }
+    // Same: `tokenOwner` (`i32` address indexes) only when named.
+    if b.columns
+        .is_some_and(|m| m & funrun_proto::columns::column::TOKEN_OWNER != 0)
+    {
+        w.column("tokenOwner", &b.token_owner);
+    }
     if let Some(m) = &b.market {
         market(&mut w, m);
     }

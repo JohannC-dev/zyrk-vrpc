@@ -88,6 +88,7 @@ fn target(key: &str, events: bool, signed: bool) -> Target<'_> {
         tx: false,
         signed_virtual: signed,
         quote_price_sol: false,
+        token_owner: false,
     }
 }
 

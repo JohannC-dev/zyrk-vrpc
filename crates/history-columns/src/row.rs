@@ -63,9 +63,13 @@ const OP_QUOTE: usize = 3;
 /// Signed changes of a `changeLiquidity` operation (`market_flags::CHANGE_LIQUIDITY`).
 const OP_TOKEN_CHANGE: usize = 4;
 const OP_QUOTE_CHANGE: usize = 5;
+/// The wallet that received the tokens of a buy / gave those of a sell
+/// when it is not the trader (`token_history::router_hops`).
+const OP_RECIPIENT: usize = 6;
+const OP_SOURCE: usize = 7;
 /// Fields of an operation in [`OpFields`].
-pub(crate) const OP_FIELDS: usize = 6;
-const OP_ELIDED: usize = 6;
+pub(crate) const OP_FIELDS: usize = 8;
+const OP_ELIDED: usize = 8;
 
 /// The [`OpFields`] in their order, then the elision mask.
 static OP_SPEC: Spec = Spec::Fields(&[
@@ -75,6 +79,8 @@ static OP_SPEC: Spec = Spec::Fields(&[
     ("quoteAmount", Spec::Value),
     ("tokenChange", Spec::Value),
     ("quoteChange", Spec::Value),
+    (token_history::router_hops::RECIPIENT, Spec::Value),
+    (token_history::router_hops::SOURCE, Spec::Value),
     (token_history::history::ELIDED, Spec::Value),
 ]);
 /// [`OpFields`] names (`row::from_value`).
@@ -85,6 +91,8 @@ const OP_NAMES: [&str; OP_FIELDS] = [
     "quoteAmount",
     "tokenChange",
     "quoteChange",
+    token_history::router_hops::RECIPIENT,
+    token_history::router_hops::SOURCE,
 ];
 /// Projection of a stored row: the [`Row`] fields, then `breakdown`.
 pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
@@ -420,6 +428,9 @@ pub(crate) struct NormOp<'r> {
     /// 0 buy, 1 sell.
     pub side: u8,
     pub trader: Option<&'r str>,
+    /// `recipient` (buy) / `source` (sell): the wallet whose tokens moved,
+    /// when not the trader.
+    pub owner: Option<&'r str>,
     pub token_raw: i64,
     pub quote_raw: i64,
     pub usd_micro: Option<i64>,
@@ -489,6 +500,7 @@ impl<'a> Row<'a> {
                 op_index: i as u32,
                 side,
                 trader: as_str(field(OP_TRADER)),
+                owner: as_str(field(if side == 0 { OP_RECIPIENT } else { OP_SOURCE })),
                 token_raw,
                 quote_raw,
                 usd_micro: qpu.and_then(|p| mul_micro(Some(field(OP_QUOTE)?), Some(p))),
@@ -1077,6 +1089,10 @@ struct JsonOp<'a> {
     token_change: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "quoteChange")]
     quote_change: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    recipient: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    source: Option<&'a RawValue>,
 }
 
 fn json_scalar(raw: &RawValue) -> Result<V<'_>> {
@@ -1169,6 +1185,8 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
                 s(o.quote_amount)?,
                 s(o.token_change)?,
                 s(o.quote_change)?,
+                s(o.recipient)?,
+                s(o.source)?,
             ]));
         }
         row.ops = Some(ops);

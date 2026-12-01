@@ -1772,3 +1772,51 @@ fn quote_price_sol_only_when_named() -> Result<()> {
     assert!(b_named.quote_price_sol[1].is_nan());
     Ok(())
 }
+
+/// `tokenOwner`: the `recipient` (buy) / `source` (sell) the projection put
+/// on a router trade's operation, as an address; `-1` without; only when
+/// named, the same from a token read and a wallet read.
+#[test]
+fn token_owner_only_when_named() -> Result<()> {
+    use funrun_proto::columns::{ReadRequest, column};
+    let m = mint(8);
+    let (router, owner) = (alice(), bob());
+    let mut r0 = trade(&m, H0 * H + MIN, 1, &[("buy", &router, "100", "2")]);
+    r0["breakdown"][0]["recipient"] = owner.clone().into();
+    let mut r1 = trade(&m, H0 * H + 2 * MIN, 2, &[("sell", &router, "50", "1")]);
+    r1["breakdown"][0]["source"] = owner.clone().into();
+    let r2 = trade(&m, H0 * H + 3 * MIN, 3, &[("buy", &router, "5", "1")]);
+    let built = build(&BTreeMap::from([(H0, vec![r0, r1, r2])]), 64, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let base = ReadRequest {
+        scope: Scope::Token(m.clone()),
+        since_ms: H0 * H,
+        until_ms: (H0 + 1) * H,
+        side: SideFilter::Any,
+        with_signatures: false,
+        allow_partial: true,
+        after_hour: None,
+        with_market: false,
+        with_events: false,
+        with_order: false,
+        with_tx: false,
+        columns: None,
+        market_columns_listed: false,
+    };
+    let plain = reader.read_hour(&base).unwrap().unwrap();
+    assert!(plain.consistent());
+    assert!(plain.token_owner.is_empty());
+    for scope in [Scope::Token(m), Scope::Wallet(router.clone())] {
+        let mut named = base.clone();
+        named.scope = scope;
+        named.columns = Some(column::LINE | column::TRADER | column::TOKEN_OWNER);
+        let b = reader.read_hour(&named).unwrap().unwrap();
+        assert!(b.consistent());
+        assert_eq!(b.len, 3);
+        let name = |i: i32| (i >= 0).then(|| b.addresses[i as usize].as_str());
+        let owners: Vec<_> = b.token_owner.iter().map(|&i| name(i)).collect();
+        assert_eq!(owners, [Some(owner.as_str()), Some(owner.as_str()), None]);
+        assert!(b.trader.iter().all(|&t| name(t) == Some(router.as_str())));
+    }
+    Ok(())
+}

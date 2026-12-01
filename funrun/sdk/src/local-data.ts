@@ -181,7 +181,8 @@ const holds = (have: ReadSpec, want: ReadSpec) =>
         (c) =>
           SIGNED_COLUMN_NAMES.includes(c) ||
           c === "signalFlags" ||
-          c === "quotePriceSol",
+          c === "quotePriceSol" ||
+          c === "tokenOwner",
       )
     : want.columns !== undefined &&
       want.columns.every((c) => have.columns!.includes(c));
@@ -430,6 +431,12 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
     if (has(f)) remapped.set(f, ref(cols[f]));
   for (const f of ["creatorFeeRecipient", "signer"])
     if (m && has(`market.${f}`)) remapped.set(`market.${f}`, ref(m[f]));
+  // After the market ones, as the service (`HourBatch::select`).
+  if (has("tokenOwner")) {
+    if (b.tokenOwner === undefined)
+      throw new Error("column tokenOwner missing from the export");
+    remapped.set("tokenOwner", ref(b.tokenOwner));
+  }
   for (let i = 0; i < b.length; i++)
     for (const [source, out] of refs) out[i] = map(source[i]!);
   const next: Record<string, unknown> = {
@@ -465,6 +472,7 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
       throw new Error("column quotePriceSol missing from the export");
     next.quotePriceSol = b.quotePriceSol;
   }
+  if (has("tokenOwner")) next.tokenOwner = remapped.get("tokenOwner");
   if (b.signatures) next.signatures = b.signatures;
   if (marketNames.length > 0) {
     if (m)
