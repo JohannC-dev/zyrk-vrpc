@@ -1486,7 +1486,7 @@ fn manifest_entry(m: &Value, key: &str) -> Result<Option<(String, u64)>> {
 /// to the store. The download is deleted afterwards.
 /// Downloads `url` to `part`, checking the manifest size; returns its SHA-256.
 fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
-    let mut last = String::new();
+    let mut last = None;
     for attempt in 0..4u32 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_secs(10 << attempt));
@@ -1517,10 +1517,13 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
         })();
         match r {
             Ok(s) => return Ok(s),
-            Err(e) => last = format!("{e:#}"),
+            Err(e) => last = Some(e),
         }
     }
-    bail!("download of {url} failed: {last}")
+    // The last error kept as the cause (a network error passes).
+    Err(last
+        .unwrap_or_else(|| anyhow::anyhow!("no attempt"))
+        .context(format!("download of {url} failed")))
 }
 
 /// Compares a live hour of the store with the provider archive of the same

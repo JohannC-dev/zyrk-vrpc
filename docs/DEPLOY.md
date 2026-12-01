@@ -1057,10 +1057,16 @@ sa première recherche, ou une transaction trouvée mais pas construite après
 comptent pas comme échecs (nouvel essai espacé, de 10 min à 2 h) : RPC
 saturé ou en panne, plafond de pages d'une rupture, archive pas encore
 publiée (une candidate ré-atterrie sans signatures n'est jamais terminée
-sans ses lignes fantômes). Une heure dont la lecture échoue 3 fois est passée
-(notée dans `status.json`) ; une erreur de construction ne coûte que le
-passage. Le service ne demande le rescellement que des patchs qu'il a
-écrits (jamais ceux d'un `chain-backfill --no-request` manuel).
+sans ses lignes fantômes). Une heure dont la lecture échoue 3 fois, sur au
+moins 30 min, est passée (notée dans `status.json`, `hours_skipped`) puis
+relue seule toutes les 6 h, jusqu'à 7 jours ; un RPC qui refuse la clé
+(HTTP 401/403) arrête le passage sans compter d'échec. Une erreur de
+construction ne coûte que le passage ; les heures patchées sont enregistrées
+dès l'écriture du patch (et retrouvées depuis le journal après une coupure).
+Le service ne demande le rescellement que des patchs qu'il a écrits : un
+patch qui contient aussi des lignes d'un `chain-backfill --no-request`
+manuel pas encore demandé n'est pas demandé par le service
+(`reseal_held` dans `status.json`) tant que quelqu'un ne l'a pas demandé.
 
 **Avant le premier déploiement qui contient ce service** : coller le compose
 `deploy/rust.compose.yml` dans Coolify (la CI ne le met pas à jour) et

@@ -206,7 +206,7 @@ fn row_key(r: &Value) -> (String, String) {
 fn request_reseal(dir: &Path, h: i64, sha: &str) -> Result<bool> {
     let path = dir.join("live").join("repair_requests");
     let key = (h, format!("{REQUEST_TAG}{}", &sha[..8]));
-    if repair_keys(&fs::read_to_string(&path).unwrap_or_default()).contains(&key) {
+    if requested(dir, h, sha) {
         return Ok(false);
     }
     fs::create_dir_all(dir.join("live"))?;
@@ -441,13 +441,16 @@ impl Rpc {
         // a forbidden or malformed request) is not retried.
         if code != 200 {
             if code == 429 || code >= 500 {
-                bail!("HTTP {code}");
+                return Err(RpcDown(format!("HTTP {code}")).into());
             }
-            return Err(BadRequest(format!(
+            let m = format!(
                 "HTTP {code} from {}",
                 token_history::order::finality::host_of(url)
-            ))
-            .into());
+            );
+            if code == 401 || code == 403 {
+                return Err(Denied(m).into());
+            }
+            return Err(BadRequest(m).into());
         }
         let v: Value = r
             .body_mut()
@@ -499,7 +502,12 @@ impl Rpc {
                         self.current = i;
                         return Ok(v);
                     }
-                    Err(e) if e.downcast_ref::<BadRequest>().is_some() => return Err(e),
+                    Err(e)
+                        if e.downcast_ref::<BadRequest>().is_some()
+                            || e.downcast_ref::<Denied>().is_some() =>
+                    {
+                        return Err(e);
+                    }
                     Err(e) if e.downcast_ref::<Unavailable>().is_some() => unavailable += 1,
                     Err(e) => {
                         self.retries += 1;
@@ -519,11 +527,11 @@ impl Rpc {
             if nulls + unavailable == self.urls.len() {
                 bail!("{method}: missing in the long-term storage of every RPC");
             }
-            ensure!(
-                started.elapsed() < self.max_wait,
-                "no RPC answered {method} for {:?}",
-                self.max_wait
-            );
+            if started.elapsed() >= self.max_wait {
+                return Err(
+                    RpcDown(format!("no RPC answered {method} for {:?}", self.max_wait)).into(),
+                );
+            }
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_secs(60));
         }
@@ -547,6 +555,27 @@ impl std::fmt::Display for BadRequest {
     }
 }
 impl std::error::Error for BadRequest {}
+
+/// The RPC refuses this client (HTTP 401 or 403: a bad or missing key).
+#[derive(Debug)]
+pub(super) struct Denied(pub String);
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Denied {}
+
+/// The RPC overloaded or down: no node answered, or an overload or server
+/// error (HTTP 429, 5xx).
+#[derive(Debug)]
+pub(super) struct RpcDown(pub String);
+impl std::fmt::Display for RpcDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RpcDown {}
 
 /// RPC answers kept by request (`method params`): small ones loaded from
 /// cache or fixture files (JSON lines `{"k": key, "r": result}`), the
@@ -2209,21 +2238,44 @@ fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol
 /// Every patch of the store whose request (`<hour> chain:<sha8>`) is not in
 /// `live/repair_requests` is asked; how many were.
 fn request_all_patches(dir: &Path, settled_ms: i64) -> Result<usize> {
-    Ok(request_patches(dir, settled_ms, None)?.0)
+    Ok(request_patches(dir, settled_ms, None, None)?.asked)
+}
+
+/// Whether the patch rows of an hour are held back from a request.
+pub(super) type Hold<'a> = dyn Fn(i64, &[Value]) -> bool + 'a;
+
+/// What [`request_patches`] did.
+pub(super) struct Requested {
+    /// Seals asked now.
+    pub asked: usize,
+    /// Hours whose patch now has its request (asked now or before) or is
+    /// gone.
+    pub handled: Vec<i64>,
+    /// Hours held back by `hold` (no request for the patch as it is).
+    pub held: Vec<i64>,
+}
+
+/// Whether the seal of hour `h` with the patch `sha` is already asked.
+pub(super) fn requested(dir: &Path, h: i64, sha: &str) -> bool {
+    let key = (h, format!("{REQUEST_TAG}{}", &sha[..8]));
+    repair_keys(&fs::read_to_string(dir.join("live").join("repair_requests")).unwrap_or_default())
+        .contains(&key)
 }
 
 /// Asks a seal for each patch without its request, among those unchanged
 /// for at least `settled_ms` (file time) and, with `only`, of these hours
-/// alone (`chain-repair` asks only for the patches it wrote). Returns how
-/// many were asked and the hours whose patch now has its request (asked
-/// now or before) or is gone.
+/// alone (`chain-repair` asks only for the patches it wrote). A patch whose
+/// rows `hold` refuses (rows of another writer: a manual `chain-backfill
+/// --no-request`) is not asked; it is handled once someone else asked it.
 pub(super) fn request_patches(
     dir: &Path,
     settled_ms: i64,
     only: Option<&BTreeSet<i64>>,
-) -> Result<(usize, Vec<i64>)> {
+    hold: Option<&Hold>,
+) -> Result<Requested> {
     let mut asked = 0;
     let mut handled = Vec::new();
+    let mut held = Vec::new();
     if let Some(o) = only {
         // Patches gone (removed by hand, past the retention).
         handled.extend(
@@ -2233,7 +2285,11 @@ pub(super) fn request_patches(
         );
     }
     let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
-        return Ok((0, handled));
+        return Ok(Requested {
+            asked: 0,
+            handled,
+            held,
+        });
     };
     let mut names: Vec<String> = rd
         .flatten()
@@ -2257,6 +2313,13 @@ pub(super) fn request_patches(
     for name in names {
         let h = hour_id(&name)?;
         match read_patch(dir, &name) {
+            Ok(Some((rows, sha))) if hold.is_some_and(|f| f(h, &rows)) => {
+                if requested(dir, h, &sha) {
+                    handled.push(h);
+                } else {
+                    held.push(h);
+                }
+            }
             Ok(Some((_, sha))) => {
                 asked += usize::from(request_reseal(dir, h, &sha)?);
                 handled.push(h);
@@ -2268,7 +2331,11 @@ pub(super) fn request_patches(
             ),
         }
     }
-    Ok((asked, handled))
+    Ok(Requested {
+        asked,
+        handled,
+        held,
+    })
 }
 
 /// Global (signature, poolId) of every patch row of the store.
@@ -2570,6 +2637,21 @@ impl Journal {
 }
 
 /// (signature, block time in s) of each transaction found and not applied.
+/// Every transaction of the journal still found in it (applied or not):
+/// signature and block time (s).
+pub(super) fn found_all(j: &Journal) -> Vec<(String, i64)> {
+    j.lines()
+        .iter()
+        .filter_map(|v| {
+            let f = v.get("found")?;
+            Some((
+                f["sig"].as_str()?.to_owned(),
+                f["block_time"].as_i64().unwrap_or(0),
+            ))
+        })
+        .collect()
+}
+
 pub(super) fn found_entries(j: &Journal) -> Vec<(String, i64)> {
     let lines = j.lines();
     let applied: HashSet<&str> = lines.iter().filter_map(|v| v["applied"].as_str()).collect();
@@ -2774,6 +2856,11 @@ pub(super) enum Request {
 pub(super) struct Applied {
     pub summary: Value,
     pub patched: BTreeSet<i64>,
+    /// The signatures of the rows added to each patch by this run.
+    pub added: BTreeMap<i64, BTreeSet<String>>,
+    /// The signatures of the rows a patch had before this run merged into
+    /// it, when that patch's seal was already asked (by whoever wrote it).
+    pub covered: BTreeMap<i64, BTreeSet<String>>,
     pub pending: Vec<String>,
 }
 
@@ -2844,6 +2931,8 @@ pub(super) fn apply(
     let (rows, mut done) = build_found(calls, arch, &found, &mut seen, notes)?;
     let mut hours = Vec::new();
     let mut sealed = BTreeSet::new();
+    let mut added_sigs: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut covered: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     let store = Store::open(dir).ok();
     for (h, rows) in &rows {
         let name = hour_name(h * HOUR_MS);
@@ -2853,6 +2942,14 @@ pub(super) fn apply(
             }
             hours.push(json!({"hour": name, "rows": rows.len(), "dry_run": true}));
             continue;
+        }
+        if let Ok(Some((old, old_sha))) = read_patch(dir, &name)
+            && requested(dir, *h, &old_sha)
+        {
+            covered.entry(*h).or_default().extend(
+                old.iter()
+                    .filter_map(|r| r["signature"].as_str().map(str::to_owned)),
+            );
         }
         // One patch that cannot be written costs only its hour: its
         // transactions are not applied (tried again by the next run).
@@ -2873,6 +2970,14 @@ pub(super) fn apply(
                 continue;
             }
         };
+        // The rows not refused were added (`seen` kept those already in
+        // a patch out of `rows`).
+        let refused_keys: HashSet<(String, String)> = refused.iter().map(row_key).collect();
+        added_sigs.entry(*h).or_default().extend(
+            rows.iter()
+                .filter(|r| !refused_keys.contains(&row_key(r)))
+                .filter_map(|r| r["signature"].as_str().map(str::to_owned)),
+        );
         for r in refused {
             note(notes, &name, json!({"refused_row": r}));
         }
@@ -2909,6 +3014,8 @@ pub(super) fn apply(
     Ok(Applied {
         summary,
         patched: sealed,
+        added: added_sigs,
+        covered,
         pending,
     })
 }
@@ -2931,18 +3038,47 @@ pub(super) struct Collected {
 }
 
 /// An error that says nothing of the candidate: the RPC overloaded, down
-/// or cut (tried again later, never counted as a failure).
+/// or cut, an archive download cut (tried again later, never counted as a
+/// failure). Typed: [`RpcDown`], or a network error of the HTTP client
+/// (timeout, connection failed or cut, host not found, HTTP 429/5xx)
+/// anywhere in the error's chain.
 pub(super) fn is_passing(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}");
-    [
-        "HTTP 429",
-        "HTTP 5",
-        "no RPC answered",
-        "timed out",
-        "onnection",
-    ]
-    .iter()
-    .any(|c| m.contains(c))
+    use std::io::ErrorKind as K;
+    let io_net = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            K::TimedOut
+                | K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::NotConnected
+                | K::BrokenPipe
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+                | K::NetworkDown
+        )
+    };
+    e.chain().any(|c| {
+        if c.is::<RpcDown>() {
+            return true;
+        }
+        if let Some(u) = c.downcast_ref::<ureq::Error>() {
+            return match u {
+                ureq::Error::Timeout(_)
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::HostNotFound => true,
+                ureq::Error::StatusCode(s) => *s == 429 || *s >= 500,
+                ureq::Error::Io(io) => io_net(io),
+                _ => false,
+            };
+        }
+        c.downcast_ref::<std::io::Error>().is_some_and(io_net)
+    })
+}
+
+/// The RPC refuses this client (a refused key: every candidate would fail).
+pub(super) fn is_denied(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Denied>())
 }
 
 /// Phase 1: each candidate not done yet is searched on the chain and its
@@ -3120,11 +3256,7 @@ pub(super) fn collect(
                 journal.write(&lines)?;
             }
             // A refused key stops the run (every candidate would fail).
-            Err(e)
-                if ["HTTP 401", "HTTP 403"]
-                    .iter()
-                    .any(|c| format!("{e:#}").contains(c)) =>
-            {
+            Err(e) if is_denied(&e) => {
                 return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
             }
             Err(e) if is_passing(&e) => {
@@ -3532,7 +3664,7 @@ fn validate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FIX: &str = concat!(
@@ -4450,7 +4582,7 @@ mod tests {
     }
 
     /// A local RPC answering every request with `status` and `body`.
-    fn server(status: u16, body: &'static str) -> String {
+    pub(in super::super) fn server(status: u16, body: &'static str) -> String {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
@@ -4501,6 +4633,41 @@ mod tests {
         assert!(r.call("getBlock", &json!([1]), true)?.is_null());
         let mut r = Rpc::new(vec![skipped, missing], ms)?;
         assert!(r.call("getBlock", &json!([1]), true).is_err());
+        Ok(())
+    }
+
+    /// Passing causes are told by their type, not their words.
+    #[test]
+    fn passing_errors_are_typed() -> Result<()> {
+        let io = |k| anyhow::Error::from(std::io::Error::from(k)).context("read");
+        assert!(is_passing(
+            &anyhow::Error::from(RpcDown("x".into())).context("a")
+        ));
+        assert!(is_passing(&anyhow::Error::from(
+            ureq::Error::ConnectionFailed
+        )));
+        assert!(is_passing(&anyhow::Error::from(ureq::Error::StatusCode(
+            503
+        ))));
+        assert!(!is_passing(&anyhow::Error::from(ureq::Error::StatusCode(
+            404
+        ))));
+        assert!(is_passing(&io(std::io::ErrorKind::ConnectionReset)));
+        assert!(is_passing(&io(std::io::ErrorKind::TimedOut)));
+        assert!(!is_passing(&io(std::io::ErrorKind::NotFound)));
+        // Words alone no longer pass.
+        assert!(!is_passing(&anyhow::anyhow!(
+            "Connection of pool X: HTTP 500 timed out"
+        )));
+        // A refused key: denied, never passing.
+        let denied = Rpc::new(vec![server(403, "{}")], Duration::from_millis(1))?
+            .call("getSlot", &json!([]), false)
+            .unwrap_err();
+        assert!(is_denied(&denied) && !is_passing(&denied));
+        let busy = Rpc::new(vec![server(429, "{}")], Duration::from_millis(1))?
+            .one(&server(503, "{}"), &json!({}))
+            .unwrap_err();
+        assert!(is_passing(&busy));
         Ok(())
     }
 

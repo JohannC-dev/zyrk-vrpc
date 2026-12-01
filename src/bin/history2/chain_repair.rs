@@ -32,8 +32,10 @@
 //! first search, or a transaction not built after [`APPLY_GIVE_UP_MS`], is
 //! given up (noted); the RPC overloaded or down, the page cap of a break,
 //! an archive not published yet are no failures (tried again, spaced out).
-//! An hour whose reading fails [`MAX_HOUR_ERRORS`] times is passed (noted
-//! in the status). Everything resumes after a
+//! An hour whose reading fails [`MAX_HOUR_ERRORS`] times over at least
+//! [`HOUR_ERROR_SPAN_MS`] is passed (noted in the status) and read again
+//! every [`SKIPPED_RETRY_MS`]; an RPC that refuses the client (HTTP 401/403)
+//! stops the pass. Everything resumes after a
 //! cut: the queue, the journal and the state are files of `WORK`
 //! ([`WORK_DIR`]). `WORK/status.json` says where it is.
 //!
@@ -72,8 +74,13 @@ const GIVE_UP_MAX_MS: i64 = 48 * HOUR_MS;
 /// round, up to [`RETRY_MAX_MS`].
 const RETRY_MS: i64 = 10 * 60_000;
 const RETRY_MAX_MS: i64 = 2 * HOUR_MS;
-/// Failed readings of an hour before it is passed.
+/// Failed readings of an hour before it is passed, at least
+/// [`HOUR_ERROR_SPAN_MS`] apart from first to last; a passed hour is read
+/// again every [`SKIPPED_RETRY_MS`] (on its own, without the pools' links
+/// over it) until it is [`CACHE_KEEP_MS`] old.
 const MAX_HOUR_ERRORS: u32 = 3;
+const HOUR_ERROR_SPAN_MS: i64 = 30 * 60_000;
+const SKIPPED_RETRY_MS: i64 = 6 * HOUR_MS;
 /// A transaction found but not built this long after its block is given up.
 const APPLY_GIVE_UP_MS: i64 = 48 * HOUR_MS;
 /// Pages of 1,000 signatures read per break (the census's long breaks are
@@ -103,6 +110,9 @@ pub(super) struct Config {
     pub fixtures: Vec<std::path::PathBuf>,
     pub archive_files: HashMap<String, std::path::PathBuf>,
     pub rpc_interval: Duration,
+    /// RPC URLs in place of the environment's (tests: a live RPC even
+    /// `offline`).
+    pub rpc_urls: Vec<String>,
 }
 
 impl Config {
@@ -145,6 +155,7 @@ impl Config {
             fixtures: Vec::new(),
             archive_files: HashMap::new(),
             rpc_interval: Duration::from_millis(if keyed { 120 } else { 300 }),
+            rpc_urls: Vec::new(),
         })
     }
 }
@@ -711,14 +722,25 @@ struct State {
     /// Searches of the candidates not done, by key.
     #[serde(default)]
     tries: BTreeMap<String, Tries>,
-    /// Failed readings by hour (cleared once read).
+    /// Failed readings by hour (cleared once read), and when the first was.
     #[serde(default)]
     hour_errors: BTreeMap<i64, u32>,
+    #[serde(default)]
+    hour_error_first: BTreeMap<i64, i64>,
+    /// Hours passed after their failures: when each is read again.
+    #[serde(default)]
+    skipped: BTreeMap<i64, i64>,
     #[serde(default)]
     hours_passed: u64,
     /// Hours whose patch this service changed and has not asked to seal.
     #[serde(default)]
     patched_hours: BTreeSet<i64>,
+    /// By hour, the signatures of the patch rows this service may ask a
+    /// seal for: those it wrote, and those of a patch already asked before
+    /// it merged into it. A patch with any other row (a manual
+    /// `chain-backfill --no-request`) is not asked by the service.
+    #[serde(default)]
+    own: BTreeMap<i64, BTreeSet<String>>,
     #[serde(default)]
     missed_dropped_cap: u64,
     #[serde(default)]
@@ -824,6 +846,140 @@ fn write_queue(work: &Path, q: &[Candidate]) -> Result<()> {
 
 // ---- one pass -------------------------------------------------------------------
 
+/// What the reading of one hour gave.
+enum HourRead {
+    /// Its `order.t2` not written yet: waits.
+    WaitsOrder,
+    /// The RPC down: read again at the next pass (no failure).
+    RpcDown(String),
+    Read(Vec<Candidate>, HourCounts),
+}
+
+/// Reads hour `h` (see [`detect_hour`]); `budget` says whether a request
+/// may still be made.
+fn read_hour(
+    store: &mut Store,
+    dir: &Path,
+    calls: &mut Calls,
+    h: i64,
+    now: i64,
+    seeds: &mut HashMap<String, PoolRow>,
+    budget: &dyn Fn(&Calls) -> bool,
+) -> Result<HourRead> {
+    let row = token_history::thp2::hour_row(&store.db, h)?.context("hour row")?;
+    let ordered = token_history::order::hour::has_current_order(dir, &row, false);
+    if !ordered && now < (h + 1) * HOUR_MS + ORDER_WAIT_MS {
+        return Ok(HourRead::WaitsOrder);
+    }
+    let mut rpc_down: Option<String> = None;
+    let mut finalized = |a: u64, z: u64| -> Result<Option<Vec<u64>>> {
+        if !budget(calls) {
+            return Ok(None);
+        }
+        match calls.finalized_blocks(a, z) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if cb::is_passing(&e) => {
+                rpc_down = Some(format!("{e:#}"));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let (cands, counts) = detect_hour(store, dir, h, seeds, &mut finalized)?;
+    Ok(match rpc_down {
+        Some(m) => HourRead::RpcDown(m),
+        None => HourRead::Read(cands, counts),
+    })
+}
+
+/// The candidates of an hour read queued (unless the queue is full), its
+/// counts kept in the state.
+fn take_hour(
+    st: &mut State,
+    queue: &mut Vec<Candidate>,
+    name: &str,
+    cands: Vec<Candidate>,
+    counts: &HourCounts,
+    t0: Instant,
+) -> Result<()> {
+    st.missed_dropped_cap += counts.missed_dropped_cap;
+    st.missed_spans_skipped_cap += counts.missed_spans_skipped_cap;
+    st.missed_spans_skipped_budget += counts.missed_spans_skipped_budget;
+    let mut c = serde_json::to_value(counts)?;
+    c["candidates"] = cands.len().into();
+    if queue.len() + cands.len() > MAX_QUEUE {
+        c["dropped_queue_full"] = cands.len().into();
+        st.dropped_queue_full += cands.len() as u64;
+    } else {
+        queue.extend(cands);
+    }
+    c["seconds"] = t0.elapsed().as_secs_f64().into();
+    eprintln!("{}", json!({"chain_repair_hour": name, "counts": c}));
+    st.hours.insert(name.to_owned(), c);
+    while st.hours.len() > 72 {
+        let first = st.hours.keys().next().cloned().unwrap();
+        st.hours.remove(&first);
+    }
+    Ok(())
+}
+
+/// An RPC that refuses this client stops the pass (every request would
+/// fail): the state kept, the requests made charged.
+fn denied(
+    work: &Path,
+    st: &mut State,
+    calls: &Calls,
+    start_requests: u64,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    st.tokens -= (calls.requests() - start_requests) as f64;
+    if let Err(w) = serde_json::to_vec(&*st)
+        .map_err(anyhow::Error::from)
+        .and_then(|v| write_atomic(&work.join("state.json"), &v))
+    {
+        eprintln!(
+            "{}",
+            json!({"chain_repair_state_not_written": format!("{w:#}")})
+        );
+    }
+    e.context("the RPC refuses this client: check CHAIN_RPC_URLS")
+}
+
+/// Hours whose patch holds rows this service built (found in its journal)
+/// but whose state was never written (a pass cut between the patch and the
+/// state): asked again, unless that patch is already asked. Rows of other
+/// writers in such a patch keep it held (see [`State::own`]).
+fn recover_patched(dir: &Path, journal: &Journal, st: &mut State, now: i64) {
+    let mut by_hour: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    for (sig, t) in cb::found_all(journal) {
+        let h = (t * 1000).div_euclid(HOUR_MS);
+        // Rows go to the hour of their block, or its neighbour.
+        for h in h - 1..=h + 1 {
+            if !st.patched_hours.contains(&h) && now - h * HOUR_MS < CACHE_KEEP_MS {
+                by_hour.entry(h).or_default().insert(sig.clone());
+            }
+        }
+    }
+    for (h, sigs) in by_hour {
+        let name = hour_name(h * HOUR_MS);
+        let Ok(Some((rows, sha))) = cb::read_patch(dir, &name) else {
+            continue;
+        };
+        let mine: BTreeSet<String> = rows
+            .iter()
+            .filter_map(|r| r["signature"].as_str())
+            .filter(|s| sigs.contains(*s))
+            .map(str::to_owned)
+            .collect();
+        if mine.is_empty() || cb::requested(dir, h, &sha) {
+            continue;
+        }
+        eprintln!("{}", json!({"chain_repair_patch_recovered": name}));
+        st.patched_hours.insert(h);
+        st.own.entry(h).or_default().extend(mine);
+    }
+}
+
 /// Reads the hours ready (in order, at most `hours_per_pass`), searches the
 /// queue within the budget, builds and merges what was found, asks for the
 /// seals of the settled patches. Returns the status written.
@@ -837,7 +993,9 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
     let mut st: State = read_json(&work.join("state.json"))?;
     let mut seeds = read_pools(&work)?;
     let mut queue = read_queue(&work)?;
-    let live = if cfg.offline {
+    let live = if !cfg.rpc_urls.is_empty() {
+        Some(cb::Rpc::new(cfg.rpc_urls.clone(), cfg.rpc_interval)?)
+    } else if cfg.offline {
         None
     } else {
         Some(cb::Rpc::from_env(cfg.rpc_interval)?)
@@ -864,7 +1022,8 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
         st.next_hour = newest;
     }
     let tokens = st.tokens;
-    let detect_budget = |calls: &Calls| tokens - (calls.requests() - start_requests) as f64 > 0.0;
+    let detect_budget =
+        move |calls: &Calls| tokens - (calls.requests() - start_requests) as f64 > 0.0;
     while let Some(h) = st.next_hour {
         if read_now.len() >= cfg.hours_per_pass || newest.is_none_or(|n| h > n) {
             break;
@@ -882,63 +1041,54 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
             continue;
         }
         let t0 = Instant::now();
-        // The RPC down: the hour is read again at the next pass (no failure).
-        let mut rpc_down: Option<String> = None;
-        let read = (|| -> Result<Option<(Vec<Candidate>, HourCounts)>> {
-            let row = token_history::thp2::hour_row(&store.db, h)?.context("hour row")?;
-            let ordered = token_history::order::hour::has_current_order(dir, &row, false);
-            if !ordered && now < (h + 1) * HOUR_MS + ORDER_WAIT_MS {
-                return Ok(None);
-            }
-            let mut finalized = |a: u64, z: u64| -> Result<Option<Vec<u64>>> {
-                if !detect_budget(&calls) {
-                    return Ok(None);
-                }
-                match calls.finalized_blocks(a, z) {
-                    Ok(b) => Ok(Some(b)),
-                    Err(e) if cb::is_passing(&e) => {
-                        rpc_down = Some(format!("{e:#}"));
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            detect_hour(&mut store, dir, h, &mut seeds, &mut finalized).map(Some)
-        })();
+        let read = read_hour(
+            &mut store,
+            dir,
+            &mut calls,
+            h,
+            now,
+            &mut seeds,
+            &detect_budget,
+        );
         let (cands, counts) = match read {
-            Ok(Some(r)) if rpc_down.is_none() => r,
+            Ok(HourRead::Read(c, n)) => (c, n),
             // Waits for its order.
-            Ok(None) => break,
-            Ok(Some(_)) => {
-                eprintln!(
-                    "{}",
-                    json!({"chain_repair_hour_waits": name, "rpc": rpc_down})
-                );
+            Ok(HourRead::WaitsOrder) => break,
+            // The RPC down: the hour is read again at the next pass (no
+            // failure).
+            Ok(HourRead::RpcDown(m)) => {
+                eprintln!("{}", json!({"chain_repair_hour_waits": name, "rpc": m}));
                 seeds = read_pools(&work)?;
                 break;
             }
             Err(e) => {
                 // The pools' last rows as before the hour.
                 seeds = read_pools(&work)?;
+                if cb::is_denied(&e) {
+                    return Err(denied(&work, &mut st, &calls, start_requests, e));
+                }
                 let n = st.hour_errors.entry(h).or_default();
                 *n += 1;
+                let n = *n;
+                let first = *st.hour_error_first.entry(h).or_insert(now);
                 let err = format!("{e:#}");
                 eprintln!(
                     "{}",
-                    json!({"chain_repair_hour_error": name, "error": err, "failures": *n})
+                    json!({"chain_repair_hour_error": name, "error": err, "failures": n})
                 );
-                if *n < MAX_HOUR_ERRORS {
+                // Failures close together (one bad moment) do not pass it.
+                if n < MAX_HOUR_ERRORS || now - first < HOUR_ERROR_SPAN_MS {
                     write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
                     break;
                 }
                 // Passed: the pools' links over it dropped, as for a
-                // missing hour.
+                // missing hour; read again later on its own.
                 st.hour_errors.remove(&h);
+                st.hour_error_first.remove(&h);
                 st.hours_passed += 1;
-                st.hours.insert(
-                    name.clone(),
-                    json!({"passed": err, "failures": MAX_HOUR_ERRORS}),
-                );
+                st.skipped.insert(h, now + SKIPPED_RETRY_MS);
+                st.hours
+                    .insert(name.clone(), json!({"passed": err, "failures": n}));
                 seeds.clear();
                 write_pools(&work, &seeds)?;
                 st.next_hour = Some(h + 1);
@@ -947,33 +1097,64 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
             }
         };
         st.hour_errors.remove(&h);
-        st.missed_dropped_cap += counts.missed_dropped_cap;
-        st.missed_spans_skipped_cap += counts.missed_spans_skipped_cap;
-        st.missed_spans_skipped_budget += counts.missed_spans_skipped_budget;
+        st.hour_error_first.remove(&h);
         let keep_from = now - cfg.pool_keep_ms;
         seeds.retain(|_, r| r.ms >= keep_from);
-        let mut c = serde_json::to_value(&counts)?;
-        c["candidates"] = cands.len().into();
-        if queue.len() + cands.len() > MAX_QUEUE {
-            c["dropped_queue_full"] = cands.len().into();
-            st.dropped_queue_full += cands.len() as u64;
-        } else {
-            queue.extend(cands);
-        }
-        c["seconds"] = t0.elapsed().as_secs_f64().into();
-        eprintln!("{}", json!({"chain_repair_hour": name, "counts": c}));
+        take_hour(&mut st, &mut queue, &name, cands, &counts, t0)?;
         // Queue first: a cut after it reads the hour again, which adds
         // nothing twice (the journal's done keys, the queue's keys).
         write_queue(&work, &queue)?;
         write_pools(&work, &seeds)?;
         st.next_hour = Some(h + 1);
-        st.hours.insert(name.clone(), c);
-        while st.hours.len() > 72 {
-            let first = st.hours.keys().next().cloned().unwrap();
-            st.hours.remove(&first);
-        }
         write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
         read_now.push(name);
+    }
+    // Passed hours due again: read on their own (no pools' links over
+    // them), given up once as old as the caches.
+    let due: Vec<i64> = st
+        .skipped
+        .iter()
+        .filter(|&(_, t)| *t <= now)
+        .map(|(h, _)| *h)
+        .collect();
+    for h in due {
+        let name = hour_name(h * HOUR_MS);
+        if now - h * HOUR_MS >= CACHE_KEEP_MS || !stored.contains(&h) {
+            st.skipped.remove(&h);
+            eprintln!("{}", json!({"chain_repair_hour_given_up": name}));
+            write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
+            continue;
+        }
+        let t0 = Instant::now();
+        let mut alone = HashMap::new();
+        match read_hour(
+            &mut store,
+            dir,
+            &mut calls,
+            h,
+            now,
+            &mut alone,
+            &detect_budget,
+        ) {
+            Ok(HourRead::Read(cands, counts)) => {
+                st.skipped.remove(&h);
+                take_hour(&mut st, &mut queue, &name, cands, &counts, t0)?;
+                write_queue(&work, &queue)?;
+                read_now.push(name);
+            }
+            Ok(HourRead::WaitsOrder | HourRead::RpcDown(_)) => {}
+            Err(e) if cb::is_denied(&e) => {
+                return Err(denied(&work, &mut st, &calls, start_requests, e));
+            }
+            Err(e) => {
+                st.skipped.insert(h, now + SKIPPED_RETRY_MS);
+                eprintln!(
+                    "{}",
+                    json!({"chain_repair_hour_error": name, "error": format!("{e:#}"), "skipped": true})
+                );
+            }
+        }
+        write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
     }
     drop(store);
     // 2. Search, within the budget.
@@ -986,6 +1167,7 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
     );
     cb::sweep_archive_cache(dir, cb::ARCHIVE_CACHE_KEEP_MS);
     let mut journal = Journal::open(work.join("found.jsonl"))?;
+    recover_patched(dir, &journal, &mut st, now);
     let mut notes = Vec::new();
     let mut summary = json!({"hours_read": read_now});
     let queued = queue.len();
@@ -1066,8 +1248,13 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
         Request::Never,
     ) {
         Ok(applied) => {
-            arch.tidy(&applied.patched);
             st.patched_hours.extend(applied.patched.iter().copied());
+            for (h, sigs) in applied.added.iter().chain(&applied.covered) {
+                st.own.entry(*h).or_default().extend(sigs.iter().cloned());
+            }
+            // At once: a cut after it still asks the seals of these hours.
+            write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
+            arch.tidy(&applied.patched);
             // Transactions never built (no template, archive never published).
             let old: Vec<Value> = cb::found_entries(&journal)
                 .into_iter()
@@ -1087,14 +1274,33 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
             summary["apply"] = json!({"error": format!("{e:#}")});
         }
     }
-    let (asked, handled) = cb::request_patches(dir, cfg.settle_ms, Some(&st.patched_hours))?;
-    for h in handled {
-        st.patched_hours.remove(&h);
+    // A patch with rows the service did not write (nor saw asked) is left
+    // to whoever wrote them.
+    let own = &st.own;
+    let foreign = |h: i64, rows: &[Value]| {
+        let o = own.get(&h);
+        rows.iter().any(|r| {
+            !r["signature"]
+                .as_str()
+                .is_some_and(|s| o.is_some_and(|o| o.contains(s)))
+        })
+    };
+    let req = cb::request_patches(dir, cfg.settle_ms, Some(&st.patched_hours), Some(&foreign))?;
+    for h in &req.handled {
+        st.patched_hours.remove(h);
     }
-    // A patch refused for a week (unreadable) is no longer waited for.
+    // A patch refused for a week (unreadable, or held) is no longer waited
+    // for.
     st.patched_hours
         .retain(|h| now - h * HOUR_MS < CACHE_KEEP_MS);
-    summary["reseal_requested"] = asked.into();
+    st.own.retain(|h, _| now - h * HOUR_MS < CACHE_KEEP_MS);
+    summary["reseal_requested"] = req.asked.into();
+    summary["reseal_held"] = req
+        .held
+        .iter()
+        .map(|h| hour_name(h * HOUR_MS))
+        .collect::<Vec<_>>()
+        .into();
     let used = (calls.requests() - start_requests) as f64;
     st.tokens -= used;
     summary["rpc"] = calls.stats();
@@ -1123,6 +1329,7 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
         "missed_spans_skipped_cap_total": st.missed_spans_skipped_cap,
         "missed_spans_skipped_budget_total": st.missed_spans_skipped_budget,
         "hours_passed_total": st.hours_passed,
+        "hours_skipped": st.skipped.keys().map(|h| hour_name(h * HOUR_MS)).collect::<Vec<_>>(),
         "hour_errors": st.hour_errors.iter().map(|(h, n)| (hour_name(h * HOUR_MS), *n)).collect::<BTreeMap<_, _>>(),
         "candidates_retrying": st.tries.len(), "patches_to_request": st.patched_hours.len(),
         "pass": summary, "last_hours": st.hours.iter().rev().take(24).collect::<BTreeMap<_, _>>()});
@@ -1299,6 +1506,7 @@ mod tests {
             .into_iter()
             .collect(),
             rpc_interval: Duration::from_millis(1),
+            rpc_urls: Vec::new(),
         }
     }
 
@@ -1307,10 +1515,10 @@ mod tests {
     /// The trade is found, built into the patch of its block's hour, and
     /// that hour asked to be sealed again only once the patch has settled.
     /// A second pass reads no hour again and adds nothing.
-    #[test]
-    fn a_break_across_two_hours_is_found_built_and_its_seal_asked_once_settled() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let d = dir.path();
+    /// The fixture pool's break across two stored hours (`5hNA..` and
+    /// `ibLC..` an hour earlier), the work state at the first; returns the
+    /// later hour and a time when both are ready.
+    fn two_hours(d: &Path) -> Result<(i64, i64)> {
         let rows = archive_rows();
         let h = hour_id("2026-11-21-14")?;
         // `5hNA..` and `ibLC..` an hour earlier.
@@ -1334,7 +1542,36 @@ mod tests {
             work.join("state.json"),
             serde_json::to_vec(&json!({"next_hour": h - 1}))?,
         )?;
-        let now = (h + 1) * HOUR_MS + ORDER_WAIT_MS + 1;
+        Ok((h, (h + 1) * HOUR_MS + ORDER_WAIT_MS + 1))
+    }
+
+    /// Makes the patch of `name` look written `hours` ago.
+    fn age_patch(d: &Path, name: &str, hours: u64) -> Result<()> {
+        File::options()
+            .write(true)
+            .open(cb::patch_path(d, name))?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))?;
+        Ok(())
+    }
+
+    /// A chain row of the fixtures that the service did not write.
+    fn foreign_row() -> Value {
+        let mut row = archive_rows()[0].clone();
+        row[cb::REPAIRED_FROM] = cb::REPAIRED_CHAIN.into();
+        row
+    }
+
+    fn state(d: &Path) -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            d.join(WORK_DIR).join("state.json"),
+        )?)?)
+    }
+
+    #[test]
+    fn a_break_across_two_hours_is_found_built_and_its_seal_asked_once_settled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (h, now) = two_hours(d)?;
         let s = pass(d, &config(2 * HOUR_MS), now)?;
         assert_eq!(
             s["pass"]["hours_read"],
@@ -1551,7 +1788,8 @@ mod tests {
     }
 
     /// An hour that cannot be read is tried again by the next passes, then
-    /// passed (noted in the status): it never stalls the hours after it.
+    /// passed (noted in the status) once its failures span 30 minutes: it
+    /// never stalls the hours after it. It is read again 6 hours later.
     #[test]
     fn an_hour_that_cannot_be_read_is_passed_after_its_failures() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1563,6 +1801,7 @@ mod tests {
             .join("hours")
             .join(&files.name)
             .join(&files.row.blocks_file);
+        let good = fs::read(&blocks)?;
         fs::write(&blocks, b"")?;
         let work = d.join(WORK_DIR);
         fs::create_dir_all(&work)?;
@@ -1571,12 +1810,14 @@ mod tests {
             serde_json::to_vec(&json!({"next_hour": h}))?,
         )?;
         let now = (h + 1) * HOUR_MS + ORDER_WAIT_MS + 1;
-        for n in 1..MAX_HOUR_ERRORS {
+        // Failures close together: not passed.
+        for n in 1..=MAX_HOUR_ERRORS + 1 {
             let s = pass(d, &config(0), now + i64::from(n))?;
             assert_eq!(s["next_hour"], "2026-11-21-14");
             assert_eq!(s["hour_errors"]["2026-11-21-14"], n, "{s}");
         }
-        let s = pass(d, &config(0), now + 100)?;
+        let later = now + 1 + HOUR_ERROR_SPAN_MS;
+        let s = pass(d, &config(0), later)?;
         assert_eq!(s["next_hour"], "2026-11-21-15");
         assert_eq!(s["hours_passed_total"], 1);
         assert!(
@@ -1584,6 +1825,18 @@ mod tests {
             "{s}"
         );
         assert_eq!(s["hour_errors"], json!({}));
+        assert_eq!(s["hours_skipped"], json!(["2026-11-21-14"]));
+        // Readable again: not before its retry time, then read on its own.
+        fs::write(&blocks, &good)?;
+        let s = pass(d, &config(0), later + SKIPPED_RETRY_MS - 1)?;
+        assert_eq!(s["pass"]["hours_read"], json!([]), "{s}");
+        let s = pass(d, &config(0), later + SKIPPED_RETRY_MS)?;
+        assert_eq!(s["pass"]["hours_read"], json!(["2026-11-21-14"]), "{s}");
+        assert_eq!(s["hours_skipped"], json!([]));
+        assert!(
+            s["last_hours"]["2026-11-21-14"]["rows"].as_u64() > Some(0),
+            "{s}"
+        );
         Ok(())
     }
 
@@ -1659,6 +1912,142 @@ mod tests {
         let s = pass(d, &config(0), (h + 2) * HOUR_MS)?;
         assert_eq!(s["pass"]["reseal_requested"], 0);
         assert!(!d.join("live/repair_requests").exists());
+        Ok(())
+    }
+
+    /// An RPC that refuses the client (401) while an hour is read stops the
+    /// pass; the hour counts no failure and is read again.
+    #[test]
+    fn a_refused_rpc_stops_the_pass_without_failing_the_hour() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let h = hour_id("2026-11-21-14")?;
+        let mut rows = archive_rows();
+        // `3oe6..` 10 slots after `ibLC..`: a short break, a block list asked.
+        for r in &mut rows {
+            if r["signature"].as_str().unwrap().starts_with("3oe6") {
+                r["block"] = (472173938u64 + 10).into();
+            }
+        }
+        store_hour(d, h, &rows)?;
+        let work = d.join(WORK_DIR);
+        fs::create_dir_all(&work)?;
+        fs::write(
+            work.join("state.json"),
+            serde_json::to_vec(&json!({"next_hour": h}))?,
+        )?;
+        let mut cfg = config(0);
+        cfg.rpc_urls = vec![cb::tests::server(401, "{}")];
+        let now = (h + 1) * HOUR_MS + ORDER_WAIT_MS + 1;
+        let e = pass(d, &cfg, now).unwrap_err();
+        assert!(format!("{e:#}").contains("refuses this client"), "{e:#}");
+        let st = state(d)?;
+        assert_eq!(st["next_hour"], h);
+        assert_eq!(st["hour_errors"], json!({}));
+        Ok(())
+    }
+
+    /// The hours patched are in the state as soon as the patch is written:
+    /// an error later in the pass does not lose their seal request.
+    #[test]
+    fn a_patched_hour_survives_an_error_after_the_patch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (h, now) = two_hours(d)?;
+        // The notes cannot be written: the pass fails after the patch.
+        fs::create_dir_all(d.join(WORK_DIR).join("notes.jsonl"))?;
+        assert!(pass(d, &config(2 * HOUR_MS), now).is_err());
+        assert!(cb::read_patch(d, "2026-11-21-14")?.is_some());
+        assert_eq!(state(d)?["patched_hours"], json!([h]));
+        fs::remove_dir(d.join(WORK_DIR).join("notes.jsonl"))?;
+        age_patch(d, "2026-11-21-14", 3)?;
+        let s = pass(d, &config(2 * HOUR_MS), now + 60_000)?;
+        assert_eq!(s["pass"]["reseal_requested"], 1, "{s}");
+        Ok(())
+    }
+
+    /// A cut between the patch and the state (the state of before): the
+    /// hour is found again from the journal and asked.
+    #[test]
+    fn a_patched_hour_lost_by_a_cut_is_found_again_from_the_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (_, now) = two_hours(d)?;
+        let s = pass(d, &config(2 * HOUR_MS), now)?;
+        assert_eq!(s["patches_to_request"], 1, "{s}");
+        let p = d.join(WORK_DIR).join("state.json");
+        let mut st = state(d)?;
+        st["patched_hours"] = json!([]);
+        st["own"] = json!({});
+        fs::write(&p, serde_json::to_vec(&st)?)?;
+        age_patch(d, "2026-11-21-14", 3)?;
+        let s = pass(d, &config(2 * HOUR_MS), now + 60_000)?;
+        assert_eq!(s["pass"]["reseal_requested"], 1, "{s}");
+        // Asked: not found again.
+        let s = pass(d, &config(2 * HOUR_MS), now + 120_000)?;
+        assert_eq!(s["patches_to_request"], 0, "{s}");
+        Ok(())
+    }
+
+    /// The service's patch then a manual `--no-request` row in the same
+    /// hour: the service does not ask its seal (held) until someone asks
+    /// that patch.
+    #[test]
+    fn a_patch_with_a_manual_unasked_row_is_not_asked_by_the_service() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (h, now) = two_hours(d)?;
+        pass(d, &config(2 * HOUR_MS), now)?;
+        cb::append_lines(
+            &cb::patch_path(d, "2026-11-21-14"),
+            &[foreign_row().to_string()],
+        )?;
+        age_patch(d, "2026-11-21-14", 3)?;
+        let s = pass(d, &config(2 * HOUR_MS), now + 60_000)?;
+        assert_eq!(s["pass"]["reseal_requested"], 0, "{s}");
+        assert_eq!(s["pass"]["reseal_held"], json!(["2026-11-21-14"]));
+        assert!(!d.join("live/repair_requests").exists());
+        // The operator asks it: handled.
+        let (_, sha) = cb::read_patch(d, "2026-11-21-14")?.unwrap();
+        fs::create_dir_all(d.join("live"))?;
+        fs::write(
+            d.join("live/repair_requests"),
+            format!("{h} {}{}\n", cb::REQUEST_TAG, &sha[..8]),
+        )?;
+        let s = pass(d, &config(2 * HOUR_MS), now + 120_000)?;
+        assert_eq!(s["pass"]["reseal_requested"], 0, "{s}");
+        assert_eq!(s["patches_to_request"], 0, "{s}");
+        Ok(())
+    }
+
+    /// A manual patch already asked, then the service merges into it: the
+    /// service asks the new patch (nothing of another writer left unasked).
+    #[test]
+    fn a_patch_asked_before_the_service_merges_is_asked_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (h, now) = two_hours(d)?;
+        let p = cb::patch_path(d, "2026-11-21-14");
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, format!("{}\n", foreign_row()))?;
+        let (_, sha) = cb::read_patch(d, "2026-11-21-14")?.unwrap();
+        fs::create_dir_all(d.join("live"))?;
+        fs::write(
+            d.join("live/repair_requests"),
+            format!("{h} {}{}\n", cb::REQUEST_TAG, &sha[..8]),
+        )?;
+        let s = pass(d, &config(2 * HOUR_MS), now)?;
+        assert_eq!(s["pass"]["search"]["transactions_found"], 1, "{s}");
+        assert_eq!(cb::read_patch(d, "2026-11-21-14")?.unwrap().0.len(), 2);
+        age_patch(d, "2026-11-21-14", 3)?;
+        let s = pass(d, &config(2 * HOUR_MS), now + 60_000)?;
+        assert_eq!(s["pass"]["reseal_requested"], 1, "{s}");
+        assert_eq!(
+            fs::read_to_string(d.join("live/repair_requests"))?
+                .lines()
+                .count(),
+            2
+        );
         Ok(())
     }
 }
