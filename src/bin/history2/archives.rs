@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 /// the materializer thread, in newest-first order, regardless of worker timing.
 pub(super) struct Prepared {
     stage: PathBuf,
-    result: HourResult,
+    pub(super) result: HourResult,
     files_published: bool,
 }
 
@@ -22,7 +22,7 @@ impl Prepared {
             files_published: false,
         };
         let (key, size) = archive_entry(hour)?.context("archive not published yet")?;
-        prepared.result = fetch_archive_hour(&prepared.stage, hour, &key, size, opts, dict)?;
+        prepared.result = fetch_archive_hour(&prepared.stage, dir, hour, &key, size, opts, dict)?;
         eprintln!(
             "{}",
             json!({"archive_prepared": prepared.result.name,
@@ -388,8 +388,8 @@ mod tests {
             "INSERT INTO gaps VALUES(?1,?2,'inside')",
             params![start + 1000, end - 1000],
         )?;
-        record_archive_coverage(dir.path(), &db, hour)?;
-        record_archive_coverage(dir.path(), &db, hour)?;
+        record_archive_coverage(dir.path(), &db, hour, None)?;
+        record_archive_coverage(dir.path(), &db, hour, None)?;
         let gaps = db
             .prepare("SELECT from_ms,to_ms FROM gaps ORDER BY from_ms")?
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
@@ -410,7 +410,11 @@ mod tests {
         let (db, dict, mut persisted) = open_rw(dir.path())?;
         db.busy_timeout(Duration::from_millis(5))?;
         let mut prepared = fixture(dir.path(), 499_992, &dict)?;
+        // A long reader does not make the commit fail (WAL); another
+        // writer's transaction does.
         let reader = Store::snapshot(dir.path())?;
+        let writer = Connection::open(dir.path().join("index.sqlite"))?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
         let error = prepared
             .publish(dir.path(), &db, &dict, &mut persisted)
             .unwrap_err();
@@ -427,8 +431,9 @@ mod tests {
                 .join(&prepared.result.name)
                 .exists()
         );
-        drop(reader);
+        drop(writer);
         prepared.publish(dir.path(), &db, &dict, &mut persisted)?;
+        drop(reader);
         assert!(hour_present(&db, 499_992)?);
         assert!(persisted > 0);
         assert_eq!(

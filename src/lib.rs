@@ -3,6 +3,7 @@ pub mod decode;
 pub mod derived_summary;
 pub mod history;
 pub mod hour_bounds;
+pub mod index_file;
 pub mod ingestion;
 pub mod lines;
 pub mod model;

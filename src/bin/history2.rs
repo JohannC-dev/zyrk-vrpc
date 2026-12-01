@@ -40,6 +40,9 @@ mod maintenance;
 #[path = "history2/order.rs"]
 mod order;
 
+#[path = "history2/chain_backfill.rs"]
+mod chain_backfill;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
 /// Rows of one mint per block at most: a wallet's row in a big token costs the
@@ -67,6 +70,9 @@ struct BlockMeta {
 #[derive(Default)]
 struct HourResult {
     name: String,
+    /// SHA-256 (hex) of the chain patch sealed with the hour, if any
+    /// (`chain-backfill`): its repair request is answered by this seal.
+    chain_patch: Option<String>,
     rows: u64,
     blocks: Vec<BlockMeta>,
     mints: Vec<MintBlocks>,
@@ -504,8 +510,8 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
         );
     }
     fs::create_dir_all(out)?;
-    let db = Connection::open(out.join("index.sqlite"))?;
-    db.execute_batch(SCHEMA)?;
+    token_history::index_file::create(out, SCHEMA)?;
+    let db = token_history::index_file::open_write(out)?;
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Result<HourResult>)>();
     let names_ref = &names;
@@ -811,7 +817,7 @@ fn drop_sigs(dir: &Path, a: &Args) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64,
     )?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     let old: Vec<(i64, String, u64)> = db
         .prepare("SELECT hour,name,sig_bytes FROM hours WHERE sig_bytes>0 AND (hour+1)*3600000 <= ?1 ORDER BY hour")?
         .query_map([now_ms - keep * 3_600_000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1045,24 +1051,36 @@ const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT N
 /// Opens (or creates) a store for appending. Loads the address dictionary and
 /// truncates `addrs.bin` to the committed keys (an interrupted append may have
 /// written ids that no committed block references).
-fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
+fn open_rw(dir: &Path) -> Result<(token_history::index_file::Writer, Dict, usize)> {
     let db = open_index(dir)?;
     let (dict, n) = load_dict(dir, &db)?;
     Ok((db, dict, n))
 }
 
+/// Busy timeout of the collector's index connection (60 s with the rollback
+/// journal, when a commit waited for the longest reader). In WAL mode a
+/// commit never waits for a reader, only for another writer's transaction:
+/// the collector's background steps (a recompression's commit, the row
+/// stats fill), `recurve-hours` (a day's token rows) or `split-token-rows`,
+/// seconds at most; the seal and the archive publication retry a busy
+/// commit, the other statements of a pass fail it (logged, next pass).
+const INDEX_BUSY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Creates or upgrades the index, without loading the dictionary: the
-/// collector only needs the schema (`gaps`), and loading every key holds a
-/// read lock for over a minute on a large store, during which the writer's
-/// commits wait.
-fn open_index(dir: &Path) -> Result<Connection> {
-    let fresh = !dir.join("index.sqlite").exists();
+/// collector only needs the schema (`gaps`). A new store's index is made in
+/// WAL mode in `index/` ([`token_history::index_file`]); one of the old
+/// layout (a plain file, rollback journal) is moved there by `live` at its
+/// start ([`migrate_to_wal`]), before any other connection of the collector.
+fn open_index(dir: &Path) -> Result<token_history::index_file::Writer> {
+    use token_history::index_file;
+    let fresh = fs::symlink_metadata(dir.join("index.sqlite")).is_err();
     fs::create_dir_all(dir.join("hours"))?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
-    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    fs::create_dir_all(dir.join(index_file::DIR))?;
     if fresh {
-        db.execute_batch(SCHEMA)?;
+        index_file::create(dir, SCHEMA)?;
     }
+    let db = index_file::open_write(dir)?;
+    db.busy_timeout(INDEX_BUSY)?;
     // A version 1 index starts its split here (one short transaction); the
     // materializer moves its rows between seals (`split_for`).
     migrate_index(&db)?;
@@ -1072,9 +1090,7 @@ fn open_index(dir: &Path) -> Result<Connection> {
     // And a day index epoch (no index is trusted without one).
     db.execute_batch(token_history::wallet_day_index::EPOCH_INIT)?;
     db.execute_batch(LIVE_SCHEMA)?;
-    // Rollback journal: a write that spills its cache takes the exclusive lock
-    // early and blocks readers until its commit. An hour's index rows fit in
-    // memory, so readers wait only for the commit itself.
+    // An hour's index rows fit in the cache: written to the WAL at commit.
     db.execute_batch("PRAGMA cache_size=-262144")?;
     if !dir.join("report.json").exists() {
         let r = json!({"format": "THP2", "sig_bytes_per_row": SIG, "provider_order_only": true,
@@ -1082,6 +1098,55 @@ fn open_index(dir: &Path) -> Result<Connection> {
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&r)?)?;
     }
     Ok(db)
+}
+
+/// Moves an index of the old layout into `index/` in WAL mode
+/// ([`token_history::index_file::migrate`]), at the collector's start:
+/// `live`, `live/run.lock` held, before it opens the index or starts the
+/// materializer. The copy and the new link are made under the store's
+/// write lock held exclusive (`index/write.lock`): every connection that
+/// writes the index (the collector's, `split-token-rows`,
+/// `fill-hour-bounds`, `build-wallet-days`, `drop-sigs`, `recurve-hours`…)
+/// holds it shared, so none writes the old file meanwhile (its writes
+/// would be lost), and one opened during the move waits, then writes the
+/// new file. Skipped, the store left as it is (read and written as before,
+/// with a rollback journal), while such a connection is open, while
+/// `upgrade-hours` or `recurve-hours` runs, or without room for the copy;
+/// logged, tried again at the next start.
+fn migrate_to_wal(dir: &Path) {
+    use token_history::index_file;
+    if index_file::is_split(dir) || !dir.join("index.sqlite").exists() {
+        return;
+    }
+    let result = (|| -> Result<Option<Value>> {
+        let Some(_lock) = maintenance::try_upgrade_lock(dir)? else {
+            bail!(
+                "{} is held: the index is moved at a later start",
+                maintenance::UPGRADE_LOCK
+            );
+        };
+        // A materializer of a previous run still exiting.
+        let writer = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("live/writer.lock"))?;
+        writer.try_lock().map_err(|_| {
+            anyhow::anyhow!("live/writer.lock is held: the index is moved at a later start")
+        })?;
+        let size = fs::metadata(dir.join("index.sqlite"))?.len();
+        let free = maintenance::free_bytes(dir)?;
+        ensure!(
+            free >= size + size / 10 + (256 << 20),
+            "not enough free space to copy the index: {free} bytes free, {size} bytes of index"
+        );
+        index_file::migrate(dir)
+    })();
+    match result {
+        Ok(Some(v)) => eprintln!("{v}"),
+        Ok(None) => {}
+        Err(e) => eprintln!("{}", json!({"index_wal_migration_error": format!("{e:#}")})),
+    }
 }
 
 fn load_dict(dir: &Path, db: &Connection) -> Result<(Dict, usize)> {
@@ -1248,8 +1313,9 @@ fn append_hour(
     Ok(())
 }
 
-/// Commits, and with `THP2_DEBUG_COMMIT` logs how long it took: readers wait
-/// at most that long for a writer (rollback journal).
+/// Commits, and with `THP2_DEBUG_COMMIT` logs how long it took (in WAL mode
+/// no reader waits for it; a store of the old layout makes readers wait
+/// that long).
 fn commit(t: rusqlite::Transaction, what: &str) -> Result<()> {
     let t0 = Instant::now();
     t.commit()?;
@@ -1686,35 +1752,12 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_archive(
-    dir: &Path,
-    db: &Connection,
-    dict: &Dict,
-    persisted: &mut usize,
-    hour: i64,
-    key: &str,
-    size: u64,
-    o: &Opts,
-) -> Result<()> {
-    let t0 = Instant::now();
-    let r = fetch_archive_hour(dir, hour, key, size, o, dict)?;
-    let (name, rows) = (r.name.clone(), r.rows);
-    let t1 = Instant::now();
-    append_hour(dir, db, dict, persisted, &r)?;
-    eprintln!(
-        "{}",
-        json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64(),
-        "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
-        "index_seconds": t1.elapsed().as_secs_f64()})
-    );
-    Ok(())
-}
-
-/// Downloads and seals one archive hour (files only; the index is untouched).
+/// Downloads and seals one archive hour (files only; the index is untouched),
+/// with the chain patch of the hour in store `patch_dir` if any.
 /// Safe to run in parallel: the dictionary is shared.
 fn fetch_archive_hour(
     dir: &Path,
+    patch_dir: &Path,
     hour: i64,
     key: &str,
     size: u64,
@@ -1724,35 +1767,161 @@ fn fetch_archive_hour(
     let name = hour_name(hour * HOUR_MS);
     let tmp = dir.join("tmp");
     fs::create_dir_all(&tmp)?;
-    let part = tmp.join(format!("{name}.archive"));
     let url = format!("{ARCHIVE_ORIGIN}{key}");
-    let sha = download_archive(&part, &url, size)?;
-    let receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
-        "provider_order_only": true, "projection": "pumpapi-economic-v2"})
-    .to_string();
-    let mut lines = 0u64;
-    let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
-    let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
-        let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-        d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
-        for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
-            let line = line?;
-            lines += 1;
-            if line.is_empty() {
-                continue;
-            }
-            let v: Value =
-                serde_json::from_slice(&line).with_context(|| format!("archive line {lines}"))?;
-            if token_history::pumpapi::accept_row(&v) {
-                if let Some(row) = project_archive(lines, v)? {
-                    emit(row)?;
-                }
-            } else {
-                raw_transfers.extend(token_history::transfers::extract_pumpapi_transfers(&v));
-            }
+    // A copy `chain-backfill` downloaded already (size and SHA-256 checked)
+    // saves the download; it is consumed by this seal.
+    let (part, sha, cached) = match chain_backfill::cached_archive(patch_dir, &name, size) {
+        Some((p, sha)) => (p, sha, true),
+        None => {
+            let part = tmp.join(format!("{name}.archive"));
+            let sha = download_archive(&part, &url, size)?;
+            (part, sha, false)
         }
-        Ok(())
-    })?;
+    };
+    // Trades the provider never sent, recovered from the chain
+    // (`chain-backfill`): read after the archive lines, as lines
+    // `lines + 1 ..`, by every import of the hour. A patch that is not
+    // valid is left out (logged): the hour is imported as before; one that
+    // cannot be read now (I/O) fails the import, tried again later.
+    let patch = match chain_backfill::read_patch(patch_dir, &name) {
+        Ok(p) => p,
+        Err(e) if chain_backfill::is_invalid(&e) => {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            );
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    // The provider's rows of a transaction the patch has at another block
+    // (the phantom of a skipped slot, `NOT_FINALIZED`): the patch row is
+    // the transaction as finalized, the phantom is left out.
+    let landed: HashMap<(String, String), u64> = patch
+        .iter()
+        .flat_map(|p| &p.0)
+        .filter_map(|r| {
+            Some((
+                (
+                    r["signature"].as_str()?.to_owned(),
+                    r["poolId"].as_str()?.to_owned(),
+                ),
+                r["block"].as_u64()?,
+            ))
+        })
+        .collect();
+    let mut lines = 0u64;
+    let mut phantoms = 0u64;
+    let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
+    let mut attempt = |patch: Option<&(Vec<Value>, String)>| -> Result<HourResult> {
+        let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
+            "provider_order_only": true, "projection": "pumpapi-economic-v2"});
+        if let Some((rows, sha)) = patch {
+            receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
+        }
+        lines = 0;
+        phantoms = 0;
+        raw_transfers.clear();
+        seal_hour(
+            dir,
+            &name,
+            receipt.to_string(),
+            None,
+            o,
+            dict,
+            &mut |emit| {
+                let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
+                d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+                for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
+                    let line = line?;
+                    lines += 1;
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let v: Value = serde_json::from_slice(&line)
+                        .with_context(|| format!("archive line {lines}"))?;
+                    if token_history::pumpapi::accept_row(&v) {
+                        if patch.is_some()
+                            && let (Some(s), Some(p), Some(b)) = (
+                                v["signature"].as_str(),
+                                v["poolId"].as_str(),
+                                v["block"].as_u64(),
+                            )
+                            && landed
+                                .get(&(s.to_owned(), p.to_owned()))
+                                .is_some_and(|l| *l != b)
+                        {
+                            phantoms += 1;
+                            continue;
+                        }
+                        if let Some(row) = project_archive(lines, v)? {
+                            emit(row)?;
+                        }
+                    } else {
+                        raw_transfers
+                            .extend(token_history::transfers::extract_pumpapi_transfers(&v));
+                    }
+                }
+                if let Some((rows, _)) = patch {
+                    for row in chain_backfill::patch_rows(rows, lines)? {
+                        emit(row)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    // The patch must never cost the hour: sealed again without it.
+    let (r, used) = match attempt(patch.as_ref()) {
+        Ok(r) => (r, patch.map(|p| p.1)),
+        Err(e) if patch.is_some() => {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_seal_failed": name, "error": format!("{e:#}")})
+            );
+            (attempt(None)?, None)
+        }
+        Err(e) => return Err(e),
+    };
+    let mut r = r;
+    r.chain_patch = used;
+    finish_archive_hour(
+        dir,
+        patch_dir,
+        hour,
+        &name,
+        &url,
+        &sha,
+        &part,
+        cached,
+        r,
+        raw_transfers,
+        lines,
+        phantoms,
+        o,
+        dict,
+    )
+}
+
+/// The end of [`fetch_archive_hour`]: the hour's transfers and source
+/// report written, the archive copy removed.
+#[allow(clippy::too_many_arguments)]
+fn finish_archive_hour(
+    dir: &Path,
+    patch_dir: &Path,
+    hour: i64,
+    name: &str,
+    url: &str,
+    sha: &str,
+    part: &Path,
+    cached: bool,
+    r: HourResult,
+    mut raw_transfers: Vec<token_history::transfers::TransferRow>,
+    lines: u64,
+    phantoms: u64,
+    o: &Opts,
+    dict: &Dict,
+) -> Result<HourResult> {
     retain_tracked_transfers(&mut raw_transfers, &r, dict);
     // Written even without rows: the hour's transfers are known (readers
     // count it as covered).
@@ -1760,12 +1929,17 @@ fn fetch_archive_hour(
     token_history::transfers::write_transfers_file(&tpath, raw_transfers, o.level)?;
     let rows = r.rows;
     fs::write(
-        dir.join("hours").join(&name).join("source-report.json"),
+        dir.join("hours").join(name).join("source-report.json"),
         serde_json::to_vec(
-            &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha}),
+            &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha,
+                "chain_phantoms_dropped": phantoms}),
         )?,
     )?;
-    fs::remove_file(&part)?;
+    if cached {
+        chain_backfill::drop_cached_archive(patch_dir, name);
+    } else {
+        fs::remove_file(part)?;
+    }
     Ok(r)
 }
 
@@ -2006,7 +2180,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
 
 // A complete archive replaces any recorded live gap in this hour. Recording it
 // also prevents the later live catch-up from downloading the same archive again.
-fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
+fn record_archive_coverage(dir: &Path, db: &Connection, h: i64, patch: Option<&str>) -> Result<()> {
     let (hs, he) = (h * HOUR_MS, (h + 1) * HOUR_MS);
     let t = db.unchecked_transaction()?;
     t.execute(
@@ -2028,20 +2202,38 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
     t.commit()?;
     // Only acknowledge requests already recorded by the collector. A future
     // reconnect can still report a gap starting before this publication.
-    let requested = fs::read_to_string(dir.join("live/repair_requests"))
-        .unwrap_or_default()
-        .lines()
-        .any(|line| line.trim().parse::<i64>().ok() == Some(h));
-    if !requested {
+    // The gap requests of the hour are answered, and the chain requests this
+    // seal covers (`chain_backfill::answered`): a patch written after the
+    // import read it keeps its request.
+    let lv = dir.join("live");
+    let done =
+        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
+    // The patch on disk: invalid ones are answered (logged at import), one
+    // that cannot be read now keeps every chain request open.
+    let (current, readable) = match chain_backfill::read_patch(dir, &hour_name(h * HOUR_MS)) {
+        Ok(p) => (p.map(|p| p.1), true),
+        Err(e) => (None, chain_backfill::is_invalid(&e)),
+    };
+    let todo: Vec<String> = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    )
+    .into_iter()
+    .filter(|k| k.0 == h && !done.contains(k))
+    .filter(|k| {
+        k.1.is_empty() || (readable && chain_backfill::answered(&k.1, patch, current.as_deref()))
+    })
+    .map(|(h, tag)| {
+        if tag.is_empty() {
+            format!("{h}")
+        } else {
+            format!("{h} {tag}")
+        }
+    })
+    .collect();
+    if todo.is_empty() {
         return Ok(());
     }
-    let mut fd = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("live/repaired"))?;
-    writeln!(fd, "{h}")?;
-    fd.sync_all()?;
-    Ok(())
+    chain_backfill::append_lines(&lv.join("repaired"), &todo)
 }
 
 /// Removes the sealed journals moved more than `keep_ms` ago (mtime set at
@@ -2179,8 +2371,9 @@ fn writer_pass(
                     }
                     Ok(journal)
                 });
-            // A long reader can hold the lock past busy_timeout; the prepared
-            // hour is retried, never dropped.
+            // Another writer's transaction (or, in a store of the old
+            // layout, a long reader) can hold the lock past busy_timeout;
+            // the prepared hour is retried, never dropped.
             let t1 = Instant::now();
             loop {
                 match append_hour(dir, db, dict, persisted, &r) {
@@ -2236,17 +2429,19 @@ fn writer_pass(
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
     let lv = dir.join("live");
-    let req: std::collections::BTreeSet<i64> = fs::read_to_string(lv.join("repair_requests"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let done: std::collections::BTreeSet<i64> = fs::read_to_string(lv.join("repaired"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    for &h in req.iter().rev().filter(|h| !done.contains(h)) {
+    // A request is `<hour>` (a gap) or `<hour> chain:<sha8>` (a chain
+    // patch, `chain-backfill`): each is done once, an hour may be asked again.
+    let req = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    );
+    let done =
+        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
+    for (h, tag) in req
+        .iter()
+        .rev()
+        .filter(|k| !done.contains(*k) && chain_backfill::valid_tag(&k.1))
+    {
+        let h = *h;
         let name = hour_name(h * HOUR_MS);
         if open.contains(&h)
             || lv.join(format!("{name}.jsonl.zst")).exists()
@@ -2254,14 +2449,52 @@ fn writer_pass(
         {
             continue;
         }
-        let Some((key, size)) = archive_entry(h)? else {
+        // A chain patch of an hour not stored: past the retention, done
+        // (never an old hour brought back); a younger one waits for its
+        // seal (live, or the archive catch-up, which both leave the request
+        // pending: it is answered by the archive import that follows).
+        if !chain_backfill::chain_gate(dir, db, h, tag)? {
             continue;
-        };
+        }
+        // A patch that does not read: logged, the hour imported without it
+        // (`fetch_archive_hour`); it is checked before the hour is removed.
+        if !tag.is_empty()
+            && let Err(e) = chain_backfill::read_patch(dir, &name)
+        {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            );
+        }
+        if archive_entry(h)?.is_none() {
+            continue;
+        }
+        // Staged: the new seal is prepared beside the stored hour, which
+        // is removed only to swap them (seconds, not the minutes of a
+        // download and seal).
+        let t0 = Instant::now();
+        let mut prepared = live_archives::Prepared::fetch(dir, h, o, dict)?;
         if hour_present(db, h)? {
             remove_hours(dir, std::slice::from_ref(&name))?;
         }
-        import_archive(dir, db, dict, persisted, h, &key, size, o)?;
-        record_archive_coverage(dir, db, h)?;
+        loop {
+            match prepared.publish(dir, db, dict, persisted) {
+                Err(e) if live_archives::is_busy(&e) => {
+                    eprintln!(
+                        "{}",
+                        json!({"repair_retry": name, "error": format!("{e:#}")})
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                other => break other?,
+            }
+        }
+        record_archive_coverage(dir, db, h, prepared.result.chain_patch.as_deref())?;
+        eprintln!(
+            "{}",
+            json!({"archive_imported": name, "rows": prepared.result.rows,
+                "seconds": t0.elapsed().as_secs_f64()})
+        );
         eprintln!("{}", json!({"repaired_from_archive": name}));
         break;
     }
@@ -2366,14 +2599,10 @@ fn record_gap(
 ) -> Result<()> {
     if to > from {
         // Ask the writer to replace the touched hours by their archives.
-        let mut fd = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("live").join("repair_requests"))?;
-        for h in from.div_euclid(HOUR_MS)..=(to - 1).div_euclid(HOUR_MS) {
-            writeln!(fd, "{h}")?;
-        }
-        fd.sync_all()?;
+        let lines: Vec<String> = (from.div_euclid(HOUR_MS)..=(to - 1).div_euclid(HOUR_MS))
+            .map(|h| h.to_string())
+            .collect();
+        chain_backfill::append_lines(&dir.join("live").join("repair_requests"), &lines)?;
         pending.add(from, to, reason)?;
         pending.write(db)?;
         eprintln!(
@@ -2384,10 +2613,11 @@ fn record_gap(
     Ok(())
 }
 
-/// How long the collector waits for the index lock per attempt. The
-/// materializer's start (its dictionary load) or a seal can hold it for
-/// minutes: waiting stopped the reception, and the busy timeout ended the
-/// process (`database is locked`), then every restart again.
+/// How long the collector waits for the index's write lock per attempt. A
+/// seal's transaction (or, in a store of the old layout, the materializer's
+/// dictionary load) can hold it for long: waiting stopped the reception,
+/// and the busy timeout ended the process (`database is locked`), then
+/// every restart again.
 const GAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Gaps not yet in `gaps`, also in `live/pending_gaps.jsonl` until they are,
@@ -2538,6 +2768,11 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     _lock
         .try_lock()
         .map_err(|_| anyhow::anyhow!("another live ingester holds {}", lock.display()))?;
+    // Before any connection of the collector to the index, the
+    // materializer not started yet (other writers: the write lock).
+    fs::create_dir_all(dir.join(token_history::index_file::DIR))?;
+    let _ = token_history::index_file::sweep_temp(dir);
+    migrate_to_wal(dir);
     let db = open_index(dir)?;
     // Handoff fixed once: next full hour with at least 2 minutes of margin.
     let hp = dir.join("live").join("handoff_ms");
@@ -2588,7 +2823,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
         v
     };
     writer.send(&open_list(&js))?;
-    let gdb = Connection::open(dir.join("index.sqlite"))?;
+    let gdb = token_history::index_file::open_write(dir)?;
     gdb.busy_timeout(GAP_LOCK_WAIT)?;
     let mut pending = PendingGaps::load(dir)?;
     pending.write(&gdb)?;
@@ -2856,7 +3091,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         }
     }
     drop(s);
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = token_history::index_file::open_write(dir)?;
     let t = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
     let layout = TokenLayout::of(&t)?;
     for name in names {
@@ -3003,6 +3238,8 @@ fn main() -> Result<()> {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
         Some("recurve-hours") if v.len() >= 3 => maintenance::recurve_hours(Path::new(&v[2]), &a),
+        Some("chain-backfill") if v.len() >= 3 => chain_backfill::run(Path::new(&v[2]), &a),
+        Some("chain-candidates") => chain_backfill::candidates(&a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3020,7 +3257,10 @@ fn main() -> Result<()> {
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
              | drop-wallet-tables OUT [--force]\n\
-             | recurve-hours OUT [--wait-lock-secs S]"
+             | recurve-hours OUT [--wait-lock-secs S]\n\
+             | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--apply-hours FROM,TO] [--archive-files NAME=PATH,..]\n\
+             | chain-candidates --census gaps.csv [--summary summary.json]\n\
+             | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
         ),
     }
 }
@@ -5367,7 +5607,7 @@ mod storage_v2_tests {
     }
 
     /// A store of version 1 that still holds the wallet tables of version 0.
-    fn with_old_tables(d: &Path) -> Result<(Connection, Dict, usize)> {
+    fn with_old_tables(d: &Path) -> Result<(token_history::index_file::Writer, Dict, usize)> {
         let (db, dict, mut persisted) = open_rw(d)?;
         let base = 500_000 * 24;
         add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
@@ -5388,13 +5628,18 @@ mod storage_v2_tests {
         drop(db);
         let index = d.join("index.sqlite");
         let original = fs::read(&index)?;
+        let generation = token_history::index_file::real_path(d)?;
+        // The copy is made in `index/` (WAL layout).
+        let compact = token_history::index_file::temp_path(d, "compact")?;
+        let compact_journal = d.join("index/compact.tmp.sqlite-journal");
         let none = |_: &str| -> Result<()> { Ok(()) };
         // A full disk (simulated): refused before writing anything.
         let e =
             maintenance::drop_wallet_tables_with(d, false, &|_| Ok(1 << 20), &none).unwrap_err();
         assert!(e.to_string().contains("free space"), "{e}");
         assert_eq!(fs::read(&index)?, original);
-        assert!(!d.join("index.sqlite.compact").exists());
+        assert!(!compact.exists());
+        assert_eq!(token_history::index_file::real_path(d)?, generation);
         // Interrupted after the copy, before the rename: the copy goes, the
         // index stays.
         let fail = |stage: &str| -> Result<()> {
@@ -5406,7 +5651,8 @@ mod storage_v2_tests {
                 .is_err()
         );
         assert_eq!(fs::read(&index)?, original);
-        assert!(!d.join("index.sqlite.compact").exists());
+        assert!(!compact.exists());
+        assert_eq!(token_history::index_file::real_path(d)?, generation);
         // A journal left by a crashed writer: refused, nothing touched.
         fs::write(d.join("index.sqlite-journal"), b"hot")?;
         assert!(
@@ -5415,11 +5661,15 @@ mod storage_v2_tests {
         );
         fs::remove_file(d.join("index.sqlite-journal"))?;
         // Leftovers of a killed run do not matter to the next one.
-        fs::write(d.join("index.sqlite.compact"), b"partial")?;
-        fs::write(d.join("index.sqlite.compact-journal"), b"partial")?;
+        fs::write(&compact, b"partial")?;
+        fs::write(&compact_journal, b"partial")?;
         maintenance::drop_wallet_tables(d, &args(&["history2", "drop-wallet-tables", "x"]))?;
-        assert!(!d.join("index.sqlite.compact").exists());
-        assert!(!d.join("index.sqlite.compact-journal").exists());
+        assert!(!compact.exists());
+        assert!(!compact_journal.exists());
+        // A new generation, without a -wal or -shm of another file.
+        let new = token_history::index_file::real_path(d)?;
+        assert_ne!(new, generation);
+        assert!(!token_history::index_file::wal_path(&new).exists());
         let tables: Vec<String> = Connection::open(&index)?
             .prepare("SELECT name FROM sqlite_schema WHERE type='table'")?
             .query_map([], |r| r.get(0))?
@@ -5616,7 +5866,7 @@ mod storage_v2_tests {
         let before = fs::metadata(d.join("index.sqlite"))?.len();
         maintenance::drop_wallet_tables(d, &a)?;
         assert!(fs::metadata(d.join("index.sqlite"))?.len() < before);
-        assert!(!d.join("index.sqlite.compact").exists());
+        assert!(!token_history::index_file::temp_path(d, "compact")?.exists());
         let t = tables(&d.join("index.sqlite"))?;
         assert!(t.iter().all(|t| !t.starts_with("wallet")), "{t:?}");
         assert!(t.contains(&"keys".to_owned()) && t.contains(&"gaps".to_owned()));
@@ -5859,19 +6109,24 @@ mod gap_tests {
             .unwrap()
     }
 
-    /// A reader holding the index (the materializer loading its dictionary
-    /// at start) no longer stops the collector: the gap waits in
-    /// `pending_gaps.jsonl`, survives a restart, and is written once.
+    /// Another writer holding the index's write lock (a seal's
+    /// transaction; in a store of the old layout, any long reader) no
+    /// longer stops the collector: the gap waits in `pending_gaps.jsonl`,
+    /// survives a restart, and is written once. A long reader does not
+    /// hold it at all (WAL).
     #[test]
-    fn a_gap_waits_out_a_long_reader_without_blocking_or_failing() -> Result<()> {
+    fn a_gap_waits_out_a_long_writer_without_blocking_or_failing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
         fs::create_dir_all(d.join("live"))?;
         drop(open_index(d)?);
         let db = Connection::open(d.join("index.sqlite"))?;
         db.busy_timeout(GAP_LOCK_WAIT)?;
+        let long_reader = token_history::index_file::open_read(&d.join("index.sqlite"))?;
+        long_reader.execute_batch("BEGIN")?;
+        let _: i64 = long_reader.query_row("SELECT count(*) FROM gaps", [], |r| r.get(0))?;
         let reader = Connection::open(d.join("index.sqlite"))?;
-        reader.execute_batch("BEGIN")?;
+        reader.execute_batch("BEGIN IMMEDIATE")?;
         let _: i64 = reader.query_row("SELECT count(*) FROM gaps", [], |r| r.get(0))?;
 
         let mut pending = PendingGaps::load(d)?;
@@ -5907,12 +6162,44 @@ mod gap_tests {
             (6_000, 8_000, "read error".to_string()),
         ];
         assert_eq!(gaps(&db), want);
+        drop(long_reader);
 
         // Written, then stopped before the file went: not added twice.
         let mut again = PendingGaps::load(d)?;
         again.add(1_000, 5_000, "ingester not running")?;
         again.write(&db)?;
         assert_eq!(gaps(&db), want);
+        Ok(())
+    }
+
+    /// A store of the old layout (`index.sqlite` a plain file, rollback
+    /// journal) is read and written as before until `live` moves it into
+    /// `index/` in WAL mode at its start; not while `upgrade-hours` runs.
+    #[test]
+    fn live_moves_an_old_index_to_wal_unless_upgrade_hours_runs() -> Result<()> {
+        use token_history::index_file;
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        {
+            let db = Connection::open(d.join("index.sqlite"))?;
+            db.execute_batch("PRAGMA journal_mode=DELETE")?;
+            db.execute_batch(SCHEMA)?;
+        }
+        let (db, _, _) = open_rw(d)?;
+        record_gap(d, &db, &mut PendingGaps::load(d)?, 1_000, 2_000, "old")?;
+        drop(db);
+        assert!(!index_file::is_split(d));
+        let upgrade = maintenance::try_upgrade_lock(d)?.unwrap();
+        migrate_to_wal(d);
+        assert!(!index_file::is_split(d));
+        drop(upgrade);
+        migrate_to_wal(d);
+        assert!(index_file::is_split(d));
+        let (db, _, _) = open_rw(d)?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode, "wal");
+        assert_eq!(gaps(&db), vec![(1_000, 2_000, "old".to_string())]);
         Ok(())
     }
 

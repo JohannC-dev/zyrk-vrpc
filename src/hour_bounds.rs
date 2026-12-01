@@ -376,7 +376,7 @@ pub struct FillRun {
 /// commit) and that of its write transaction, in seconds.
 pub fn fill_hours(dir: &Path, next: &dyn Fn() -> Option<i64>, log: &FillLog) -> Result<FillRun> {
     let mut store = Store::open(dir)?;
-    let db = Connection::open(dir.join("index.sqlite"))?;
+    let db = crate::index_file::open_write(dir)?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     let mut run = FillRun::default();
     while let Some(h) = next() {

@@ -2,7 +2,7 @@
 use crate::wallet_file::{self, WalletFile};
 use crate::{history::*, packed2};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::Digest;
 use std::{
@@ -32,7 +32,9 @@ pub const INDEX_VERSION: i64 = 2;
 /// Oldest index version readers accept: a version 1 index until the
 /// collector starts its split (readers are deployed first).
 pub const MIN_READ_VERSION: i64 = 1;
-pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; PRAGMA user_version=2;
+/// The schema of a new index (no journal mode: the collector makes it in
+/// `index/`, in WAL mode, [`crate::index_file::create`]).
+pub const SCHEMA: &str = "PRAGMA page_size=4096; PRAGMA user_version=2;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2', ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER, content_hash BLOB);
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
@@ -907,7 +909,10 @@ impl Store {
     }
 
     /// A bounded API request holds this snapshot until the store is dropped.
-    /// CLI audits use `open` so a full-dataset verification does not lock out the collector.
+    /// CLI audits use `open`, statement-level reads: in WAL mode a snapshot
+    /// held for long does not block the collector's commits, but keeps its
+    /// checkpoints from emptying the WAL (and blocks commits in a store of
+    /// the old layout).
     pub fn snapshot(dir: &Path) -> Result<Store> {
         Self::open_inner(dir, true)
     }
@@ -923,16 +928,17 @@ impl Store {
         // when it did not change across the open.
         let (db, index_ino) = loop {
             let before = Self::index_inode(dir)?;
-            let db = Connection::open_with_flags(
-                dir.join("index.sqlite"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
+            // Read-only; in WAL mode it writes the `-shm` of the index
+            // (`index/`, the one directory readers write: `index_file`).
+            let db = crate::index_file::open_read(&dir.join("index.sqlite"))?;
             if Self::index_inode(dir)? == before {
                 break (db, before);
             }
         };
-        // API snapshots fail fast (503 storage_busy); the live writer and CLI
-        // tools wait out another process's write instead of exiting.
+        // In WAL mode a reader never waits for the collector's commits (only
+        // for a recovery or a checkpoint's short locks); a store of the old
+        // layout (rollback journal) makes it wait for a commit. API snapshots
+        // fail fast (503 storage_busy); CLI tools wait longer.
         db.busy_timeout(std::time::Duration::from_secs(if snapshot {
             5
         } else {
@@ -1471,6 +1477,7 @@ pub fn hour_name(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OpenFlags;
 
     /// Index version 0 as stores were created before THP2 storage v2.
     const SCHEMA_V0: &str = "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);

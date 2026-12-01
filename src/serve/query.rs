@@ -79,9 +79,11 @@ pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
 /// Read-ahead a volume search may do at most (pages of 4 KiB: 1 GiB).
 const SEARCH_AHEAD_PAGES: usize = 262_144;
 /// Wall time a volume search may take at most, read-ahead waits included.
-/// Kept near [`WORK_TIME`]: the index is in `journal_mode=DELETE`, so the
-/// read transaction held this long stalls the collector's commit, and new
-/// readers behind it.
+/// Kept near [`WORK_TIME`]. The index is in WAL mode: the read transaction
+/// held this long no longer stalls the collector's commit, but keeps the
+/// collector's checkpoint from emptying the WAL meanwhile (a store still in
+/// the old layout, a rollback journal, stalls the commit, and new readers
+/// behind it).
 const SEARCH_WALL_TIME: Duration = Duration::from_secs(6);
 
 /// The work limit of a volume search. The [`WORK_TIME`] of [`check_work`]
@@ -1334,18 +1336,16 @@ const PREFETCH_PAGES: usize = 16_384;
 struct RowReader<'a> {
     s: &'a Store,
     budget: &'a SearchBudget,
-    /// `index.sqlite`, when it is the file the connection reads.
-    file: Option<std::fs::File>,
+    /// `index.sqlite`, when it is the file the connection reads (a shared
+    /// descriptor, never closed while in use: [`crate::index_file::handle`]).
+    file: Option<std::sync::Arc<std::fs::File>>,
     /// Root page of each token table and day index.
     roots: HashMap<String, u32>,
     keys: Vec<crate::thp2::TokenKey>,
 }
 impl<'a> RowReader<'a> {
     fn new(s: &'a Store, budget: &'a SearchBudget) -> Result<RowReader<'a>> {
-        use std::os::unix::fs::MetadataExt;
-        let file = std::fs::File::open(s.directory().join("index.sqlite"))
-            .ok()
-            .filter(|f| f.metadata().is_ok_and(|m| m.ino() == s.index_ino));
+        let file = crate::index_file::handle(&s.directory().join("index.sqlite"), s.index_ino);
         let roots = s
             .db
             .prepare_cached("SELECT name,rootpage FROM sqlite_schema WHERE name IN ('token_days','token_days_day','token_days_v1','token_blocks','token_blocks_day','token_curves')")?
@@ -1360,7 +1360,7 @@ impl<'a> RowReader<'a> {
         })
     }
     fn tree(&self, name: &str) -> Option<(&std::fs::File, u32)> {
-        Some((self.file.as_ref()?, *self.roots.get(name)?))
+        Some((self.file.as_deref()?, *self.roots.get(name)?))
     }
     /// `(mint, hod)` of the rows of `day` in `place` of an hour in `lo..=hi`
     /// or of the whole day (`hod = -1`), in key order: the day index alone
@@ -1419,7 +1419,7 @@ impl<'a> RowReader<'a> {
             .iter()
             .filter_map(|t| self.roots.get(*t).copied())
             .collect();
-        let (file, budget) = (self.file.as_ref(), self.budget);
+        let (file, budget) = (self.file.as_deref(), self.budget);
         // The pages of a batch, read ahead (a hint: errors ignored): how many.
         let ahead = |batch: &[crate::thp2::TokenKey]| -> usize {
             let Some(f) = file else { return 0 };

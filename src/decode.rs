@@ -341,7 +341,26 @@ fn normalize(
     Ok((instrument, buy, base, amount))
 }
 
+/// One trade event of a transaction, decoded: the event, the instruction
+/// that emitted it and its normalized trade (`tx_index` as given).
+#[derive(Clone, Debug)]
+pub struct DecodedTrade {
+    pub event: Event,
+    pub instruction: Instruction,
+    pub trade: Trade,
+}
+
 fn transaction(tx: &Value, tx_index: u32, decoder: &Decoder) -> Result<Vec<Trade>> {
+    Ok(trade_events(tx, tx_index, decoder)?
+        .into_iter()
+        .map(|d| d.trade)
+        .collect())
+}
+
+/// The successful Pump.fun / PumpSwap trade events of a transaction (RPC
+/// `json` encoding, as `getBlock` or `getTransaction` return it), in
+/// execution order. A failed transaction has none.
+pub fn trade_events(tx: &Value, tx_index: u32, decoder: &Decoder) -> Result<Vec<DecodedTrade>> {
     let meta = tx
         .get("meta")
         .filter(|v| v.is_object())
@@ -455,14 +474,18 @@ fn transaction(tx: &Value, tx_index: u32, decoder: &Decoder) -> Result<Vec<Trade
             let (instrument, buy, base_raw, quote_raw) = normalize(e, ix, meta, &keys)?;
             ordered_trades.push((
                 *order,
-                Trade {
-                    tx_index,
-                    event_index: 0,
-                    signature: signature.into(),
-                    instrument,
-                    buy,
-                    base_raw,
-                    quote_raw,
+                DecodedTrade {
+                    event: e.clone(),
+                    instruction: ix.clone(),
+                    trade: Trade {
+                        tx_index,
+                        event_index: 0,
+                        signature: signature.into(),
+                        instrument,
+                        buy,
+                        base_raw,
+                        quote_raw,
+                    },
                 },
             ));
         }
@@ -472,7 +495,7 @@ fn transaction(tx: &Value, tx_index: u32, decoder: &Decoder) -> Result<Vec<Trade
         .into_iter()
         .enumerate()
         .map(|(index, (_, mut t))| {
-            t.event_index = u32::try_from(index)?;
+            t.trade.event_index = u32::try_from(index)?;
             Ok(t)
         })
         .collect()

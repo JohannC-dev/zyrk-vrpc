@@ -89,8 +89,9 @@ SDK change dans la même version.
   `hours` (une requête) et, pour un token, l'emplacement de ses blocs (une
   requête groupée `json_each`, pages déjà en cache), seulement si
   `PRAGMA data_version` n'a pas changé depuis le plan (sinon : le chemin par
-  heure). Une transaction de lecture longue retarderait le commit du
-  collecteur (`journal_mode=DELETE`), et derrière lui les autres lecteurs.
+  heure). L'index est en WAL : une transaction de lecture longue ne
+  retarde pas le commit du collecteur, mais empêche le checkpoint de vider
+  le WAL tant qu'elle dure.
 - Le plan est gardé dans la connexion du pool tant que `PRAGMA data_version`
   ne change pas ; revérifié après l'ouverture des fichiers de l'heure. Tout
   autre cas repasse par l'ancien chemin par heure.

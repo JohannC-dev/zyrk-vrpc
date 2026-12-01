@@ -748,8 +748,7 @@ fn sealed_hours(dir: &Path, now: i64) -> Result<BTreeSet<i64>> {
     if !path.exists() {
         return Ok(BTreeSet::new());
     }
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::index_file::open_read(&path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let since = now.div_euclid(HOUR) - 48;
     let hours = db

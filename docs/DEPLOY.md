@@ -1215,6 +1215,92 @@ plus son journal ; les pages libérées sont réutilisées. Retour arrière : pa
 d'ancienne image face à un index version 2 (restaurer une sauvegarde
 version 1).
 
+### Index en WAL (`index/`)
+
+L'index passe de `journal_mode=DELETE` à WAL : un scellement (vers hh:10)
+n'attend plus les lecteurs, et aucun nouveau lecteur n'attend derrière lui
+(avant : jusqu'à 60 s de verrou PENDING, la gateway coupait à 15 s, 503
+`history_unavailable` pendant 45–60 s chaque heure). Disposition :
+`index.sqlite` devient un lien symbolique vers
+`index/index-<génération>.sqlite` ; le `-wal` et le `-shm` sont à côté, dans
+`index/`, le seul dossier que les lecteurs écrivent (le `-shm`). Chaque
+service rust qui lit l'index monte donc `thp2/index` en écriture par-dessus le
+magasin en lecture seule (`deploy/rust.compose.yml` : thp2-order,
+thp2-derived, thp2-snapshots, thp2-burns, token-api ; pas thp2-quotes, qui ne
+lit pas l'index). Un lecteur sans ce montage échoue à l'ouverture
+(`... the directory /data/thp2/index must be writable`). funrun et ses bacs à
+sable lisent sans rien écrire (mode `-shm` en lecture seule de SQLite) : pas
+de montage pour eux, exprès.
+
+**Pourquoi l'ordre compte.** Les images rust et funrun d'avant ce changement
+ouvrent et referment leur propre descripteur d'`index.sqlite` à chaque
+requête (préchargement du B-tree) : sous Linux, fermer un descripteur d'un
+fichier retire tous les verrous POSIX du processus sur ce fichier, ceux de
+SQLite compris. En journal `DELETE` c'était déjà un défaut ; en WAL, un
+écrivain qui se ferme en se croyant le dernier peut alors vider le `-wal`
+qu'un tel lecteur lit encore (lectures en erreur, voire fausses). Aucun
+lecteur ancien ne doit donc lire l'index une fois en WAL. Les nouvelles
+images gardent ce descripteur ouvert (`index_file::handle`).
+
+**Liste de bascule** (une fois, dans cet ordre) :
+- [ ] Créer le dossier (Docker refuse un `subpath` absent ; `thp2-live` le
+  crée aussi, mais trop tard pour les autres conteneurs) :
+  `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/index`,
+  puis `ls -ld` : propriétaire 10001.
+- [ ] Recoller `deploy/rust.compose.yml` dans Coolify (montage `thp2/index`
+  en écriture dans thp2-order, thp2-derived, thp2-snapshots, thp2-burns,
+  token-api ; rien dans thp2-quotes). `funrun.compose.yml` : un commentaire
+  seulement (le recoller ou non, sans effet).
+- [ ] **funrun d'abord** (comme toujours) et vérifier qu'il tourne sur la
+  nouvelle image : son seccomp autorise `readlink`/`access`, sans quoi un bac
+  à sable ne peut pas ouvrir l'index derrière le lien (un funrun ancien face
+  à l'index déplacé répond `history_unavailable`).
+- [ ] **Arrêter toute la ressource rust** (Coolify : *Stop*), pour qu'aucun
+  ancien lecteur ne tourne quand `thp2-live` déplace l'index (un
+  `docker compose up` recrée `thp2-live` en premier, les anciens lecteurs
+  tournent encore pendant ce temps). Si on ne l'arrête pas : risque
+  transitoire, limité à la fenêtre où un ancien lecteur lit le nouvel index
+  et où un écrivain se ferme (redémarrage de `thp2-live`).
+- [ ] Déployer rust. Au démarrage, `thp2-live` copie l'index dans `index/`
+  (octet par octet, sous le verrou d'écriture du magasin
+  `index/write.lock` pris en exclusif : quelques secondes par Go), passe la
+  copie en WAL et pose le lien ; journal
+  `{"index_migrated_to_wal": ..., "bytes": ..., "seconds": ...}`. La
+  collecte reprend ensuite (le trou de réception du redémarrage est noté
+  comme d'habitude). Pas de déplacement (journal
+  `index_wal_migration_error`, réessayé au démarrage suivant) si un outil
+  écrit l'index (`split-token-rows`, `fill-hour-bounds`, `build-wallet-days`,
+  `drop-sigs`… : ils tiennent ce verrou en partagé), si
+  `upgrade-hours`/`recurve-hours` tourne, ou si l'espace libre ne couvre pas
+  une copie de l'index + 10 % + 256 Mio. Un outil lancé pendant le
+  déplacement attend sa fin, puis écrit le nouveau fichier.
+- [ ] Vérifier (ci-dessous).
+
+**Vérifier** : `sh_ 'ls -l /data/thp2/index.sqlite /data/thp2/index/'` (le
+lien, le fichier, son `-wal` et son `-shm`) ; dans les journaux de
+`thp2-live`, `{"index_wal":{"frames":..,"checkpointed":..,"truncated":true,"wal_bytes":0,..}}`
+après chaque passe qui a écrit ; plus de `503 history_unavailable` vers
+hh:10. **Taille** : le WAL est vidé (`TRUNCATE`) après chaque passe quand
+aucun lecteur ne lit dedans, et ramené à 64 Mio au plus quand il repart ; il
+grossit seulement pendant un instantané long (replay) : les écritures du
+moment. Attendu : 0 à quelques dizaines de Mo, avertissement
+(`"warning"` dans `index_wal`) au-delà d'1 Gio. `-shm` : 32 Kio par 4096
+pages du WAL (≈ 128 Kio pour 64 Mio).
+
+**Retour arrière** : d'abord revenir à un fichier simple en journal
+`DELETE`, **puis** seulement démarrer une image plus ancienne (elle ne doit
+jamais lire l'index en WAL, voir plus haut). Toute la ressource rust arrêtée
+(collecteur et lecteurs ; funrun aussi s'il revient à une image ancienne) :
+`sh_ 'cd /data/thp2 && sqlite3 index.sqlite "PRAGMA journal_mode=DELETE" && cp -L index.sqlite index.sqlite.plain && mv index.sqlite.plain index.sqlite && rm -f index/*'`
+(`sqlite3` en 10001 : `journal_mode=DELETE` vide le WAL dans le fichier ;
+vérifier ensuite `sqlite3 -readonly index.sqlite "PRAGMA journal_mode"` →
+`delete`). Les montages `thp2/index` peuvent rester. Une image actuelle
+redéplacerait l'index à son démarrage.
+
+**Sauvegarde** : copier `index.sqlite` *et* `index/` (le WAL peut contenir
+les derniers commits tant qu'un lecteur reste ouvert), ou
+`sqlite3 /data/thp2/index.sqlite ".backup /chemin/index.sqlite"`.
+
 ### Index des wallets par jour (`days/`)
 
 `days/<AAAA-MM-JJ>/wallets.idx` dit, pour chaque wallet d'un jour UTC, les
@@ -1584,7 +1670,8 @@ bascule (mode finalité par défaut, ≈ 10 à 12 h en fond pour 30 jours).
 
 Il n’y a plus de sauvegarde propre à `token-api`. Sauvegarder le magasin THP2
 complet, **collecteur arrêté**, pour obtenir un ensemble cohérent :
-`index.sqlite`, `addrs.bin`, `report.json`, `hours/`, `live/` et ses marqueurs.
+`index.sqlite` (un lien) avec `index/` (l'index, son `-wal` : § « Index en
+WAL »), `addrs.bin`, `report.json`, `hours/`, `live/` et ses marqueurs.
 Ne pas copier uniquement l’index pendant une réparation ou une purge.
 Restaurer cet ensemble collecteur et API arrêtés, puis reprendre le collecteur
 avant l’API. `history2 verify MAGASIN` contrôle le magasin restauré.
@@ -1610,9 +1697,9 @@ exception, et l’absence de drainage. Le healthcheck Docker utilise la liveness
 Une panne du lecteur n’arrête pas le collecteur ; un collecteur arrêté rend
 la readiness fausse mais les heures scellées restent consultables.
 
-Les requêtes utilisent de courts instantanés SQLite en lecture seule. Avec le
-journal DELETE actuel de THP2, une lecture peut retarder le commit du collecteur ;
-les limites de travail empêchent les parcours historiques illimités. Un bloc
+Les requêtes utilisent de courts instantanés SQLite en lecture seule. L'index
+THP2 est en WAL (§ « Index en WAL ») : une lecture ne retarde pas le commit
+du collecteur ; les limites de travail empêchent les parcours historiques illimités. Un bloc
 individuel peut néanmoins dépasser le budget temporel avant le contrôle suivant.
 Le comportement sous charge sur Contabo n’a pas été mesuré dans cette PR.
 

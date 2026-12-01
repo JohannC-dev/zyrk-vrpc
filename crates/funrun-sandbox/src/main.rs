@@ -171,6 +171,8 @@ fn run(args: Args) -> std::io::Result<()> {
     let reader: Arc<dyn HistoryReader> = match (fixture, &args.history_dir) {
         (Some(fixture), _) => fixture,
         (None, Some(dir)) if !args.probe => {
+            // Landlock read-only: the index's -shm is read, never written.
+            history_columns::allow_readonly_index_shm();
             let live = match (&args.live_index, args.live_tick) {
                 (_, None) => Live::Off,
                 (Some(index), _) => Live::Snapshot(index.clone()),

@@ -592,6 +592,24 @@ Ce qui est garanti :
 - `notFinalized` : la chaîne finalisée n'a **aucun bloc** à ce slot (slot
   sauté, fork abandonné). Le fournisseur a publié un trade qui n'a pas eu
   lieu : écartez-le d'un backtest (74 lignes sur l'heure du 7 novembre 13 h).
+  Souvent, la même transaction a atterri pour de bon quelques slots plus
+  loin sans que le fournisseur l'envoie : le service la rajoute depuis la
+  chaîne (ci-dessous), à son vrai slot. Écarter `notFinalized` ne fait donc
+  pas perdre le trade réel.
+- **Trades réparés depuis la chaîne.** Quelques trades que le fournisseur n'a
+  jamais envoyés (transactions ré-atterries après un slot sauté, premier
+  trade de chaque mint froid au redémarrage du fournisseur du 21 novembre
+  ~14:44:57 UTC) sont reconstruits depuis la chaîne et ajoutés à leur heure.
+  Quand le trade réparé est la version finalisée d'un trade fantôme (même
+  signature, même pool, autre slot), le fantôme est retiré de l'heure au
+  rescellement : on ne lit plus qu'un trade, au bon slot.
+  Ils se lisent comme les autres : mêmes champs, mêmes montants, même ordre
+  (`txIndex`/`eventIndex` une fois l'heure ordonnée). Leur ligne brute porte
+  `"_repairedFrom": "chain"`. Leur `timestamp` est estimé depuis les autres
+  trades du même bloc (quelques dizaines de ms près) et leur `priceUsd` sur le
+  cours SOL/USD d'un trade voisin. Quand une heure reçoit de tels trades elle
+  est rescellée : un curseur sur elle reçoit `409 cursor_expired`, comme pour
+  toute réparation.
 - Un trade d'ordre inconnu garde son slot et passe **après** les trades connus
   de son slot. L'heure ouverte (`source: "live"`) et une heure pas encore
   ordonnée ont `unknownNotCovered` : l'ordre arrive quelques minutes après le
@@ -639,10 +657,23 @@ signatures (2 h).
 - `(hour, tx.id)` désigne une transaction : `sameTransaction(a, i, b, j)`.
   Exemple : un achat routé, lignes 120 et 121 de l'heure → les deux trades
   ont `tx.id = 120`, `tx.index` 1 puis 3.
-- Regroupement par signature (au scellement, en direct, depuis l'archive),
-  sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans l'un ni
-  l'autre, `unknown`. Une ligne rejoint sa transaction dans les 65 536
-  lignes qui suivent la première (le fournisseur les envoie ensemble).
+- Regroupement par `(signature, slot)` (au scellement, en direct, depuis
+  l'archive), sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans
+  l'un ni l'autre, `unknown`. Une ligne rejoint sa transaction dans les
+  65 536 lignes qui suivent la première (le fournisseur les envoie
+  ensemble). Le slot compte : après un slot sauté, PumpAPI peut envoyer une
+  transaction deux fois, la ligne fantôme du slot sauté puis la copie
+  ré-atterrie à un autre slot, même signature. Les deux lignes sont gardées,
+  chacune avec son propre `tx.id` : la vraie ne prend plus celui du fantôme
+  (avant décembre 2026, des secondes plus tôt). Le fantôme est marqué
+  `notFinalized` (`order.flags`) une fois l'heure ordonnée : écartez-le d'un
+  backtest (voir [ORDER.md](ORDER.md)).
+- **Stabilité** : `tx.id` est stable tant que l'heure n'est pas rescellée.
+  Un rescellement (réparation, patch `chain-backfill`, nouvel import de
+  l'archive) ou un nouveau calcul de `tx.t2` peut le changer (lignes
+  retirées ou ajoutées, nouvelle règle de regroupement) : ne le gardez pas
+  d'une lecture à l'autre comme identifiant durable, relisez l'heure
+  (comme `ord`, `409 cursor_expired` en replay).
 - `tx.index` : rang exact on-chain (`chainIndex`, l'`eventIndex`) quand
   l'ordre complet est connu ; sinon **ordre du fournisseur**
   (`providerIndex`), qui range les événements d'une transaction par type
@@ -657,7 +688,10 @@ signatures (2 h).
 - Heures scellées avant : `history2 upgrade-hours` (ou `tx-hours`) calcule
   `tx.t2` depuis `sigs.bin` s'il existe encore, ou un `order.t2` complet ;
   `history2 names-from-archives` le calcule depuis l'archive PumpAPI, dans
-  le même téléchargement que les noms. Sinon `unknown`.
+  le même téléchargement que les noms. Sinon `unknown`. Les heures scellées
+  avant la règle `(signature, slot)` gardent leur `tx.t2` jusqu'à leur
+  prochain rescellement ; `history2 names-from-archives --force --hours
+  <heures>` le recalcule sans rescellement (rien n'est rescellé d'office).
 - Coût : `tx.t2` ≈ 0,03 octet par ligne (18 à 36 Ko par heure mesurés), soit
   ~18 Mo à 30 jours et ~36 Mo à 60 jours. Lecture : +1 % (`withTx`) à +10 %
   (`withOrder` + `withTx`) sur 50 tokens actifs d'une heure réelle.
@@ -765,8 +799,31 @@ sortent (y = montant avant frais), à ±2 unités brutes près. Mesuré sur deux
 heures réelles : l'enchaînement des pools inversés passe de 0,4 % à 78–80 %
 (92–94 % des lignes à une opération ; les lignes à plusieurs opérations de ces
 pools ne s'enchaînent toujours pas), et l'ensemble de pumpswap de 57 % à
-90–92 %. La réserve publiée reste celle du fournisseur : la vraie réserve après
-un achat est `tokenReserve + ceil(X × 25 / 10 000)`.
+90–92 %. La réserve publiée reste celle du fournisseur, volontairement : c'est
+la réserve du pool avant le dernier trade de la ligne (lue dans l'événement
+PumpSwap), plus ou moins le montant de ce trade, sans ses frais. Les frais des
+trades précédents de la même transaction y sont déjà. Pour retrouver la vraie
+réserve (unités brutes, frais du pool F = 30 points de base : LP 25 +
+protocole 5) :
+
+- après un achat, avec G le montant brut sorti du pool (depuis le
+  2026-11-21 14:44:57 UTC, `tokenAmount` est le net reçu :
+  N = G − ceil(G × 25 / 10 000) − ceil(G × (F − 25) / 10 000)) :
+  vraie réserve = `tokenReserve + ceil(G × 25 / 10 000)` (+25 points de base) ;
+- après une vente, avec y le montant avant frais et
+  P = ceil(y × (F − 25) / 10 000) : vraie réserve = `tokenReserve − P`
+  (−5 points de base).
+- Pool sans destinataire des frais de protocole : la moitié de ces frais
+  (`buyback_fee`) reste dans le pool. L'écart devient +27,5 points de base
+  après un achat (`+ floor(ceil(G × (F − 25) / 10 000) / 2)` en plus) et
+  −2,5 après une vente (`floor(P / 2)` au lieu de `P`). La ligne ne dit pas
+  si le pool a un destinataire ; c'est fixe par pool, à déduire des écarts
+  observés.
+
+Tolérance ±2 unités brutes. Vérifié sur la chaîne le 2026-12-01 (solde du
+compte de tokens du pool après la transaction) sur 13 208 lignes d'une heure
+réelle : +25,08 / +27,58 points de base après un achat, −4,99 / −2,49 après
+une vente.
 
 Depuis (`research/pumpswap-chain`, jointure à la chaîne) : la réserve du
 fournisseur d'une ligne à plusieurs opérations inclut les frais de toutes ses

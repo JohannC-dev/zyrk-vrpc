@@ -384,6 +384,87 @@ fn the_isolated_binary_runs_compute() {
     fake.shutdown();
 }
 
+/// The same over an index in WAL mode (`index/`), the collector's
+/// connection open: the sandbox reads a commit that lives only in the WAL
+/// (no checkpoint), through SQLite's read-only `-shm` mode. The `-shm` is
+/// unwritable for it (mode 0444, `index/` 0555: what a sandbox uid that
+/// does not own it sees; Landlock forbids writing it anyway), so only that
+/// mode can read.
+#[test]
+fn the_isolated_binary_reads_a_wal_index() {
+    use std::os::unix::fs::PermissionsExt;
+    use token_history::index_file;
+    let chmod = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // SAFETY: no arguments, cannot fail.
+    assert!(
+        unsafe { libc::geteuid() } != 0,
+        "run as non-root: root ignores the permissions this test sets"
+    );
+    let (built, index) = store();
+    let dir = built.dir.path();
+    index_file::migrate(dir).unwrap().unwrap();
+    let collector = index_file::open_write(dir).unwrap();
+    collector
+        .execute_batch("PRAGMA wal_autocheckpoint=0; DELETE FROM gaps")
+        .unwrap();
+    let real = index_file::real_path(dir).unwrap();
+    let (shm, idir) = (
+        index_file::shm_path(&real),
+        real.parent().unwrap().to_owned(),
+    );
+    let probe = std::process::Command::new(env!("CARGO_BIN_EXE_funrun-sandbox"))
+        .args(["--probe", "--history-dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    if !probe.status.success() {
+        eprintln!("SKIP: no isolation here");
+        return;
+    }
+    chmod(&shm, 0o444);
+    chmod(&idir, 0o555);
+    let mut fake = Fake::process(&[
+        "--workers",
+        "2",
+        "--history-dir",
+        dir.to_str().unwrap(),
+        "--live-index",
+        index.path().to_str().unwrap(),
+    ]);
+    fake.load("p", &bundle()).unwrap();
+    // The sealed hour H0+1 alone.
+    let mut hour = || {
+        let v = fake
+            .run(
+                "p",
+                "both",
+                json!({"since": (H0 + 1) * H, "until": (H0 + 2) * H}),
+            )
+            .ok()
+            .clone();
+        assert_eq!(v["got"], v["want"], "{v}");
+        v["got"].as_object().unwrap().len()
+    };
+    assert_eq!(hour(), 4);
+    // Unpublished by a commit kept in the WAL: the file itself unchanged.
+    let main = std::fs::read(&real).unwrap();
+    collector
+        .execute("DELETE FROM hours WHERE hour=?1", [H0 + 1])
+        .unwrap();
+    assert_eq!(std::fs::read(&real).unwrap(), main);
+    assert!(
+        std::fs::metadata(index_file::wal_path(&real))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(hour(), 0, "the WAL's commit is read");
+    fake.shutdown();
+    chmod(&idir, 0o755);
+    chmod(&shm, 0o644);
+}
+
 /// A reader whose compute calls wait `wait` first (a long computation of
 /// another execution, without spending the test's CPU).
 struct SlowCompute {

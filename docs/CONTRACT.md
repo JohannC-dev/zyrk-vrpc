@@ -163,6 +163,34 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
   partie antérieure au trou, lue quand elle était complète. Le client doit donc
   traiter `provisional` comme révisable et relire après `cursor_expired`.
+* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` ajoute à une
+  heure scellée des trades que PumpAPI n'a jamais envoyés (transactions
+  ré-atterries après un slot sauté, premier trade des mints froids au
+  redémarrage du 21 novembre ~14:44:57 UTC), au format exact des lignes
+  PumpAPI, avec `"_repairedFrom": "chain"` (aucun autre champ nouveau).
+  Elles viennent de `live/relanded/<heure>.jsonl`, lu par chaque import
+  d'archive de l'heure après ses lignes : leur `_archiveLine` suit la dernière
+  ligne de l'archive (stable tant que le fichier ne change pas ; il ne fait
+  que grandir). L'heure est rescellée par une demande `<heure> chain:<sha8>`
+  de `live/repair_requests`, faite une fois par heure à la fin d'un passage,
+  même pour une heure pas encore stockée (le scellement attend qu'elle le
+  soit), et marquée faite dans `live/repaired` par l'import qui a lu ce
+  patch-là seulement (un patch écrit pendant l'import garde sa demande) : même
+  effet qu'une réparation (`ord`/`id` revus, `409 cursor_expired`). Le reçu
+  de l'heure porte `chain_patch: {rows, sha256}`. Les lignes fantômes à
+  l'origine sont retirées par l'import qui lit le patch : une ligne de
+  l'archive de même `(signature, poolId)` qu'une ligne du patch mais d'un
+  autre `block` n'est pas scellée (`chain_phantoms_dropped` dans
+  `source-report.json`), indépendamment de `order.t2`. Sans patch, quand
+  PumpAPI a envoyé à la fois le fantôme d'un slot sauté et la copie
+  ré-atterrie (même signature, autre slot), les deux lignes sont gardées,
+  chacune avec son `tx.id` ; le fantôme est marqué `notFinalized` par
+  `order-hours`.
+  **`tx.id`** (`withTx`) regroupe par `(signature, slot)` et n'est stable
+  que tant que l'heure n'est pas rescellée : un rescellement ou un nouveau
+  calcul de `tx.t2` peut le changer. Un patch invalide est
+  écarté (journalisé) et l'heure importée sans lui ; un scellement qui échoue
+  avec le patch est refait sans lui.
 * **Coût.** Les heures ouvertes n'ajoutent pas de requête SQLite : la lecture
   SQLite est la même que pour la seule fenêtre scellée. Chaque
   trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans

@@ -47,6 +47,49 @@ impl Drop for Process {
     }
 }
 
+/// The index's WAL kept bounded: after each pass and each published
+/// archive hour, a checkpoint ([`token_history::index_file::checkpoint`]:
+/// `PASSIVE`, then `TRUNCATE` when nothing still reads from the WAL), its
+/// size logged when it changed, a warning past
+/// [`token_history::index_file::WAL_WARN_BYTES`] (readers holding snapshots
+/// for long keep the copy from completing). Old index generations removed
+/// once unused.
+#[derive(Default)]
+struct WalUpkeep {
+    logged: Option<(i64, u64)>,
+}
+impl WalUpkeep {
+    fn step(&mut self, dir: &Path, db: &Connection) {
+        use token_history::index_file;
+        if !index_file::is_split(dir) {
+            return;
+        }
+        match index_file::checkpoint(db, dir, INDEX_BUSY) {
+            Ok(c) => {
+                let key = (c.frames, c.wal_bytes);
+                if self.logged != Some(key) && (c.frames > 0 || c.truncated) {
+                    let mut v = c.json();
+                    if c.wal_bytes > index_file::WAL_WARN_BYTES {
+                        v["warning"] =
+                            "index WAL past 1 GiB: a reader holds a snapshot for long".into();
+                    }
+                    eprintln!("{v}");
+                }
+                self.logged = Some(key);
+            }
+            Err(e) => eprintln!("{}", json!({"index_checkpoint_error": format!("{e:#}")})),
+        }
+        match index_file::remove_old(dir, index_file::OLD_GENERATION_AGE) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("{}", json!({"old_index_generations_bytes_removed": n})),
+            Err(e) => eprintln!(
+                "{}",
+                json!({"old_index_generations_error": format!("{e:#}")})
+            ),
+        }
+    }
+}
+
 fn missing_hours(db: &Connection, start: i64, end: i64) -> Result<Vec<i64>> {
     let existing = db
         .prepare("SELECT hour FROM hours WHERE hour>=?1 AND hour<?2")?
@@ -106,7 +149,8 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     fs::create_dir_all(dir.join(token_history::transfers::BURNS_DIR))?;
     // Nothing in tmp/ is in use before this process starts: archive
     // preparations, downloads and seal spills of an interrupted run.
-    let freed = maintenance::sweep_tmp(dir, 0)?;
+    let freed = maintenance::sweep_tmp(dir, 0)?
+        + chain_backfill::sweep_archive_cache(dir, chain_backfill::ARCHIVE_CACHE_KEEP_MS);
     let (db, dict, mut persisted) = open_rw(dir)?;
     let swept = maintenance::sweep_hours(dir, &db)?;
     eprintln!(
@@ -146,6 +190,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         .context("collector closed before initialization")??;
     let mut failed_until = BTreeMap::new();
     let mut splitting = TokenLayout::of(&db)? == TokenLayout::Splitting;
+    let mut wal = WalUpkeep::default();
     loop {
         loop {
             match rx.try_recv() {
@@ -199,7 +244,13 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                                     }
                                 }
                             }
-                            record_archive_coverage(dir, &db, h)?;
+                            record_archive_coverage(
+                                dir,
+                                &db,
+                                h,
+                                prepared.result.chain_patch.as_deref(),
+                            )?;
+                            wal.step(dir, &db);
                             // Keep old signatures bounded without pruning the shared dictionary.
                             drop_old_sigs(dir, &db, 2, now_ms())?;
                             failed_until.remove(&h);
@@ -246,6 +297,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         if let Err(error) = writer_pass(dir, &db, &dict, &mut persisted, &open, handoff, &opts) {
             eprintln!("{}", json!({"writer_error":format!("{error:#}")}));
         }
+        wal.step(dir, &db);
         let pending = missing_hours(&db, start, end)?;
         progress(
             dir,
@@ -265,6 +317,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         if let Err(error) = maintenance::sweep_tmp(dir, 24 * HOUR_MS) {
             eprintln!("{}", json!({"tmp_sweep_error":format!("{error:#}")}));
         }
+        chain_backfill::sweep_archive_cache(dir, chain_backfill::ARCHIVE_CACHE_KEEP_MS);
         if pending.is_empty() {
             recompression.start(dir);
             // Per-day wallet indexes of complete days, on their own thread.

@@ -752,7 +752,8 @@ pub const NO_TX_ID: u32 = u32::MAX;
 /// (`BY_SIGNATURE`, `BY_CHAIN` or `UNKNOWN`) and, when grouped, one index
 /// bit (`CHAIN_INDEX` or `PROVIDER_INDEX`).
 pub mod tx_flags {
-    /// Grouped by its signature (sealing, live journal or provider archive).
+    /// Grouped by its signature and slot (sealing, live journal or provider
+    /// archive).
     pub const BY_SIGNATURE: u8 = 1;
     /// Grouped by its on-chain `(slot, txIndex)` (`order.t2`), for an hour
     /// stored without signatures.

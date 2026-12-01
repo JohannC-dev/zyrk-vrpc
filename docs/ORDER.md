@@ -157,6 +157,81 @@ sautés (`getBlocks` passe de 466536016 à 466536020) : PumpAPI a publié des
 trades qui n'ont jamais eu lieu. Ces lignes ont `NOT_FINALIZED` ; un backtest
 doit les écarter.
 
+**Transactions ré-atterries, lignes réparées depuis la chaîne.** Après un slot
+sauté `S`, les transactions du fork abandonné atterrissent souvent pour de bon
+dans un slot réel suivant (`S+1` à ~`S+300`). PumpAPI ne les envoie jamais une
+seconde fois : ses lignes restent à `S` (`NOT_FINALIZED`) et le trade réel
+manque. De même, le redémarrage du fournisseur du 21 novembre ~14:44:57 UTC a
+avalé le premier trade de chaque mint froid (cassure de la chaîne de réserve
+virtuelle de la courbe entre deux lignes du pool). `history2 chain-backfill`
+retrouve ces transactions sur la chaîne :
+
+- ré-atterrie : `getTransaction` de la signature de chaque ligne fantôme donne
+  le slot où elle a atterri (rien : elle a expiré) ;
+- cassure : `getSignaturesForAddress(pool, before, until)` entre les deux lignes
+  du pool, moins les signatures que l'archive a déjà ;
+
+puis décode ses événements Pump.fun / PumpSwap et construit les lignes au
+format exact de PumpAPI : champs statiques copiés de la ligne fantôme (ou de la
+ligne voisine du pool), slot, `txIndex` (rang dans `getBlock`), horodatage
+(ligne la plus proche du même bloc par `txIndex`, sinon heure médiane du bloc),
+montants selon l'époque (`serve::amounts`), `breakdown`, réserves et prix
+calculés depuis l'événement, et le marqueur **`"_repairedFrom": "chain"`**.
+Un troisième cas, le bloc entier jamais envoyé par PumpAPI (`missedBlock`),
+est relu par `getBlock`. Le travail se fait en deux temps : d'abord la
+recherche sur la chaîne, candidat par candidat (journalisée, reprise après
+coupure ; une recherche inachevée n'est pas marquée faite), puis la
+construction des lignes sur l'archive de l'heure du bloc, lue une seule fois
+(elle sert aussi à écarter ce que PumpAPI a finalement envoyé et à reprendre
+réglages du pool, prix du quote et cours SOL/USD au moment du trade), et une
+seule demande de rescellement par heure, à la fin. `history2 chain-candidates
+--census gaps.csv --summary summary.json` convertit le recensement en
+candidats (les `sign_flip`, ligne de mauvais sens sans trade manquant, et les
+`reorder` sont ignorés). L'outil tourne sous l'utilisateur du collecteur
+(uid 10001, il le vérifie : il écrit des fichiers que le collecteur réécrit
+et supprime), garde son travail dans `live/chain-backfill` (jamais sous
+`tmp/`, vidé par le collecteur) et ses copies d'archives dans
+`live/archive-cache` (5 Go par défaut, balayées après 3 jours). Une heure
+rescellée perd son `order.t2` jusqu'au passage suivant de `order-hours
+--loop`, qui reprend à chaque tour toutes les heures sans ordre à jour.
+Ces lignes vont dans `live/relanded/<heure>.jsonl`, lu par **chaque** import
+d'archive de l'heure après ses lignes (`_archiveLine` = nombre de lignes de
+l'archive + 1, + 2, …) ; l'heure est rescellée (`live/repair_requests`, ligne
+`<heure> chain:<sha8>`), ce qui refait blocs, courbes, `order.t2`, `tx.t2`,
+fichiers dérivés. La ligne fantôme d'une transaction ré-atterrie (même
+signature et pool, autre slot) n'est pas rescellée : seule reste la ligne
+réparée, la vraie, à son slot, ordonnée comme les autres par
+`order-hours`. Dans l'ordre du fournisseur (sans `order.t2`), elle vient après
+les autres lignes de son token dans l'heure.
+
+**Fantôme et copie tous deux envoyés par PumpAPI.** Parfois PumpAPI envoie
+quand même la copie ré-atterrie (exemple : 2026-11-18 17 h, mint
+`5BaYm2U9…pump`, slot sauté 471021833, copie au slot 471021913, 17 s plus
+tard). Les deux lignes sont gardées telles que PumpAPI les a envoyées : le
+scellement ne choisit pas entre elles (sur un fork, le bloc abandonné peut
+être le plus tardif, construit sur un parent plus ancien : « le plus grand
+slot gagne » garderait parfois le fantôme). C'est `order-hours` qui tranche
+avec la chaîne finalisée : la ligne du slot sans bloc finalisé est marquée
+`NOT_FINALIZED`, la vraie est ordonnée normalement. `tx.id` regroupe par
+`(signature, slot)` : chacune a son propre `tx.id`, la vraie ne prend jamais
+celui du fantôme. Les heures déjà scellées gardent leur `tx.t2` jusqu'au
+prochain rescellement (ou `names-from-archives --force --hours <heures>`).
+`chain-backfill` accepte aussi une transaction ré-atterrie à un slot
+**antérieur** au slot sauté (même fork), dans la même fenêtre de 1 000
+slots ; une ligne que PumpAPI a envoyée au slot d'atterrissage n'est pas
+ajoutée deux fois.
+
+Validation (28 novembre, trades que PumpAPI a envoyés, reconstruits depuis la
+chaîne sur la ligne précédente du pool) : 288 lignes du 27 novembre 10 h et
+144 du 20 novembre 10 h (ancienne règle de montants) : tous les champs de
+montants, réserves, `breakdown`, signataire, slot, `txIndex` et `price` sont
+identiques (100 %, et 143/144 avant la bascule : un `burnedLiquidity` copié
+qui avait changé). Restent approchés : `timestamp` (heure de réception de
+PumpAPI : 0 ms d'écart médian, 39 ms au p99 avec `txIndex` ; 36 ms médian,
+128 ms au p99 sans), `priceUsd` (cours SOL/USD de la ligne copiée : 2·10⁻⁶ au
+p90), les prix d'un quote non SOL et `supply` / taux de frais copiés de la
+ligne voisine.
+
 PumpAPI écrit les montants en nombres JSON : au-delà de 2⁵³ unités brutes
 (token à 9 décimales, centaines de millions de tokens), ses montants ont
 perdu leurs derniers chiffres. Ces montants sont égaux à 2 pas de flottant
