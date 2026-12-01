@@ -852,7 +852,114 @@ impl ChainEntry for Entry {
 /// reserve that follows is the effective one before each row; pump.fun's
 /// `quoteInPool` follows exactly.
 pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
+    compute_chain_observed(entries, checkable, None);
+}
+
+/// What the token-side check of one provider row found (`crate::checks`):
+/// entries `start..end`, of pool `pool`.
+#[derive(Clone, Debug)]
+pub(crate) struct RowLink {
+    pub start: usize,
+    pub end: usize,
+    pub pool: u32,
+    pub link: Link,
+}
+
+/// [`RowLink`]'s outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Link {
+    /// The reserve follows from the previous row of the pool.
+    Ok,
+    /// It does not: `residual` is what is missing (raw tokens, after the
+    /// closest fee reading), within `tol` of it is a fit; `flip` when the
+    /// reserve moved by −delta instead of +delta (a direction slip of the
+    /// provider, nothing missing).
+    Break {
+        residual: i128,
+        tol: i128,
+        flip: bool,
+    },
+    /// No earlier row of the pool in the batch: `Some` when the row could
+    /// be checked against the pool's state before the batch ([`judge`]).
+    First(Option<Open>),
+    /// A previous row exists but the link cannot be judged (no reserves,
+    /// unknown fee rate, a multi-operation row of an inverted pool).
+    Unchecked,
+    /// Out of the check: a protocol without reserve-chain equation
+    /// (`other_protocol`), or fee distributions only.
+    Skipped { other_protocol: bool },
+}
+
+/// A pool's first row of a batch, as needed to check it against the
+/// pool's state before the batch: token reserve after it, the reserve it
+/// implies before it (`after − delta`), its token delta, and the token fee
+/// sums of its trades but the last ([`fee_sums`]: value, nonzero terms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Open {
+    pub after: u64,
+    pub base: i128,
+    pub delta: i128,
+    pub sums: Vec<(i128, i128)>,
+}
+
+/// The state of a pool after its last row of a batch (`None` fee: unknown).
+pub(crate) type PoolEnd = (u64, Option<Vec<i128>>);
+
+/// Judges the link from a reserve `prev` (with the token fees `prev_fee`
+/// its row may leave out) to `row`: [`Link::Ok`], [`Link::Break`], or
+/// [`Link::Unchecked`] when a fee is unknown or too many sums.
+pub(crate) fn judge(prev: u64, prev_fee: Option<&Vec<i128>>, row: &Open) -> Link {
+    let Some(prev_fee) = prev_fee else {
+        return Link::Unchecked;
+    };
+    let mut sums = Vec::with_capacity(row.sums.len() * prev_fee.len());
+    for &(s, n) in &row.sums {
+        for &v in prev_fee {
+            sums.push((s + v, n + i128::from(v != 0)));
+        }
+    }
+    let need = row.base - prev as i128;
+    let slack = float_slack(prev) + float_slack(row.after);
+    classify(need, row.delta, &sums, slack)
+}
+
+/// [`Link::Ok`] when one fee sum explains `need`, else the break with its
+/// residual and whether a sign flip explains it.
+fn classify(need: i128, delta: i128, sums: &[(i128, i128)], slack: i128) -> Link {
+    if sums.is_empty() {
+        return Link::Unchecked;
+    }
+    if sums
+        .iter()
+        .any(|&(sum, n)| (need - sum).abs() <= 2 * n + slack)
+    {
+        return Link::Ok;
+    }
+    let &(sum, n) = sums
+        .iter()
+        .min_by_key(|&&(sum, _)| (need - sum).abs())
+        .expect("sums");
+    let flip = delta != 0
+        && sums
+            .iter()
+            .any(|&(sum, n)| (need + 2 * delta - sum).abs() <= 2 * n + slack);
+    Link::Break {
+        residual: need - sum,
+        tol: 2 * n + slack,
+        flip,
+    }
+}
+
+/// [`compute_chain`], each provider row's token-side outcome given to
+/// `observe` when set (same flags either way), and the state of each pool
+/// after its last row.
+pub(crate) fn compute_chain_observed<E: ChainEntry>(
+    entries: &mut [E],
+    checkable: bool,
+    mut observe: Option<&mut dyn FnMut(RowLink)>,
+) -> HashMap<u32, PoolEnd> {
     let mut last: HashMap<u32, Prev> = HashMap::new();
+    let mut seen: std::collections::HashSet<u32> = Default::default();
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
@@ -872,6 +979,16 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
         {
             for e in &mut entries[i..j] {
                 e.add_flags(mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED);
+            }
+            if let Some(o) = observe.as_mut() {
+                o(RowLink {
+                    start: i,
+                    end: j,
+                    pool,
+                    link: Link::Skipped {
+                        other_protocol: entries[i].protocol() > 1,
+                    },
+                });
             }
             i = j;
             continue;
@@ -894,32 +1011,51 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
             .sum();
         let fees: Vec<Option<Vec<i128>>> = row.iter().map(token_fees).collect();
         let prev = last.get(&pool);
-        let flag = match (checkable, prev, after, delta) {
-            (true, Some(_), Some(_), _) if unknown_multi => mf::CHAIN_UNCHECKED,
+        // The pool's first row of the batch (a row without reserves before
+        // this one leaves no `prev` either).
+        let first = seen.insert(pool);
+        let link = match (checkable, prev, after, delta) {
+            (true, Some(_), Some(_), _) if unknown_multi => Link::Unchecked,
             (true, Some(p), Some((t, _)), Some(delta)) => {
                 // The previous row's last fee, then this row's but its last.
                 let terms = std::iter::once(p.token_fee.as_ref())
                     .chain(fees[..fees.len() - 1].iter().map(Option::as_ref));
                 match fee_sums(terms) {
-                    Some(sums) => {
-                        let need = t as i128 - p.token as i128 - delta;
-                        let slack = float_slack(p.token) + float_slack(t);
-                        // Fee amounts are rounded per fee account: ±2 raw
-                        // units per fee.
-                        if sums
-                            .iter()
-                            .any(|&(sum, n)| (need - sum).abs() <= 2 * n + slack)
-                        {
-                            0
-                        } else {
-                            mf::CHAIN_BREAK
-                        }
-                    }
-                    None => mf::CHAIN_UNCHECKED,
+                    // Fee amounts are rounded per fee account: ±2 raw
+                    // units per fee.
+                    Some(sums) => classify(
+                        t as i128 - p.token as i128 - delta,
+                        delta,
+                        &sums,
+                        float_slack(p.token) + float_slack(t),
+                    ),
+                    None => Link::Unchecked,
                 }
             }
+            (true, None, Some((t, _)), Some(delta)) if first && !unknown_multi => Link::First(
+                fee_sums(fees[..fees.len() - 1].iter().map(Option::as_ref)).map(|sums| Open {
+                    after: t,
+                    base: t as i128 - delta,
+                    delta,
+                    sums,
+                }),
+            ),
+            (true, None, ..) if first => Link::First(None),
+            _ => Link::Unchecked,
+        };
+        let flag = match link {
+            Link::Ok => 0,
+            Link::Break { .. } => mf::CHAIN_BREAK,
             _ => mf::CHAIN_UNCHECKED,
         };
+        if let Some(o) = observe.as_mut() {
+            o(RowLink {
+                start: i,
+                end: j,
+                pool,
+                link,
+            });
+        }
         let quote = quote_side(row);
         let quote_flag = if flag == mf::CHAIN_UNCHECKED && !(checkable && unknown_multi) {
             mf::QUOTE_CHAIN_UNCHECKED
@@ -955,6 +1091,11 @@ pub(crate) fn compute_chain<E: ChainEntry>(entries: &mut [E], checkable: bool) {
         }
         i = j;
     }
+    // A pool whose last row had no reserves has no end state (`last`
+    // lost it): absent here.
+    last.into_iter()
+        .map(|(pool, p)| (pool, (p.token, p.token_fee)))
+        .collect()
 }
 
 /// A multi-operation row of an inverted PumpSwap pool sent under the
