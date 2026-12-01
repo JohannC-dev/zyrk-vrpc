@@ -40,6 +40,17 @@ ou `503 history_preparing` avec `retryAfterSeconds: 1` quand seule la toute
 dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
 (par exemple pour un `until_ms` dans le futur).
 
+`with_checks=true` (historique d'un token, achats d'un wallet, recherche par
+volume, cumul depuis création ; pour les transferts, voir plus bas) ajoute `coverage.checks` : ruptures de la
+chaîne des réserves (`reserveBreaks`, trades probablement perdus par le
+fournisseur), ruptures expliquées (`directionFlips`), lignes réparées depuis
+la chaîne (`repairedFromChain`), lignes non finalisées (`notFinalizedRows`,
+`droppedSlots`), pools non vérifiables (`unverifiedPools`, `unverified`), liens
+non vérifiés (`unverifiedLinks`) et
+`verified` (avec `reasons`). Pour un token, seuls ses pools comptent. Sans ce
+paramètre, la réponse est identique à avant. Définitions :
+[FUNCTIONS.md](FUNCTIONS.md#vérifications-de-complétude-coveragechecks).
+
 ## Historique d'un token
 
 `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order`
@@ -158,13 +169,21 @@ Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux ligne
 
 ## Transferts et burns d'un token
 
-`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit` (privé : `/internal/v1/tokens/{mint}/transfers`)
+`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit&with_checks` (privé : `/internal/v1/tokens/{mint}/transfers`)
 renvoie les transferts SPL entre wallets (`kind: "transfer"`) et les burns
 SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut :
 7 derniers jours, 31 jours au plus ; `limit` 1 à 1000, défaut 100), triés par
 `(slot, timeMs, kind)`.
 
 * Réponse : `{mint, decimals, items, truncated, complete, corruptHours, window, transfersCoverage, burnsCoverage}`.
+* `complete` est faux si une heure n'est pas couverte ou un fichier est
+  endommagé (`corruptHours`).
+* `with_checks=true` (optionnel ; sans lui, la réponse est identique à
+  avant) : ajoute `gaps` (trous de collecte de la fenêtre, comme
+  `coverage.gaps`) et rend `complete` plus strict : faux aussi s'il y a un
+  trou, ou une heure ouverte indexée seulement avant la fin de la fenêtre ;
+  une heure non scellée ne compte comme couverte que si c'est une heure
+  ouverte indexée.
 * Chaque item porte `kind`, `mint`, `from`, `to` (`null` pour un burn),
   `amount`, `amountRaw`, `decimals`, `slot`, `timeMs` (plus `signer`/`signature`
   pour un transfert et `txIndex` pour un burn).

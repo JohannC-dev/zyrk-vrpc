@@ -9,7 +9,8 @@ use funrun_proto::columns::{
     market_flags as mf, tx_flags,
 };
 use std::collections::HashMap;
-pub(crate) use token_history::chain_check::{ChainEntry, compute_chain};
+pub(crate) use token_history::chain_check::{ChainEntry, Link, Open, compute_chain, judge};
+use token_history::chain_check::{PoolEnd, RowLink};
 use token_history::order::{self as chain, OrderFile, OrderReader, RowOrder};
 use token_history::tx::{self as txs, RowTx, TxFile, TxReader};
 
@@ -764,6 +765,16 @@ impl ChainEntry for Entry {
             m.flags |= bits;
         }
     }
+}
+
+/// [`token_history::chain_check::compute_chain_observed`] with an FxHash
+/// map of the pools' end states (`crate::checks`).
+pub(crate) fn compute_chain_observed<E: ChainEntry>(
+    entries: &mut [E],
+    checkable: bool,
+    observe: Option<&mut dyn FnMut(RowLink)>,
+) -> crate::compute::hour::FxMap<u32, PoolEnd> {
+    token_history::chain_check::compute_chain_observed(entries, checkable, observe)
 }
 
 /// Bytes a batch hands to the guest: column buffers, address and signature text.

@@ -259,6 +259,36 @@ pub fn coverage_with_gaps(
         "preparing":preparing,"ingestion":crate::ingestion::status(s.directory()),
         "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}))
 }
+/// `with_checks=true` (or `1`): the caller opted in to the checks.
+fn with_checks(p: &Params) -> bool {
+    matches!(p.get("with_checks").map(String::as_str), Some("1" | "true"))
+}
+/// `with_checks=true`: adds `coverage.checks` (`crate::coverage_checks`)
+/// to `cov`, for mint `mint` or the whole market. Opt-in: without it, a
+/// read neither reads nor reports the checks.
+pub(super) fn add_checks(
+    s: &Store,
+    cov: &mut Value,
+    mint: Option<&str>,
+    since: i64,
+    until: i64,
+    p: &Params,
+) -> Result<()> {
+    if !with_checks(p) {
+        return Ok(());
+    }
+    let key = mint.map(crate::history::address_key);
+    cov["checks"] = crate::coverage_checks::window(
+        s.directory(),
+        &s.db,
+        &s.hours,
+        key.as_deref(),
+        since,
+        until,
+        cov["complete"] == true,
+    )?;
+    Ok(())
+}
 pub(super) fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
     let partial = cov["complete"] != true;
     if partial
@@ -1072,6 +1102,7 @@ fn page(
         cov["provisional"] = false.into();
         cov["normalizationSkipped"] = skipped.into();
     }
+    add_checks(s, &mut cov, (!wallet).then_some(key), since, until, p)?;
     let partial = require_coverage(&cov, p)?;
     let next = if more {
         let (h, pos, line, op) = last.unwrap();
@@ -1824,6 +1855,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         cov["complete"] = false.into();
         cov["normalizationSkipped"] = skipped.into();
     }
+    add_checks(s, &mut cov, None, since * 1000, until * 1000, p)?;
     let partial = require_coverage(&cov, p)?;
     let scope = format!("volume:{quote}:{since}:{until}:{min}:{max}");
     let after = parse_cursor(p)?;
@@ -2286,11 +2318,19 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         None => live_until,
     };
     let as_of = live_until.map_or(until, |u| u.max(until));
-    let cov = coverage_live(
+    let mut cov = coverage_live(
         s,
         &live,
         created.unwrap_or(requested_since),
         requested_until,
+    )?;
+    add_checks(
+        s,
+        &mut cov,
+        Some(mint),
+        created.unwrap_or(requested_since),
+        requested_until,
+        p,
     )?;
     if cov["preparing"] == true {
         require_coverage(&cov, p)?;
@@ -2383,6 +2423,21 @@ pub fn token_transfers(
     let h_start = since.div_euclid(crate::quotes::HOUR_MS);
     let h_end = (until - 1).div_euclid(crate::quotes::HOUR_MS);
     let live_path = |h: i64| crate::transfers::live_transfers_path(dir, h);
+    // `with_checks=true` (opt-in; without it the response is as before): an
+    // unsealed hour is covered only when it is an indexed open hour (its
+    // journal is complete up to `liveUntilMs`), and the collection gaps of
+    // the window (`gaps`) make it incomplete.
+    let checked = with_checks(p);
+    let live = checked.then(|| open.coverage(&s.hours));
+    let open_hour = |h: i64| live.as_ref().is_none_or(|l| l.hours.contains(&h));
+    let live_short = live.as_ref().is_some_and(|l| {
+        l.until.is_none_or(|u| until > u) && (h_start..=h_end).any(|h| l.hours.contains(&h))
+    });
+    let gaps = if checked {
+        stored_gaps(s, since, until)?
+    } else {
+        Vec::new()
+    };
 
     // A mint the store does not know: only open hours can have its
     // transfers (sealed hours keep the store's mints only).
@@ -2403,7 +2458,7 @@ pub fn token_transfers(
             let (mut sealed, mut known) = (0u64, 0u64);
             for h in h_start..=h_end {
                 if !s.hours.contains_key(&h) {
-                    known += 1;
+                    known += u64::from(open_hour(h));
                 } else {
                     sealed += 1;
                     known += (crate::transfers::transfers_path(dir, h).exists()
@@ -2411,17 +2466,21 @@ pub fn token_transfers(
                 }
             }
             let total = (h_end - h_start + 1) as u64;
-            return Ok(json!({
+            let mut r = json!({
                 "mint": mint,
                 "decimals": null,
                 "items": [],
                 "truncated": false,
-                "complete": known == total,
+                "complete": known == total && gaps.is_empty() && !live_short,
                 "corruptHours": [],
                 "window": {"sinceMs": since, "untilMs": until},
                 "transfersCoverage": {"coveredHours": known, "totalHours": total},
                 "burnsCoverage": {"coveredHours": 0, "totalHours": sealed}
-            }));
+            });
+            if checked {
+                r["gaps"] = gaps.into();
+            }
+            return Ok(r);
         }
     }
 
@@ -2467,7 +2526,7 @@ pub fn token_transfers(
                 Err(e) => Err(e),
             }
         } else {
-            transfers_hours += 1;
+            transfers_hours += u64::from(open_hour(hour));
             crate::transfers::read_live_transfers(dir, hour, Some(mint))
         };
         let trs = match trs {
@@ -2555,15 +2614,22 @@ pub fn token_transfers(
         rows.truncate(limit);
     }
     let items: Vec<Value> = rows.into_iter().map(|(_, _, _, v)| v).collect();
-    Ok(json!({
+    let mut r = json!({
         "mint": mint,
         "decimals": decimals,
         "items": items,
         "truncated": truncated,
-        "complete": corrupt.is_empty() && transfers_hours == total_hours,
+        "complete": corrupt.is_empty()
+            && transfers_hours == total_hours
+            && gaps.is_empty()
+            && !live_short,
         "corruptHours": corrupt,
         "window": {"sinceMs": since, "untilMs": until},
         "transfersCoverage": {"coveredHours": transfers_hours, "totalHours": total_hours},
         "burnsCoverage": {"coveredHours": burns_hours, "totalHours": sealed_hours}
-    }))
+    });
+    if checked {
+        r["gaps"] = gaps.into();
+    }
+    Ok(r)
 }

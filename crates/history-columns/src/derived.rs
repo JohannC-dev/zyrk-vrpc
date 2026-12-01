@@ -2808,7 +2808,7 @@ pub fn remove(dir: &Path, name: &str) {
 
 /// Reads the derived file of `files`' hour back into pieces (every chunk),
 /// with its keys and creations (checks).
-fn read_hour(
+pub(crate) fn read_hour(
     dir: &Path,
     files: &HourFiles,
     seal: Content,

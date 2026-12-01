@@ -61,6 +61,13 @@ jusqu'à la fin de la pagination ; un `order.t2` de l'heure du curseur qui
 n'est plus courant donne `409 cursor_expired`. Règles détaillées :
 [API.md](API.md#ordre-on-chain). La gateway transmet `order`.
 
+`with_checks=true` (opérations d'un token ou d'un wallet, `totals`,
+`volume/search`) ajoute `coverage.checks`, calculé par heure scellée
+(`derived/<heure>/checks.t2`, écrit par `thp2-derived fill`) ; absent sans le
+paramètre, et `coverage.complete` n'en dépend jamais. Définitions :
+[FUNCTIONS.md](FUNCTIONS.md#vérifications-de-complétude-coveragechecks). La
+gateway transmet `with_checks`.
+
 `volume/search` décode les bougies journalières des tokens concernés. Pour une
 fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
 fenêtre, ou l'heure qui la précède ou la suit, sont décodés ; à partir de 24 h,
