@@ -1810,17 +1810,24 @@ fn fetch_archive_hour(
             ))
         })
         .collect();
+    // The provider's own phantoms: a row whose transaction and pool the
+    // provider sent again at a later block of the hour (the skipped slot's
+    // row, then the copy that landed). The latest block of each
+    // (signature, poolId) of the archive.
+    let latest = provider_latest_blocks(&part)?;
     let mut lines = 0u64;
     let mut phantoms = 0u64;
+    let mut provider_phantoms = 0u64;
     let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
     let mut attempt = |patch: Option<&(Vec<Value>, String)>| -> Result<HourResult> {
         let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
-            "provider_order_only": true, "projection": "pumpapi-economic-v2"});
+            "provider_order_only": true, "projection": "pumpapi-economic-v3"});
         if let Some((rows, sha)) = patch {
             receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
         }
         lines = 0;
         phantoms = 0;
+        provider_phantoms = 0;
         raw_transfers.clear();
         seal_hour(
             dir,
@@ -1841,18 +1848,23 @@ fn fetch_archive_hour(
                     let v: Value = serde_json::from_slice(&line)
                         .with_context(|| format!("archive line {lines}"))?;
                     if token_history::pumpapi::accept_row(&v) {
-                        if patch.is_some()
-                            && let (Some(s), Some(p), Some(b)) = (
-                                v["signature"].as_str(),
-                                v["poolId"].as_str(),
-                                v["block"].as_u64(),
-                            )
-                            && landed
-                                .get(&(s.to_owned(), p.to_owned()))
-                                .is_some_and(|l| *l != b)
-                        {
-                            phantoms += 1;
-                            continue;
+                        if let (Some(s), Some(p), Some(b)) = (
+                            v["signature"].as_str(),
+                            v["poolId"].as_str(),
+                            v["block"].as_u64(),
+                        ) {
+                            if patch.is_some()
+                                && landed
+                                    .get(&(s.to_owned(), p.to_owned()))
+                                    .is_some_and(|l| *l != b)
+                            {
+                                phantoms += 1;
+                                continue;
+                            }
+                            if latest.get(&sig_pool_key(s, p)).is_some_and(|l| *l > b) {
+                                provider_phantoms += 1;
+                                continue;
+                            }
                         }
                         if let Some(row) = project_archive(lines, v)? {
                             emit(row)?;
@@ -1897,10 +1909,63 @@ fn fetch_archive_hour(
         r,
         raw_transfers,
         lines,
-        phantoms,
+        (phantoms, provider_phantoms),
         o,
         dict,
     )
+}
+
+/// Key of a (signature, poolId) in [`provider_latest_blocks`].
+fn sig_pool_key(signature: &str, pool_id: &str) -> (u64, u64) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let h = |s: &str| BuildHasherDefault::<DefaultHasher>::default().hash_one(s);
+    (h(signature), h(pool_id))
+}
+
+/// The fields of a provider line [`provider_latest_blocks`] reads (the rest
+/// is skipped, not built).
+#[derive(serde::Deserialize)]
+struct LineKeys {
+    pool: Option<Value>,
+    action: Option<Value>,
+    mint: Option<Value>,
+    signature: Option<Value>,
+    #[serde(rename = "poolId")]
+    pool_id: Option<Value>,
+    block: Option<Value>,
+}
+
+/// The latest block of each (signature, poolId) of the rows an archive
+/// import takes. A transaction lands in one slot: the provider's row of
+/// the same signature and pool at an earlier block is the phantom of a
+/// skipped slot whose copy landed later. Rows of one transaction at one
+/// block (several pools or operations) all have the latest block.
+fn provider_latest_blocks(part: &Path) -> Result<HashMap<(u64, u64), u64>> {
+    let mut latest: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
+        let line = line?;
+        // A line that does not parse fails the import's own read.
+        let Ok(k) = serde_json::from_slice::<LineKeys>(&line) else {
+            continue;
+        };
+        fn s(v: &Option<Value>) -> Option<&str> {
+            v.as_ref().and_then(Value::as_str)
+        }
+        if !token_history::pumpapi::accept_fields(s(&k.pool), s(&k.action), s(&k.mint)) {
+            continue;
+        }
+        if let (Some(sig), Some(pool), Some(b)) = (
+            s(&k.signature),
+            s(&k.pool_id),
+            k.block.as_ref().and_then(Value::as_u64),
+        ) {
+            let l = latest.entry(sig_pool_key(sig, pool)).or_insert(b);
+            *l = (*l).max(b);
+        }
+    }
+    Ok(latest)
 }
 
 /// The end of [`fetch_archive_hour`]: the hour's transfers and source
@@ -1918,7 +1983,7 @@ fn finish_archive_hour(
     r: HourResult,
     mut raw_transfers: Vec<token_history::transfers::TransferRow>,
     lines: u64,
-    phantoms: u64,
+    (phantoms, provider_phantoms): (u64, u64),
     o: &Opts,
     dict: &Dict,
 ) -> Result<HourResult> {
@@ -1932,7 +1997,8 @@ fn finish_archive_hour(
         dir.join("hours").join(name).join("source-report.json"),
         serde_json::to_vec(
             &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha,
-                "chain_phantoms_dropped": phantoms}),
+                "chain_phantoms_dropped": phantoms,
+                "provider_phantoms_dropped": provider_phantoms}),
         )?,
     )?;
     if cached {

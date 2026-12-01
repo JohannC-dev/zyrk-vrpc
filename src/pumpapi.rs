@@ -79,18 +79,18 @@ pub fn is_supported_pool(pool: Option<&str>) -> bool {
 #[inline]
 pub fn accept_row(row: &serde_json::Value) -> bool {
     use serde_json::Value;
-    let pool = row.get("pool").and_then(Value::as_str);
-    if !is_supported_pool(pool) {
-        return false;
-    }
-    if row.get("action").and_then(Value::as_str) == Some("createConfig") {
+    let s = |k: &str| row.get(k).and_then(Value::as_str);
+    accept_fields(s("pool"), s("action"), s("mint"))
+}
+
+/// [`accept_row`] from the row's `pool`, `action` and `mint` strings.
+#[inline]
+pub fn accept_fields(pool: Option<&str>, action: Option<&str>, mint: Option<&str>) -> bool {
+    if !is_supported_pool(pool) || action == Some("createConfig") {
         return false;
     }
     match pool {
-        Some(POOL_METEORA_DBC | POOL_METEORA_DAMM_V2) => row
-            .get("mint")
-            .and_then(Value::as_str)
-            .is_some_and(|m| !m.is_empty()),
+        Some(POOL_METEORA_DBC | POOL_METEORA_DAMM_V2) => mint.is_some_and(|m| !m.is_empty()),
         _ => true,
     }
 }

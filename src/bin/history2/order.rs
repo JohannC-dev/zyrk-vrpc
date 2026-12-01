@@ -483,13 +483,15 @@ mod tests {
         let d = dir.path();
         let (db, dict, mut persisted) = open_rw(d)?;
         let base = 500_010 * 24;
-        // Rows 3k, 3k + 1, 3k + 2 are one transaction (mints 7 and 99 mixed).
+        // Rows 3k, 3k + 1, 3k + 2 are one transaction (mints 7 and 99
+        // mixed), at one slot.
         let paired = |h: i64, n: u64| -> Vec<Value> {
             let mut v = rows(h, n);
             for (i, r) in v.iter_mut().enumerate() {
                 r["signature"] = bs58::encode([(i / 3 % 200) as u8 + 1; 64])
                     .into_string()
                     .into();
+                r["block"] = (1000 + i as u64 / 3 % 4).into();
             }
             v
         };

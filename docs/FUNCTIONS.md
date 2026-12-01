@@ -657,10 +657,24 @@ signatures (2 h).
 - `(hour, tx.id)` désigne une transaction : `sameTransaction(a, i, b, j)`.
   Exemple : un achat routé, lignes 120 et 121 de l'heure → les deux trades
   ont `tx.id = 120`, `tx.index` 1 puis 3.
-- Regroupement par signature (au scellement, en direct, depuis l'archive),
-  sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans l'un ni
-  l'autre, `unknown`. Une ligne rejoint sa transaction dans les 65 536
-  lignes qui suivent la première (le fournisseur les envoie ensemble).
+- Regroupement par `(signature, slot)` (au scellement, en direct, depuis
+  l'archive), sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans
+  l'un ni l'autre, `unknown`. Une ligne rejoint sa transaction dans les
+  65 536 lignes qui suivent la première (le fournisseur les envoie
+  ensemble). Le slot compte : après un slot sauté, PumpAPI peut envoyer une
+  transaction deux fois, la ligne fantôme du slot sauté (`notFinalized`)
+  puis la copie ré-atterrie à un slot suivant, même signature. Ce sont deux
+  `tx.id` : la vraie ligne garde le sien (avant décembre 2026 elle prenait
+  celui du fantôme, des secondes plus tôt). L'import d'archive écarte en
+  plus le fantôme quand sa copie est dans la même heure (voir
+  [ORDER.md](ORDER.md)) ; une copie dans l'heure suivante laisse le
+  fantôme dans son heure, avec son propre `tx.id`.
+- **Stabilité** : `tx.id` est stable tant que l'heure n'est pas rescellée.
+  Un rescellement (réparation, patch `chain-backfill`, nouvel import de
+  l'archive) ou un nouveau calcul de `tx.t2` peut le changer (lignes
+  retirées ou ajoutées, nouvelle règle de regroupement) : ne le gardez pas
+  d'une lecture à l'autre comme identifiant durable, relisez l'heure
+  (comme `ord`, `409 cursor_expired` en replay).
 - `tx.index` : rang exact on-chain (`chainIndex`, l'`eventIndex`) quand
   l'ordre complet est connu ; sinon **ordre du fournisseur**
   (`providerIndex`), qui range les événements d'une transaction par type
@@ -675,7 +689,10 @@ signatures (2 h).
 - Heures scellées avant : `history2 upgrade-hours` (ou `tx-hours`) calcule
   `tx.t2` depuis `sigs.bin` s'il existe encore, ou un `order.t2` complet ;
   `history2 names-from-archives` le calcule depuis l'archive PumpAPI, dans
-  le même téléchargement que les noms. Sinon `unknown`.
+  le même téléchargement que les noms. Sinon `unknown`. Les heures scellées
+  avant la règle `(signature, slot)` gardent leur `tx.t2` jusqu'à leur
+  prochain rescellement ; `history2 names-from-archives --force --hours
+  <heures>` le recalcule sans rescellement (rien n'est rescellé d'office).
 - Coût : `tx.t2` ≈ 0,03 octet par ligne (18 à 36 Ko par heure mesurés), soit
   ~18 Mo à 30 jours et ~36 Mo à 60 jours. Lecture : +1 % (`withTx`) à +10 %
   (`withOrder` + `withTx`) sur 50 tokens actifs d'une heure réelle.

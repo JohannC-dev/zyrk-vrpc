@@ -312,7 +312,7 @@ export const NO_TX_ID = 0xffff_ffff;
  * (`chainIndex` or `providerIndex`).
  */
 export const TxFlag = {
-  /** Grouped by its signature (live, sealing or provider archive). */
+  /** Grouped by its signature and slot (live, sealing or provider archive). */
   bySignature: 1,
   /** Grouped by its on-chain `(slot, txIndex)`, for an hour stored without signatures. */
   byChain: 2,

@@ -5,9 +5,13 @@
 //! transaction in the hour: rows (and so all their operations and pool
 //! events) with the same `(hour, id)` are the same transaction, and a row
 //! whose `id` is its own `line` opens its transaction. The rows are grouped
-//! by signature when they have one (sealing, live journal, archive), else by
-//! `(slot, txIndex)` of `order.t2` (hours sealed without signatures, once
-//! ordered). A row with neither has [`NO_TX_ID`].
+//! by `(signature, slot)` when they have a signature (sealing, live journal,
+//! archive), else by `(slot, txIndex)` of `order.t2` (hours sealed without
+//! signatures, once ordered). A row with neither has [`NO_TX_ID`]. The slot
+//! is part of the key: after a skipped slot the provider may send a
+//! transaction twice, the phantom row of the skipped slot then the copy
+//! that landed in a later slot (same signature); they are two
+//! transactions here, so the copy never takes the phantom's id.
 //!
 //! `before` places the row in its transaction in provider order: the
 //! provider positions taken by the earlier lines of the transaction (each
@@ -98,6 +102,8 @@ pub struct TxKey {
     /// Provider line (arrival order).
     pub line: u64,
     pub signature: Option<Sig>,
+    /// The row's `block` (slot): rows of one signature group by slot too.
+    pub slot: Option<u64>,
     /// `(slot, txIndex)` from `order.t2`.
     pub chain: Option<(u64, u32)>,
     pub width: u16,
@@ -115,6 +121,7 @@ impl TxKey {
                 .get("signature")
                 .and_then(Value::as_str)
                 .and_then(signature),
+            slot: row.get("block").and_then(Value::as_u64),
             chain: None,
             width: width(row),
         }
@@ -136,8 +143,9 @@ pub const WINDOW: u64 = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GroupKey {
-    /// First 8 bytes of the signature (ed25519: uniformly random).
-    Sig(u64),
+    /// First 8 bytes of the signature (ed25519: uniformly random), and the
+    /// row's slot (`u64::MAX` when it has none).
+    Sig(u64, u64),
     Chain(u64, u32),
 }
 
@@ -167,9 +175,12 @@ impl Assigner {
                 self.used.remove(&id);
             }
         }
-        let sig = k
-            .signature
-            .map(|s| GroupKey::Sig(u64::from_le_bytes(s[..8].try_into().unwrap())));
+        let sig = k.signature.map(|s| {
+            GroupKey::Sig(
+                u64::from_le_bytes(s[..8].try_into().unwrap()),
+                k.slot.unwrap_or(u64::MAX),
+            )
+        });
         let chain = k.chain.map(|(s, t)| GroupKey::Chain(s, t));
         let (id, source) = match (
             sig.and_then(|s| self.by_key.get(&s).copied()),
@@ -617,6 +628,7 @@ mod tests {
         TxKey {
             line,
             signature: sig.map(|s| [s; 64]),
+            slot: Some(7),
             chain,
             width,
         }
@@ -646,6 +658,30 @@ mod tests {
             (s.transactions, s.multi_row_transactions, s.unknown),
             (3, 2, 1)
         );
+    }
+
+    /// A skipped slot: the provider's phantom row (slot 100) and the copy
+    /// that landed at slot 180, same signature, are two transactions; rows
+    /// of one signature at one slot (two pools, two operations) stay one.
+    #[test]
+    fn one_signature_at_two_slots_is_two_transactions() {
+        let at = |line: u64, slot: Option<u64>| TxKey {
+            slot,
+            ..key(line, Some(9), None, 2)
+        };
+        let keys = vec![
+            at(10, Some(100)),
+            at(11, Some(100)),
+            at(40, Some(180)),
+            at(41, Some(180)),
+            at(50, None),
+        ];
+        let r = assign(&keys);
+        let id = |i: usize| r[i].id(keys[i].line);
+        assert_eq!([id(0), id(1), id(2), id(3), id(4)], [10, 10, 40, 40, 50]);
+        assert_eq!([r[1].before, r[2].before, r[3].before], [2, 0, 2]);
+        let s = stats(&r, keys.iter().map(|k| k.line));
+        assert_eq!((s.transactions, s.multi_row_transactions), (3, 2));
     }
 
     #[test]

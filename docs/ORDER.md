@@ -204,6 +204,21 @@ réparée, la vraie, à son slot, ordonnée comme les autres par
 `order-hours`. Dans l'ordre du fournisseur (sans `order.t2`), elle vient après
 les autres lignes de son token dans l'heure.
 
+**Fantôme et copie tous deux envoyés par PumpAPI.** Parfois PumpAPI envoie
+quand même la copie ré-atterrie (exemple : 2026-11-18 17 h, mint
+`5BaYm2U9…pump`, slot sauté 471021833, copie au slot 471021913, 17 s plus
+tard). Chaque import d'archive (projection `pumpapi-economic-v3` dans le
+reçu de l'heure) écarte alors la ligne fantôme : une ligne de l'archive dont
+une autre ligne de la même heure a la même `(signature, poolId)` à un
+`block` **plus grand** n'est pas scellée (`provider_phantoms_dropped` dans
+`source-report.json`). Une transaction atterrit dans un seul slot : les
+lignes d'une transaction à plusieurs pools ou opérations ont toutes le même
+`block` et ne sont jamais touchées. Une copie dans l'heure suivante ne se
+voit pas depuis l'heure du fantôme : le fantôme reste (`notFinalized` une
+fois ordonné). Dans tous les cas `tx.id` regroupe par `(signature, slot)`,
+donc la copie a son propre `tx.id`, jamais celui du fantôme. Les heures déjà
+scellées changent à leur prochain rescellement (aucun rescellement forcé).
+
 Validation (28 novembre, trades que PumpAPI a envoyés, reconstruits depuis la
 chaîne sur la ligne précédente du pool) : 288 lignes du 27 novembre 10 h et
 144 du 20 novembre 10 h (ancienne règle de montants) : tous les champs de

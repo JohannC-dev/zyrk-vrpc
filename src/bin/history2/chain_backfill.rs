@@ -3715,6 +3715,92 @@ mod tests {
         Ok(())
     }
 
+    /// The provider sent a transaction twice, the phantom of a skipped slot
+    /// then the copy that landed later (same signature and pools): the
+    /// import keeps the copy only (`provider_phantoms_dropped`), in either
+    /// line order. One transaction over two pools at one block is kept
+    /// whole, under one `tx.id`; a phantom whose copy is not in the hour
+    /// (next hour) is kept, under its own `tx.id`.
+    #[test]
+    fn fetch_archive_hour_drops_the_provider_phantom_of_a_relanded_copy() -> Result<()> {
+        let case = &cases()[0];
+        let base = case["provider"].clone();
+        let hour = base["timestamp"].as_i64().unwrap().div_euclid(HOUR_MS);
+        let name = hour_name(hour * HOUR_MS);
+        let slot = base["block"].as_u64().unwrap();
+        let row = |sig: u8, pool: &str, block: u64| {
+            let mut r = base.clone();
+            r["signature"] = bs58::encode([sig; 64]).into_string().into();
+            r["poolId"] = pool.into();
+            r["block"] = block.into();
+            r
+        };
+        let (p1, p2) = (
+            base["poolId"].as_str().unwrap().to_owned(),
+            bs58::encode([7u8; 32]).into_string(),
+        );
+        let lines = [
+            // Signature 1 over two pools: phantoms at slot - 80, copies at
+            // slot (the copy of pool 2 before its phantom).
+            row(1, &p1, slot - 80),
+            row(1, &p2, slot),
+            row(1, &p2, slot - 80),
+            row(1, &p1, slot),
+            // Signature 2: one transaction over two pools, one block.
+            row(2, &p1, slot),
+            row(2, &p2, slot),
+            // Signature 3: a phantom whose copy is in the next hour.
+            row(3, &p1, slot - 80),
+        ];
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (p, sh) = cache_paths(d, &name);
+        fs::create_dir_all(p.parent().unwrap())?;
+        let z = zstd::stream::encode_all(raw.as_bytes(), 3)?;
+        fs::write(&p, &z)?;
+        fs::write(&sh, format!("{:x}", Sha256::digest(&z)))?;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let r = fetch_archive_hour(d, d, hour, "no-download", z.len() as u64, &opts(), &dict)?;
+        assert_eq!(r.rows, 5);
+        let report: Value = serde_json::from_slice(&fs::read(
+            d.join("hours").join(&name).join("source-report.json"),
+        )?)?;
+        assert_eq!(report["provider_phantoms_dropped"], 2);
+        assert_eq!(report["chain_phantoms_dropped"], 0);
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        let mut s = Store::open(d)?;
+        let mut stored = Vec::new();
+        for b in 0..r.blocks.len() as u32 {
+            let (start, rows) = s.block(hour, b)?;
+            for (k, v) in rows.iter().enumerate() {
+                stored.push((start as usize + k, v.clone()));
+            }
+        }
+        let row_now = token_history::thp2::hour_row(&s.db, hour)?.unwrap();
+        let txs = token_history::tx::TxFile::current(d, &row_now)?
+            .context("tx.t2")?
+            .all()?;
+        // (archive line, block, tx.id) by signature byte.
+        let of = |sig: u8| -> Vec<(u64, u64, u32)> {
+            let want = bs58::encode([sig; 64]).into_string();
+            let mut v: Vec<(u64, u64, u32)> = stored
+                .iter()
+                .filter(|(_, r)| r["signature"] == want.as_str())
+                .map(|(n, r)| {
+                    let line = r["_archiveLine"].as_u64().unwrap();
+                    (line, r["block"].as_u64().unwrap(), txs[*n].id(line))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(of(1), [(2, slot, 2), (4, slot, 2)]);
+        assert_eq!(of(2), [(5, slot, 5), (6, slot, 5)]);
+        assert_eq!(of(3), [(7, slot - 80, 7)]);
+        Ok(())
+    }
+
     /// The writer's view of requests: plain and chain ones parse, a torn
     /// or foreign tag is never acted on, a chain request of an hour not
     /// stored waits (or is done past the retention), and a seal answers the
