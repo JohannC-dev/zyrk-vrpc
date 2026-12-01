@@ -24,9 +24,9 @@
 //!   the chain digest of its file), `order.t2` (presence, digest of its
 //!   tail), this file's chain digest, lengths (compressed and raw) of the
 //!   two sections;
-//! - counts (zstd): the hour's [`Counts`], then the mints with a count
-//!   other than zero, sorted by key, each with its [`Counts`] (keys: 32
-//!   bytes for base58 addresses, else their text, length-prefixed);
+//! - counts (zstd): the mints with a count other than zero, by a 64-bit
+//!   hash of their address ([`pool_hash`]), sorted, each with its
+//!   [`Counts`] (the hour's own counts are in the head);
 //! - pools (zstd, for the builder only): each pool of the hour, by a 64-bit
 //!   hash of its address, with its token reserve after its last row (and
 //!   the fees that reserve leaves out, inverted pools), the slot of that
@@ -176,7 +176,7 @@ pub struct HourChecks {
     pub chain: [u8; 32],
     pub total: Counts,
     /// Mint key (`history::address_key`) and counts, sorted by key.
-    pub mints: Vec<(Vec<u8>, Counts)>,
+    pub mints: Vec<(u64, Counts)>,
     /// Pool hash and end state, sorted by hash.
     pub pools: Vec<(u64, PoolEnd)>,
 }
@@ -247,8 +247,7 @@ impl HourChecks {
         let mut a = Vec::new();
         put(&mut a, self.mints.len() as u64);
         for (k, c) in &self.mints {
-            put(&mut a, k.len() as u64);
-            a.extend_from_slice(k);
+            a.extend_from_slice(&k.to_le_bytes());
             put_counts(&mut a, c);
         }
         a
@@ -363,21 +362,26 @@ impl HourChecks {
         ensure!(n <= raw_len, "mints");
         self.mints = Vec::with_capacity(n);
         for _ in 0..n {
-            let len = take(&mut c)? as usize;
-            ensure!(len <= c.len() && len <= 256, "key length");
-            let (k, rest) = c.split_at(len);
-            c = rest;
+            ensure!(c.len() >= 8, "truncated mint");
+            let k = u64::from_le_bytes(c[..8].try_into()?);
+            c = &c[8..];
             let counts = take_counts(&mut c)?;
-            self.mints.push((k.to_vec(), counts));
+            ensure!(
+                self.mints.last().is_none_or(|l| l.0 < k),
+                "mints out of order"
+            );
+            self.mints.push((k, counts));
         }
         ensure!(c.is_empty(), "trailing bytes");
         Ok(())
     }
 
-    /// The counts of mint `key` (zero when not listed).
+    /// The counts of mint `key` (`history::address_key`; zero when not
+    /// listed).
     pub fn mint(&self, key: &[u8]) -> Counts {
+        let h = pool_hash(key);
         self.mints
-            .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+            .binary_search_by_key(&h, |m| m.0)
             .map_or(Counts::default(), |i| self.mints[i].1)
     }
 
@@ -445,7 +449,7 @@ fn pools_of(raw: &[u8]) -> Result<Vec<(u64, PoolEnd)>> {
     Ok(out)
 }
 
-/// A 64-bit key of a pool address (its first 8 bytes for a base58 address
+/// A 64-bit key of a pool or mint address (its first 8 bytes for a base58 address
 /// of 32 bytes, which are uniform; else of its SHA-256).
 pub fn pool_hash(key: &[u8]) -> u64 {
     if key.len() == 32 {
@@ -791,14 +795,14 @@ mod tests {
             },
             mints: vec![
                 (
-                    vec![1; 32],
+                    pool_hash(&[1; 32]),
                     Counts {
                         breaks: 2,
                         ..Default::default()
                     },
                 ),
                 (
-                    b"text-mint".to_vec(),
+                    pool_hash(b"text-mint"),
                     Counts {
                         breaks: 1,
                         across: 1,
@@ -808,6 +812,7 @@ mod tests {
             ],
             pools,
         };
+        c.mints.sort_by_key(|m| m.0);
         c.chain = chain_digest(c.hour, &c.pools_raw(), Some(&[4; 32]));
         c
     }

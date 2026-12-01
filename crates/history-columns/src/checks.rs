@@ -155,7 +155,7 @@ enum Item {
 /// What the hour gives, before its file is encoded.
 pub(crate) struct Computed {
     pub total: Counts,
-    pub mints: Vec<(Vec<u8>, Counts)>,
+    pub mints: Vec<(u64, Counts)>,
     pub pools: Vec<(u64, PoolEnd)>,
 }
 
@@ -410,11 +410,15 @@ pub(crate) fn compute(
         }
         total.add(&counts);
         if !counts.is_zero() {
-            mints.push((token_history::history::address_key(&mint_text), counts));
+            mints.push((
+                pool_hash(&token_history::history::address_key(&mint_text)),
+                counts,
+            ));
         }
     }
     total.dropped_slots = hour_slots.len() as u64;
-    mints.sort_by(|a, b| a.0.cmp(&b.0));
+    mints.sort_by_key(|m| m.0);
+    mints.dedup_by_key(|m| m.0);
     pools.sort_by_key(|p| p.0);
     // Two pools of one hash (never seen; 64 bits): the first kept.
     pools.dedup_by_key(|p| p.0);

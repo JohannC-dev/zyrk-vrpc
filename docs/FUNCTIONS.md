@@ -401,9 +401,16 @@ Précisions :
 - Un fichier est utilisé tant que son heure et l'heure précédente n'ont pas
   été rescellées ; `fill` réécrit aussi les heures suivantes quand l'état de
   fin des pools d'une heure change.
-- Validation : sur les heures réelles 2026-11-21 14 h et 2026-11-24 05 h,
-  les ruptures internes à l'heure sont exactement celles du recensement des
-  trous (106 + 2 inversions de sens, et 7 + 1).
+- Validation : sur les heures réelles 2026-11-21 14 h, 2026-11-24 04 h et
+  05 h, les ruptures internes à l'heure sont exactement celles du
+  recensement des trous (106 + 2 inversions de sens, 14 + 5, 7 + 1), et
+  aucune entre 04 h et 05 h, comme lui.
+- Coût : ~120 Ko par heure (≈ 100 Ko pour la table des pools, 8 octets
+  d'empreinte + réserve par pool ; ~20 Ko de compteurs par token), soit
+  ~175 Mo pour 60 jours ; ~1 s de CPU par heure pour `fill` (lecture de
+  `cols.t2` comprise). À la lecture : l'en-tête de chaque heure (336
+  octets) pour une fenêtre du marché, plus la section des tokens (~20 Ko
+  compressés) pour une fenêtre d'un token.
 
 ### Ne lire que certaines colonnes (`columns`)
 
