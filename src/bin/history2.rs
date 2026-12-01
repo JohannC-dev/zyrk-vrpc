@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Read, Write},
     os::unix::fs::FileExt,
@@ -42,6 +42,12 @@ mod order;
 
 #[path = "history2/chain_backfill.rs"]
 mod chain_backfill;
+
+#[path = "history2/chain_repair.rs"]
+mod chain_repair;
+
+#[path = "history2/live_keep.rs"]
+mod live_keep;
 
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
@@ -1810,17 +1816,42 @@ fn fetch_archive_hour(
             ))
         })
         .collect();
+    // Rows the live stream gave for an hour sealed from live, kept when
+    // the archive lacks them (`live_keep`).
+    let mut live = live_keep::LiveRows::open(patch_dir, hour)?;
+    let patch_keys: HashSet<(String, String, u64)> = patch
+        .iter()
+        .flat_map(|p| &p.0)
+        .filter_map(|r| {
+            Some((
+                r["signature"].as_str()?.to_owned(),
+                r["poolId"].as_str()?.to_owned(),
+                r["block"].as_u64()?,
+            ))
+        })
+        .collect();
     let mut lines = 0u64;
     let mut phantoms = 0u64;
+    let live_kept = std::cell::Cell::new(0u64);
     let mut raw_transfers: Vec<token_history::transfers::TransferRow> = Vec::new();
+    let live_checked = live.as_ref().map_or(0, |l| l.len());
     let mut attempt = |patch: Option<&(Vec<Value>, String)>| -> Result<HourResult> {
         let mut receipt = json!({"key": key, "url": url, "source_bytes": size, "source_sha256": sha,
             "provider_order_only": true, "projection": "pumpapi-economic-v2"});
         if let Some((rows, sha)) = patch {
             receipt["chain_patch"] = json!({"rows": rows.len(), "sha256": sha});
         }
+        // Live rows compared (a later import of the hour reads them again
+        // from the store).
+        if live_checked > 0 {
+            receipt["live_rows_checked"] = live_checked.into();
+        }
         lines = 0;
         phantoms = 0;
+        live_kept.set(0);
+        if let Some(l) = live.as_mut() {
+            l.reset();
+        }
         raw_transfers.clear();
         seal_hour(
             dir,
@@ -1841,6 +1872,9 @@ fn fetch_archive_hour(
                     let v: Value = serde_json::from_slice(&line)
                         .with_context(|| format!("archive line {lines}"))?;
                     if token_history::pumpapi::accept_row(&v) {
+                        if let Some(l) = live.as_mut() {
+                            l.see(&v);
+                        }
                         if patch.is_some()
                             && let (Some(s), Some(p), Some(b)) = (
                                 v["signature"].as_str(),
@@ -1862,10 +1896,20 @@ fn fetch_archive_hour(
                             .extend(token_history::transfers::extract_pumpapi_transfers(&v));
                     }
                 }
+                let mut next = lines + 1;
                 if let Some((rows, _)) = patch {
+                    next += rows.len() as u64;
                     for row in chain_backfill::patch_rows(rows, lines)? {
                         emit(row)?;
                     }
+                }
+                if let Some(l) = live.as_ref() {
+                    let skip = if patch.is_some() {
+                        patch_keys.clone()
+                    } else {
+                        HashSet::new()
+                    };
+                    live_kept.set(l.emit_unmatched(patch_dir, next, &skip, emit)?);
                 }
                 Ok(())
             },
@@ -1883,6 +1927,13 @@ fn fetch_archive_hour(
         }
         Err(e) => return Err(e),
     };
+    if let Some(l) = &live {
+        eprintln!(
+            "{}",
+            json!({"live_rows_kept": name, "live_rows": l.len(), "kept": live_kept.get(),
+                "source": l.source()})
+        );
+    }
     let mut r = r;
     r.chain_patch = used;
     finish_archive_hour(
@@ -1896,8 +1947,7 @@ fn fetch_archive_hour(
         cached,
         r,
         raw_transfers,
-        lines,
-        phantoms,
+        (lines, phantoms, live_kept.get()),
         o,
         dict,
     )
@@ -1917,8 +1967,7 @@ fn finish_archive_hour(
     cached: bool,
     r: HourResult,
     mut raw_transfers: Vec<token_history::transfers::TransferRow>,
-    lines: u64,
-    phantoms: u64,
+    (lines, phantoms, live_kept): (u64, u64, u64),
     o: &Opts,
     dict: &Dict,
 ) -> Result<HourResult> {
@@ -1932,7 +1981,7 @@ fn finish_archive_hour(
         dir.join("hours").join(name).join("source-report.json"),
         serde_json::to_vec(
             &json!({"rows": rows, "lines": lines, "source": url, "source_sha256": sha,
-                "chain_phantoms_dropped": phantoms}),
+                "chain_phantoms_dropped": phantoms, "live_rows_kept": live_kept}),
         )?,
     )?;
     if cached {
@@ -2238,7 +2287,7 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64, patch: Option<&s
 
 /// Removes the sealed journals moved more than `keep_ms` ago (mtime set at
 /// the move): an hour sealed late keeps its journal as long as any other.
-fn prune_sealed_journals(sealed: &Path, keep_ms: i64) -> Result<u64> {
+fn prune_sealed_journals(sealed: &Path, keep_ms: i64, pending: &HashSet<i64>) -> Result<u64> {
     let mut removed = 0;
     let Ok(rd) = fs::read_dir(sealed) else {
         return Ok(0);
@@ -2251,10 +2300,17 @@ fn prune_sealed_journals(sealed: &Path, keep_ms: i64) -> Result<u64> {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .map_or(0, |d| d.as_millis() as i64);
-        if n.strip_suffix(".jsonl.zst")
-            .is_some_and(|n| hour_id(n).is_ok())
-            && age > keep_ms
-        {
+        let Some(h) = n.strip_suffix(".jsonl.zst").and_then(|n| hour_id(n).ok()) else {
+            continue;
+        };
+        // An hour whose gap repair is pending keeps its journal (its live
+        // rows, `live_keep`), for a while.
+        let keep = if pending.contains(&h) {
+            keep_ms.max(live_keep::JOURNAL_REPAIR_KEEP_MS)
+        } else {
+            keep_ms
+        };
+        if age > keep {
             fs::remove_file(e.path())?;
             removed += 1;
         }
@@ -2424,7 +2480,11 @@ fn writer_pass(
         // Yield to archive catch-up between completed live hours.
         break;
     }
-    prune_sealed_journals(&jdir.join("sealed"), SEALED_KEEP_MS)?;
+    prune_sealed_journals(
+        &jdir.join("sealed"),
+        SEALED_KEEP_MS,
+        &live_keep::pending_gap_repairs(dir),
+    )?;
     sweep_live_transfers(dir, db, dict, open, b, o.level)?;
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
@@ -3240,6 +3300,7 @@ fn main() -> Result<()> {
         Some("recurve-hours") if v.len() >= 3 => maintenance::recurve_hours(Path::new(&v[2]), &a),
         Some("chain-backfill") if v.len() >= 3 => chain_backfill::run(Path::new(&v[2]), &a),
         Some("chain-candidates") => chain_backfill::candidates(&a),
+        Some("chain-repair") if v.len() >= 3 => chain_repair::run(Path::new(&v[2]), &a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3260,6 +3321,7 @@ fn main() -> Result<()> {
              | recurve-hours OUT [--wait-lock-secs S]\n\
              | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--apply-hours FROM,TO] [--archive-files NAME=PATH,..]\n\
              | chain-candidates --census gaps.csv [--summary summary.json]\n\
+             | chain-repair OUT [--loop SECS] [--requests-per-hour N] [--pool-hours H] [--settle-min M] [--archive-cache-gb G]   (TOKEN_HISTORY_CHAIN_REPAIR=on)\n\
              | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
         ),
     }
@@ -5752,13 +5814,19 @@ mod storage_v2_tests {
         // An hour long past, sealed now (archive catch-up): kept.
         let late = sealed.join(format!("{}.jsonl.zst", hour_name(100 * HOUR_MS)));
         fs::write(&late, b"x")?;
-        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 0);
+        assert_eq!(
+            prune_sealed_journals(&sealed, SEALED_KEEP_MS, &HashSet::new())?,
+            0
+        );
         assert!(late.exists());
         // Moved three hours ago: removed.
         File::options().write(true).open(&late)?.set_modified(
             std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600),
         )?;
-        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 1);
+        assert_eq!(
+            prune_sealed_journals(&sealed, SEALED_KEEP_MS, &HashSet::new())?,
+            1
+        );
         assert!(!late.exists());
         Ok(())
     }
