@@ -2208,12 +2208,32 @@ fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol
 
 /// Every patch of the store whose request (`<hour> chain:<sha8>`) is not in
 /// `live/repair_requests` is asked; how many were.
-/// Asks a seal for each patch without its request, among those unchanged
-/// for at least `settled_ms` (file time).
 fn request_all_patches(dir: &Path, settled_ms: i64) -> Result<usize> {
+    Ok(request_patches(dir, settled_ms, None)?.0)
+}
+
+/// Asks a seal for each patch without its request, among those unchanged
+/// for at least `settled_ms` (file time) and, with `only`, of these hours
+/// alone (`chain-repair` asks only for the patches it wrote). Returns how
+/// many were asked and the hours whose patch now has its request (asked
+/// now or before) or is gone.
+pub(super) fn request_patches(
+    dir: &Path,
+    settled_ms: i64,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<(usize, Vec<i64>)> {
     let mut asked = 0;
+    let mut handled = Vec::new();
+    if let Some(o) = only {
+        // Patches gone (removed by hand, past the retention).
+        handled.extend(
+            o.iter()
+                .copied()
+                .filter(|h| !patch_path(dir, &hour_name(h * HOUR_MS)).exists()),
+        );
+    }
     let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
-        return Ok(0);
+        return Ok((0, handled));
     };
     let mut names: Vec<String> = rd
         .flatten()
@@ -2229,22 +2249,26 @@ fn request_all_patches(dir: &Path, settled_ms: i64) -> Result<usize> {
             e.file_name()
                 .to_str()?
                 .strip_suffix(".jsonl")
-                .filter(|n| hour_id(n).is_ok())
+                .filter(|n| hour_id(n).is_ok_and(|h| only.is_none_or(|o| o.contains(&h))))
                 .map(str::to_owned)
         })
         .collect();
     names.sort();
     for name in names {
+        let h = hour_id(&name)?;
         match read_patch(dir, &name) {
-            Ok(Some((_, sha))) => asked += usize::from(request_reseal(dir, hour_id(&name)?, &sha)?),
-            Ok(None) => {}
+            Ok(Some((_, sha))) => {
+                asked += usize::from(request_reseal(dir, h, &sha)?);
+                handled.push(h);
+            }
+            Ok(None) => handled.push(h),
             Err(e) => eprintln!(
                 "{}",
                 json!({"chain_patch_refused": name, "error": format!("{e:#}")})
             ),
         }
     }
-    Ok(asked)
+    Ok((asked, handled))
 }
 
 /// Global (signature, poolId) of every patch row of the store.
@@ -2285,9 +2309,17 @@ fn build_found(
     // Transactions and their pools (decoded once).
     let mut txs: Vec<Option<Pools>> = Vec::with_capacity(found.len());
     for f in found {
+        // A transaction not read now (RPC down) waits for the next run.
         let tx = match &f.tx {
             Some(t) => Some(t.clone()),
-            None => calls.transaction(&f.sig)?,
+            None => match calls.transaction(&f.sig) {
+                Ok(t) => t,
+                Err(e) => {
+                    notes.push(json!({"signature": f.sig, "waiting": format!("{e:#}")}));
+                    txs.push(None);
+                    continue;
+                }
+            },
         };
         txs.push(match tx {
             Some(tx) => match trade_pools(&tx, f.tx_index.unwrap_or(0)) {
@@ -2326,10 +2358,19 @@ fn build_found(
     let mut ev: Vec<Evidence> = (0..found.len()).map(|_| Evidence::default()).collect();
     let mut published: Vec<bool> = vec![false; found.len()];
     for (h, w) in wants {
-        let Some(a) = arch.load(h, &w)? else {
-            notes
-                .push(json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}));
-            continue;
+        let a = match arch.load(h, &w) {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                notes.push(
+                    json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}),
+                );
+                continue;
+            }
+            // Its transactions wait for the next run (not built).
+            Err(e) => {
+                notes.push(json!({"hour": hour_name(h * HOUR_MS), "waiting": format!("archive not read: {e:#}")}));
+                continue;
+            }
         };
         for &i in &by_hour[&h] {
             let f = &found[i];
@@ -2385,9 +2426,13 @@ fn build_found(
         }
         let tx = match &f.tx {
             Some(t) => t.clone(),
-            None => match calls.transaction(&f.sig)? {
-                Some(t) => t,
-                None => continue,
+            None => match calls.transaction(&f.sig) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => {
+                    notes.push(json!({"signature": f.sig, "waiting": format!("{e:#}")}));
+                    continue;
+                }
             },
         };
         let tx = &tx;
@@ -2722,9 +2767,6 @@ pub(super) enum Request {
     Never,
     /// Every patch without its request.
     All,
-    /// Patches unchanged for this many ms (several rounds of repair of one
-    /// hour grouped into one seal).
-    Settled(i64),
 }
 
 /// What [`apply`] did: its summary, the hours patched, the transactions
@@ -2761,7 +2803,13 @@ pub(super) fn apply(
     let mut index: HashMap<String, usize> = HashMap::new();
     for v in &lines {
         let Some(f) = v.get("found") else { continue };
-        let f: Found = serde_json::from_value(f.clone())?;
+        let f: Found = match serde_json::from_value(f.clone()) {
+            Ok(f) => f,
+            Err(e) => {
+                notes.push(json!({"skipped": format!("journal line not read: {e}"), "line": f}));
+                continue;
+            }
+        };
         let h = (f.block_time * 1000).div_euclid(HOUR_MS);
         if applied.contains(&f.sig) || range.is_some_and(|(x, y)| h < x || h > y) {
             continue;
@@ -2793,7 +2841,7 @@ pub(super) fn apply(
         summary["reseal_requested_earlier_patches"] = request_all_patches(dir, 0)?.into();
     }
     let mut seen = patched(dir)?;
-    let (rows, done) = build_found(calls, arch, &found, &mut seen, notes)?;
+    let (rows, mut done) = build_found(calls, arch, &found, &mut seen, notes)?;
     let mut hours = Vec::new();
     let mut sealed = BTreeSet::new();
     let store = Store::open(dir).ok();
@@ -2806,7 +2854,25 @@ pub(super) fn apply(
             hours.push(json!({"hour": name, "rows": rows.len(), "dry_run": true}));
             continue;
         }
-        let (added, refused, sha) = merge_patch(dir, &name, rows)?;
+        // One patch that cannot be written costs only its hour: its
+        // transactions are not applied (tried again by the next run).
+        let (added, refused, sha) = match merge_patch(dir, &name, rows) {
+            Ok(m) => m,
+            Err(e) => {
+                note(
+                    notes,
+                    &name,
+                    json!({"error": format!("patch not written: {e:#}")}),
+                );
+                for r in rows {
+                    if let Some(s) = r["signature"].as_str() {
+                        done.remove(s);
+                    }
+                }
+                hours.push(json!({"hour": name, "rows": rows.len(), "error": format!("{e:#}")}));
+                continue;
+            }
+        };
         for r in refused {
             note(notes, &name, json!({"refused_row": r}));
         }
@@ -2829,9 +2895,6 @@ pub(super) fn apply(
         // stored or not yet (the writer seals it once it is).
         match request {
             Request::All => summary["reseal_requested"] = request_all_patches(dir, 0)?.into(),
-            Request::Settled(ms) => {
-                summary["reseal_requested"] = request_all_patches(dir, ms)?.into()
-            }
             Request::Never => {}
         }
     }
@@ -2851,15 +2914,35 @@ pub(super) fn apply(
 }
 
 /// What [`collect`] did: its summary, the candidates finished, those that
-/// failed or did not finish (tried again later), and those left for lack
-/// of budget.
+/// failed, those that wait for a passing cause (tried again later), and
+/// those left for lack of budget.
 pub(super) struct Collected {
     pub summary: Value,
     pub done: Vec<String>,
+    /// Failed: the search itself went wrong (counts towards giving up).
     pub failed: Vec<String>,
-    /// The candidates searched (done, failed or not finished).
+    /// Not finished for a passing cause, not a failure: the RPC overloaded
+    /// or down, the page cap of a break, the archive of a relanded slot
+    /// without signatures not published yet (or not downloaded).
+    pub waiting: Vec<String>,
+    /// The candidates searched (done, failed or waiting).
     pub tried: Vec<Candidate>,
     pub left: Vec<Candidate>,
+}
+
+/// An error that says nothing of the candidate: the RPC overloaded, down
+/// or cut (tried again later, never counted as a failure).
+pub(super) fn is_passing(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    [
+        "HTTP 429",
+        "HTTP 5",
+        "no RPC answered",
+        "timed out",
+        "onnection",
+    ]
+    .iter()
+    .any(|c| m.contains(c))
 }
 
 /// Phase 1: each candidate not done yet is searched on the chain and its
@@ -2883,26 +2966,19 @@ pub(super) fn collect(
     let before = cands.len();
     cands.retain(|c| !done.contains(&c.key()));
     // Relanded candidates without signatures: the phantom rows of their
-    // slots, from their hour's archive (each hour read once).
-    let mut phantoms: HashMap<(i64, u64), Vec<Value>> = HashMap::new();
-    let mut need: BTreeMap<i64, Want> = BTreeMap::new();
-    for c in &cands {
-        if let Candidate::Relanded {
+    // slots, from their hour's archive, read when the first of them is
+    // searched (within the budget), each hour once: `None` not published,
+    // `Err` not read.
+    type Phantoms = std::result::Result<Option<HashMap<u64, Vec<Value>>>, String>;
+    let mut phantoms: HashMap<i64, Phantoms> = HashMap::new();
+    let sigless = |c: &Candidate| match c {
+        Candidate::Relanded {
             hour,
             skipped_slot,
             signatures: None,
-        } = c
-        {
-            need.entry(*hour).or_default().slots.insert(*skipped_slot);
-        }
-    }
-    for (h, w) in need {
-        if let Some(a) = arch.load(h, &w)? {
-            for s in w.slots {
-                phantoms.insert((h, s), a.at_slots.get(&s).cloned().unwrap_or_default());
-            }
-        }
-    }
+        } => Some((*hour, *skipped_slot)),
+        _ => None,
+    };
     // Ordered so that the store templates of one hour are read together.
     cands.sort_by_key(|c| match c {
         Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
@@ -2912,6 +2988,7 @@ pub(super) fn collect(
     let mut templates = Templates::open(dir);
     let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
     let (mut searched, mut done_now, mut failed_keys) = (0usize, Vec::new(), Vec::new());
+    let (mut waiting, mut unpublished) = (Vec::new(), 0usize);
     let t0 = Instant::now();
     for (k, c) in cands.iter().enumerate() {
         if !go_on(calls) {
@@ -2919,16 +2996,62 @@ pub(super) fn collect(
         }
         searched = k + 1;
         let key = c.key();
+        let mut ph = Vec::new();
+        if let Some((hour, slot)) = sigless(c) {
+            let loaded = phantoms.entry(hour).or_insert_with(|| {
+                let want = Want {
+                    slots: cands[k..]
+                        .iter()
+                        .filter_map(sigless)
+                        .filter(|(h, _)| *h == hour)
+                        .map(|(_, s)| s)
+                        .collect(),
+                    ..Default::default()
+                };
+                match arch.load(hour, &want) {
+                    Ok(a) => Ok(a.map(|a| a.at_slots)),
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            });
+            match loaded {
+                // Not published yet: waits (never done without its phantoms).
+                Ok(None) => {
+                    unpublished += 1;
+                    waiting.push(key.clone());
+                    continue;
+                }
+                Err(e) => {
+                    note(
+                        notes,
+                        &key,
+                        json!({"waiting": format!("archive not read: {e}")}),
+                    );
+                    waiting.push(key.clone());
+                    continue;
+                }
+                Ok(Some(at)) => match at.get(&slot) {
+                    Some(rows) if !rows.is_empty() => ph = rows.clone(),
+                    // Published without a row at the slot: nothing to search
+                    // for; a failure (given up after its attempts), never done.
+                    _ => {
+                        failed += 1;
+                        failed_keys.push(key.clone());
+                        note(
+                            notes,
+                            &key,
+                            json!({"error": "no phantom row at the slot in the archive"}),
+                        );
+                        continue;
+                    }
+                },
+            }
+        }
         let r = match c {
             Candidate::Relanded {
                 hour,
                 skipped_slot,
                 signatures,
             } => {
-                let ph = phantoms
-                    .get(&(*hour, *skipped_slot))
-                    .cloned()
-                    .unwrap_or_default();
                 let sigs: Vec<String> = match signatures {
                     Some(s) => s.clone(),
                     None => {
@@ -2990,8 +3113,9 @@ pub(super) fn collect(
                     lines.push(json!({"done": key}));
                     done_now.push(key.clone());
                 } else {
+                    // The page cap of a long break: tried again later.
                     incomplete += 1;
-                    failed_keys.push(key.clone());
+                    waiting.push(key.clone());
                 }
                 journal.write(&lines)?;
             }
@@ -3002,6 +3126,10 @@ pub(super) fn collect(
                     .any(|c| format!("{e:#}").contains(c)) =>
             {
                 return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
+            }
+            Err(e) if is_passing(&e) => {
+                waiting.push(key.clone());
+                note(notes, &key, json!({"waiting": format!("{e:#}")}));
             }
             Err(e) => {
                 failed += 1;
@@ -3020,9 +3148,11 @@ pub(super) fn collect(
     Ok(Collected {
         summary: json!({"given": before, "done_before": before - cands.len(),
             "searched": searched, "failed": failed, "incomplete": incomplete,
+            "waiting": waiting.len(), "archive_not_published": unpublished,
             "transactions_found": found_n, "stopped_by_budget": cands.len() - searched}),
         done: done_now,
         failed: failed_keys,
+        waiting,
         tried: cands[..searched].to_vec(),
         left: cands[searched..].to_vec(),
     })
@@ -3866,6 +3996,63 @@ mod tests {
             let done = repair_keys(&fs::read_to_string(d.join("live/repaired"))?);
             assert_eq!(done, repair_keys(&req));
         }
+        Ok(())
+    }
+
+    /// A relanded slot whose signatures were dropped from the store: its
+    /// phantom rows come from the hour's archive. Not published yet, or
+    /// published without a row at the slot, the candidate is not done (it
+    /// waits or fails, tried again); once the archive has the phantom, its
+    /// transaction is found and the candidate done.
+    #[test]
+    fn a_relanded_slot_without_signatures_waits_for_its_archive() -> Result<()> {
+        let case = cases()
+            .into_iter()
+            .find(|c| c["case"] == "real pump-sol buy")
+            .unwrap();
+        let p = case["provider"].clone();
+        let slot = case["placed"]["slot"].as_u64().unwrap();
+        let hour = p["timestamp"].as_i64().unwrap().div_euclid(HOUR_MS);
+        let name = hour_name(hour * HOUR_MS);
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        let mut phantom = p.clone();
+        phantom["block"] = (slot - 3).into();
+        phantom.as_object_mut().unwrap().remove("txIndex");
+        let mut other = case["template"].clone();
+        other["block"] = slot.into();
+        other["signature"] = bs58::encode([7u8; 64]).into_string().into();
+        let cands = d.join("candidates.jsonl");
+        write_lines(
+            &cands,
+            &[json!({"kind": "relanded", "hour": name, "skippedSlot": slot - 3})],
+        );
+        let fixtures = fixture("rpc.jsonl.zst");
+        let (ds, cs, fs_) = (
+            d.to_str().unwrap(),
+            cands.to_str().unwrap(),
+            fixtures.to_str().unwrap(),
+        );
+        let journal = || fs::read_to_string(d.join(WORK_DIR).join("found.jsonl")).unwrap();
+        // Not published (offline, no local copy).
+        let mut v = run_args(ds, cs, fs_, "");
+        v.push("--collect-only");
+        run(d, &args(&v))?;
+        assert!(!journal().contains("\"done\""), "{}", journal());
+        // Published without a row at the slot.
+        let archive = d.join("archive.jsonl");
+        write_lines(&archive, std::slice::from_ref(&other));
+        let files = format!("{name}={}", archive.display());
+        let mut v = run_args(ds, cs, fs_, &files);
+        v.push("--collect-only");
+        run(d, &args(&v))?;
+        assert!(!journal().contains("\"done\""), "{}", journal());
+        // With its phantom.
+        write_lines(&archive, &[phantom, other]);
+        run(d, &args(&v))?;
+        let j = journal();
+        assert!(j.contains("\"done\"") && j.contains("\"found\""), "{j}");
         Ok(())
     }
 

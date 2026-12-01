@@ -1453,11 +1453,12 @@ fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
     let (day, hh) = name.rsplit_once('-').unwrap();
     let prefix = format!("{}/", day.replace('-', "/"));
     let key = format!("{prefix}{hh}.jsonl.zst");
-    let m: Value = agent()
-        .get(format!("{ARCHIVE_ORIGIN}{prefix}"))
-        .call()?
-        .body_mut()
-        .read_json()?;
+    // No manifest for the day yet (its first hour not published): 404.
+    let mut r = match agent().get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        r => r?,
+    };
+    let m: Value = r.body_mut().read_json()?;
     ensure!(m["prefix"] == prefix.as_str(), "unexpected manifest prefix");
     manifest_entry(&m, &key)
 }

@@ -1046,9 +1046,21 @@ dont entre heures, inversions de sens, paires réordonnées, ruptures
 d'arrondi, autour d'un fantôme, sans signature, slots fantômes, blocs
 manquants, candidats) et par passage (`chain_repair_pass`) ;
 `live/chain-repair/status.json` : prochaine heure, file d'attente, jetons
-restants, compteurs des 24 dernières heures. Une candidate qui échoue 3 fois,
-ou une transaction trouvée mais pas construite après 48 h, est abandonnée
-(notée dans `live/chain-repair/notes.jsonl`).
+restants, compteurs des 24 dernières heures, blocs manquants écartés
+(`missed_dropped_cap_total` : au-delà de 24 par heure ;
+`missed_spans_skipped_cap_total` / `missed_spans_skipped_budget_total` :
+ruptures courtes non parcourues, plafond ou budget), heures en erreur
+(`hour_errors`) et heures passées (`hours_passed_total`). Une candidate
+qui échoue 3 fois sur au moins 6 h, ou qui n'aboutit toujours pas 48 h après
+sa première recherche, ou une transaction trouvée mais pas construite après
+48 h, est abandonnée (notée dans `live/chain-repair/notes.jsonl`). Ne
+comptent pas comme échecs (nouvel essai espacé, de 10 min à 2 h) : RPC
+saturé ou en panne, plafond de pages d'une rupture, archive pas encore
+publiée (une candidate ré-atterrie sans signatures n'est jamais terminée
+sans ses lignes fantômes). Une heure dont la lecture échoue 3 fois est passée
+(notée dans `status.json`) ; une erreur de construction ne coûte que le
+passage. Le service ne demande le rescellement que des patchs qu'il a
+écrits (jamais ceux d'un `chain-backfill --no-request` manuel).
 
 **Avant le premier déploiement qui contient ce service** : coller le compose
 `deploy/rust.compose.yml` dans Coolify (la CI ne le met pas à jour) et

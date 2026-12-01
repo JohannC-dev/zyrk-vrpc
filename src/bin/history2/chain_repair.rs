@@ -25,9 +25,15 @@
 //! ([`chain_backfill::collect`]) and the transactions found built into the
 //! patches ([`chain_backfill::apply`]). A patched hour is asked to be sealed
 //! again once its patch has not changed for [`Config::settle_ms`] (several
-//! rounds grouped into one seal). A candidate that fails
-//! [`MAX_ATTEMPTS`] times, or a transaction not built after
-//! [`APPLY_GIVE_UP_MS`], is given up (noted). Everything resumes after a
+//! rounds grouped into one seal); only the patches this service wrote are
+//! asked (never those of a manual `chain-backfill --no-request`). A
+//! candidate that failed [`MAX_ATTEMPTS`] times over at least
+//! [`GIVE_UP_MIN_MS`], or is still not done [`GIVE_UP_MAX_MS`] after its
+//! first search, or a transaction not built after [`APPLY_GIVE_UP_MS`], is
+//! given up (noted); the RPC overloaded or down, the page cap of a break,
+//! an archive not published yet are no failures (tried again, spaced out).
+//! An hour whose reading fails [`MAX_HOUR_ERRORS`] times is passed (noted
+//! in the status). Everything resumes after a
 //! cut: the queue, the journal and the state are files of `WORK`
 //! ([`WORK_DIR`]). `WORK/status.json` says where it is.
 //!
@@ -55,8 +61,19 @@ const MISSING_WAIT_MS: i64 = 6 * HOUR_MS;
 const MISSED_SPAN: u64 = 300;
 /// Missed blocks queued per hour at most (a whole block is a large answer).
 const MISSED_PER_HOUR: usize = 24;
-/// Attempts of a candidate before it is given up.
+/// Failures of a candidate before it is given up (and at least
+/// [`GIVE_UP_MIN_MS`] after its first search).
 const MAX_ATTEMPTS: u32 = 3;
+const GIVE_UP_MIN_MS: i64 = 6 * HOUR_MS;
+/// A candidate still not done this long after its first search (waiting
+/// for a passing cause) is given up.
+const GIVE_UP_MAX_MS: i64 = 48 * HOUR_MS;
+/// Wait before a candidate not done is searched again: doubled at each
+/// round, up to [`RETRY_MAX_MS`].
+const RETRY_MS: i64 = 10 * 60_000;
+const RETRY_MAX_MS: i64 = 2 * HOUR_MS;
+/// Failed readings of an hour before it is passed.
+const MAX_HOUR_ERRORS: u32 = 3;
 /// A transaction found but not built this long after its block is given up.
 const APPLY_GIVE_UP_MS: i64 = 48 * HOUR_MS;
 /// Pages of 1,000 signatures read per break (the census's long breaks are
@@ -354,6 +371,11 @@ pub(super) struct HourCounts {
     pub phantom_rows: u64,
     pub relanded_slots: u64,
     pub missed_blocks: u64,
+    /// Missed blocks found past [`MISSED_PER_HOUR`] (dropped).
+    pub missed_dropped_cap: u64,
+    /// Short breaks not looked through: past the cap, or out of budget.
+    pub missed_spans_skipped_cap: u64,
+    pub missed_spans_skipped_budget: u64,
     pub order: bool,
 }
 
@@ -638,19 +660,27 @@ fn detect_hour(
         }
     }
     let mut missed = BTreeSet::new();
-    for (a, z) in merged {
+    let open: Vec<(u64, u64)> = merged
+        .into_iter()
+        .filter(|(a, z)| !(*a..=*z).all(|s| slots.contains(&s)))
+        .collect();
+    for (i, &(a, z)) in open.iter().enumerate() {
+        let rest = (open.len() - i) as u64;
         if missed.len() >= MISSED_PER_HOUR {
+            counts.missed_spans_skipped_cap += rest;
             break;
         }
-        if (a..=z).all(|s| slots.contains(&s)) {
-            continue;
-        }
         let Some(fin) = finalized_in(a, z)? else {
+            counts.missed_spans_skipped_budget += rest;
             break;
         };
         for s in fin {
-            if (a..=z).contains(&s) && !slots.contains(&s) && missed.len() < MISSED_PER_HOUR {
-                missed.insert(s);
+            if (a..=z).contains(&s) && !slots.contains(&s) && !missed.contains(&s) {
+                if missed.len() < MISSED_PER_HOUR {
+                    missed.insert(s);
+                } else {
+                    counts.missed_dropped_cap += 1;
+                }
             }
         }
     }
@@ -678,9 +708,23 @@ fn detect_hour(
 struct State {
     /// Next hour to read.
     next_hour: Option<i64>,
-    /// Failed attempts by candidate key.
+    /// Searches of the candidates not done, by key.
     #[serde(default)]
-    attempts: BTreeMap<String, u32>,
+    tries: BTreeMap<String, Tries>,
+    /// Failed readings by hour (cleared once read).
+    #[serde(default)]
+    hour_errors: BTreeMap<i64, u32>,
+    #[serde(default)]
+    hours_passed: u64,
+    /// Hours whose patch this service changed and has not asked to seal.
+    #[serde(default)]
+    patched_hours: BTreeSet<i64>,
+    #[serde(default)]
+    missed_dropped_cap: u64,
+    #[serde(default)]
+    missed_spans_skipped_cap: u64,
+    #[serde(default)]
+    missed_spans_skipped_budget: u64,
     /// Request tokens left and when they were counted.
     #[serde(default)]
     tokens: f64,
@@ -693,6 +737,16 @@ struct State {
     given_up: u64,
     #[serde(default)]
     dropped_queue_full: u64,
+}
+
+/// The searches of one candidate not done.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+struct Tries {
+    first_ms: i64,
+    failures: u32,
+    waits: u32,
+    /// Not searched again before.
+    retry_ms: i64,
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T> {
@@ -823,22 +877,79 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
             // Never sealed: passed, the pools' links over it dropped.
             eprintln!("{}", json!({"chain_repair_hour_missing": name}));
             seeds.clear();
+            write_pools(&work, &seeds)?;
             st.next_hour = Some(h + 1);
             continue;
         }
-        let row = token_history::thp2::hour_row(&store.db, h)?.context("hour row")?;
-        let ordered = token_history::order::hour::has_current_order(dir, &row, false);
-        if !ordered && now < (h + 1) * HOUR_MS + ORDER_WAIT_MS {
-            break;
-        }
         let t0 = Instant::now();
-        let mut finalized = |a: u64, z: u64| -> Result<Option<Vec<u64>>> {
-            if !detect_budget(&calls) {
+        // The RPC down: the hour is read again at the next pass (no failure).
+        let mut rpc_down: Option<String> = None;
+        let read = (|| -> Result<Option<(Vec<Candidate>, HourCounts)>> {
+            let row = token_history::thp2::hour_row(&store.db, h)?.context("hour row")?;
+            let ordered = token_history::order::hour::has_current_order(dir, &row, false);
+            if !ordered && now < (h + 1) * HOUR_MS + ORDER_WAIT_MS {
                 return Ok(None);
             }
-            calls.finalized_blocks(a, z).map(Some)
+            let mut finalized = |a: u64, z: u64| -> Result<Option<Vec<u64>>> {
+                if !detect_budget(&calls) {
+                    return Ok(None);
+                }
+                match calls.finalized_blocks(a, z) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if cb::is_passing(&e) => {
+                        rpc_down = Some(format!("{e:#}"));
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            detect_hour(&mut store, dir, h, &mut seeds, &mut finalized).map(Some)
+        })();
+        let (cands, counts) = match read {
+            Ok(Some(r)) if rpc_down.is_none() => r,
+            // Waits for its order.
+            Ok(None) => break,
+            Ok(Some(_)) => {
+                eprintln!(
+                    "{}",
+                    json!({"chain_repair_hour_waits": name, "rpc": rpc_down})
+                );
+                seeds = read_pools(&work)?;
+                break;
+            }
+            Err(e) => {
+                // The pools' last rows as before the hour.
+                seeds = read_pools(&work)?;
+                let n = st.hour_errors.entry(h).or_default();
+                *n += 1;
+                let err = format!("{e:#}");
+                eprintln!(
+                    "{}",
+                    json!({"chain_repair_hour_error": name, "error": err, "failures": *n})
+                );
+                if *n < MAX_HOUR_ERRORS {
+                    write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
+                    break;
+                }
+                // Passed: the pools' links over it dropped, as for a
+                // missing hour.
+                st.hour_errors.remove(&h);
+                st.hours_passed += 1;
+                st.hours.insert(
+                    name.clone(),
+                    json!({"passed": err, "failures": MAX_HOUR_ERRORS}),
+                );
+                seeds.clear();
+                write_pools(&work, &seeds)?;
+                st.next_hour = Some(h + 1);
+                write_atomic(&work.join("state.json"), &serde_json::to_vec(&st)?)?;
+                continue;
+            }
         };
-        let (cands, counts) = detect_hour(&mut store, dir, h, &mut seeds, &mut finalized)?;
+        st.hour_errors.remove(&h);
+        st.missed_dropped_cap += counts.missed_dropped_cap;
+        st.missed_spans_skipped_cap += counts.missed_spans_skipped_cap;
+        st.missed_spans_skipped_budget += counts.missed_spans_skipped_budget;
         let keep_from = now - cfg.pool_keep_ms;
         seeds.retain(|_, r| r.ms >= keep_from);
         let mut c = serde_json::to_value(&counts)?;
@@ -879,45 +990,72 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
     let mut summary = json!({"hours_read": read_now});
     let queued = queue.len();
     let tokens = st.tokens;
+    // Candidates searched again too soon are held back.
+    let (held, ready): (Vec<Candidate>, Vec<Candidate>) = std::mem::take(&mut queue)
+        .into_iter()
+        .partition(|c| st.tries.get(&c.key()).is_some_and(|t| t.retry_ms > now));
     let collected = cb::collect(
         dir,
         &mut calls,
         &mut arch,
         &mut journal,
         &mut notes,
-        std::mem::take(&mut queue),
+        ready,
         cfg.max_pages,
         &mut |c| tokens - (c.requests() - start_requests) as f64 > 0.0,
     )?;
     summary["search"] = collected.summary.clone();
+    summary["search"]["held_back"] = held.len().into();
     for k in &collected.done {
-        st.attempts.remove(k);
+        st.tries.remove(k);
     }
     let mut give_up = Vec::new();
     let mut retry = Vec::new();
     let failed: HashSet<&String> = collected.failed.iter().collect();
-    // Failed candidates stay queued until their last attempt.
+    let waiting: HashSet<&String> = collected.waiting.iter().collect();
+    // Candidates not done stay queued, spaced out, until given up.
     for c in collected.tried {
         let k = c.key();
-        if !failed.contains(&k) {
+        let (f, w) = (failed.contains(&k), waiting.contains(&k));
+        if !f && !w {
             continue;
         }
-        let n = st.attempts.entry(k.clone()).or_default();
-        *n += 1;
-        if *n >= MAX_ATTEMPTS {
-            give_up.push(json!({"done": k, "gaveUp": "attempts"}));
-            st.attempts.remove(&k);
+        let t = st.tries.entry(k.clone()).or_insert_with(|| Tries {
+            first_ms: now,
+            ..Default::default()
+        });
+        t.failures += u32::from(f);
+        t.waits += u32::from(w);
+        let rounds = (t.failures + t.waits).clamp(1, 16) - 1;
+        t.retry_ms = now + (RETRY_MS << rounds).min(RETRY_MAX_MS);
+        let age = now - t.first_ms;
+        let why = if t.failures >= MAX_ATTEMPTS && age >= GIVE_UP_MIN_MS {
+            Some("attempts")
+        } else if age >= GIVE_UP_MAX_MS {
+            Some("time")
         } else {
-            retry.push(c);
+            None
+        };
+        match why {
+            Some(why) => {
+                give_up.push(json!({"done": k, "gaveUp": why,
+                    "failures": t.failures, "waits": t.waits}));
+                st.tries.remove(&k);
+            }
+            None => retry.push(c),
         }
     }
     st.given_up += give_up.len() as u64;
     journal.write(&give_up)?;
     queue = collected.left;
     queue.extend(retry);
+    queue.extend(held);
+    let keys: HashSet<String> = queue.iter().map(Candidate::key).collect();
+    st.tries.retain(|k, _| keys.contains(k));
     write_queue(&work, &queue)?;
-    // 3. Rows built and merged; settled patches asked to be sealed.
-    let applied = cb::apply(
+    // 3. Rows built and merged (an error costs this pass's building only);
+    // the settled patches this service wrote asked to be sealed.
+    match cb::apply(
         dir,
         &mut calls,
         &mut arch,
@@ -925,18 +1063,38 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
         &mut notes,
         None,
         false,
-        Request::Settled(cfg.settle_ms),
-    )?;
-    arch.tidy(&applied.patched);
-    // Transactions never built (no template, archive never published).
-    let old: Vec<Value> = cb::found_entries(&journal)
-        .into_iter()
-        .filter(|(sig, t)| applied.pending.contains(sig) && now - t * 1000 > APPLY_GIVE_UP_MS)
-        .map(|(sig, _)| json!({"applied": sig, "gaveUp": "not built"}))
-        .collect();
-    st.given_up += old.len() as u64;
-    journal.write(&old)?;
-    summary["apply"] = applied.summary;
+        Request::Never,
+    ) {
+        Ok(applied) => {
+            arch.tidy(&applied.patched);
+            st.patched_hours.extend(applied.patched.iter().copied());
+            // Transactions never built (no template, archive never published).
+            let old: Vec<Value> = cb::found_entries(&journal)
+                .into_iter()
+                .filter(|(sig, t)| {
+                    applied.pending.contains(sig) && now - t * 1000 > APPLY_GIVE_UP_MS
+                })
+                .map(|(sig, _)| json!({"applied": sig, "gaveUp": "not built"}))
+                .collect();
+            st.given_up += old.len() as u64;
+            journal.write(&old)?;
+            summary["apply"] = applied.summary;
+        }
+        Err(e) => {
+            arch.tidy(&BTreeSet::new());
+            eprintln!("{}", json!({"chain_repair_apply_error": format!("{e:#}")}));
+            notes.push(json!({"error": format!("apply: {e:#}")}));
+            summary["apply"] = json!({"error": format!("{e:#}")});
+        }
+    }
+    let (asked, handled) = cb::request_patches(dir, cfg.settle_ms, Some(&st.patched_hours))?;
+    for h in handled {
+        st.patched_hours.remove(&h);
+    }
+    // A patch refused for a week (unreadable) is no longer waited for.
+    st.patched_hours
+        .retain(|h| now - h * HOUR_MS < CACHE_KEEP_MS);
+    summary["reseal_requested"] = asked.into();
     let used = (calls.requests() - start_requests) as f64;
     st.tokens -= used;
     summary["rpc"] = calls.stats();
@@ -961,6 +1119,12 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
         "queued_before": queued, "queued": queue.len(), "pools_kept": seeds.len(),
         "requests_this_pass": used, "request_tokens_left": st.tokens,
         "requests_per_hour": cfg.requests_per_hour, "given_up_total": st.given_up, "dropped_queue_full_total": st.dropped_queue_full,
+        "missed_dropped_cap_total": st.missed_dropped_cap,
+        "missed_spans_skipped_cap_total": st.missed_spans_skipped_cap,
+        "missed_spans_skipped_budget_total": st.missed_spans_skipped_budget,
+        "hours_passed_total": st.hours_passed,
+        "hour_errors": st.hour_errors.iter().map(|(h, n)| (hour_name(h * HOUR_MS), *n)).collect::<BTreeMap<_, _>>(),
+        "candidates_retrying": st.tries.len(), "patches_to_request": st.patched_hours.len(),
         "pass": summary, "last_hours": st.hours.iter().rev().take(24).collect::<BTreeMap<_, _>>()});
     write_atomic(
         &work.join("status.json"),
@@ -1383,6 +1547,118 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join(WORK_DIR).join("status.json"))?)?;
         assert_eq!(s["enabled"], false);
         assert!(!dir.path().join("live/repair_requests").exists());
+        Ok(())
+    }
+
+    /// An hour that cannot be read is tried again by the next passes, then
+    /// passed (noted in the status): it never stalls the hours after it.
+    #[test]
+    fn an_hour_that_cannot_be_read_is_passed_after_its_failures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let h = hour_id("2026-11-21-14")?;
+        store_hour(d, h, &archive_rows())?;
+        let files = Store::open(d)?.hour_files(h)?.unwrap();
+        let blocks = d
+            .join("hours")
+            .join(&files.name)
+            .join(&files.row.blocks_file);
+        fs::write(&blocks, b"")?;
+        let work = d.join(WORK_DIR);
+        fs::create_dir_all(&work)?;
+        fs::write(
+            work.join("state.json"),
+            serde_json::to_vec(&json!({"next_hour": h}))?,
+        )?;
+        let now = (h + 1) * HOUR_MS + ORDER_WAIT_MS + 1;
+        for n in 1..MAX_HOUR_ERRORS {
+            let s = pass(d, &config(0), now + i64::from(n))?;
+            assert_eq!(s["next_hour"], "2026-11-21-14");
+            assert_eq!(s["hour_errors"]["2026-11-21-14"], n, "{s}");
+        }
+        let s = pass(d, &config(0), now + 100)?;
+        assert_eq!(s["next_hour"], "2026-11-21-15");
+        assert_eq!(s["hours_passed_total"], 1);
+        assert!(
+            s["last_hours"]["2026-11-21-14"]["passed"].is_string(),
+            "{s}"
+        );
+        assert_eq!(s["hour_errors"], json!({}));
+        Ok(())
+    }
+
+    /// A candidate that fails is searched again, spaced out, and given up
+    /// only after its attempts and 6 hours.
+    #[test]
+    fn a_failing_candidate_is_given_up_after_attempts_and_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let h = hour_id("2026-11-21-14")?;
+        store_hour(d, h, &archive_rows())?;
+        let work = d.join(WORK_DIR);
+        fs::create_dir_all(&work)?;
+        fs::write(
+            work.join("state.json"),
+            serde_json::to_vec(&json!({"next_hour": h + 1}))?,
+        )?;
+        // No recorded answer for this pool: each search fails.
+        let c = Candidate::Break {
+            hour: h,
+            mint: "m".into(),
+            pool: "UnknownPoo1".into(),
+            prev_slot: 1,
+            next_slot: 9,
+            prev_sig: "a".into(),
+            next_sig: "b".into(),
+            prev_ms: None,
+            reserve_diff: None,
+        };
+        write_queue(&work, std::slice::from_ref(&c))?;
+        let t0 = (h + 2) * HOUR_MS;
+        let mut searched = 0;
+        for at in [0, 60_000, 11 * 60_000, 32 * 60_000, 80 * 60_000] {
+            let s = pass(d, &config(0), t0 + at)?;
+            searched += s["pass"]["search"]["searched"].as_u64().unwrap();
+            assert_eq!(s["queued"], 1, "{s}");
+            assert_eq!(s["given_up_total"], 0);
+        }
+        // Held back between its tries (the second pass came too soon).
+        assert_eq!(searched, 4);
+        let s = pass(d, &config(0), t0 + 6 * HOUR_MS + 1)?;
+        assert_eq!(
+            (s["queued"].as_u64(), s["given_up_total"].as_u64()),
+            (Some(0), Some(1)),
+            "{s}"
+        );
+        Ok(())
+    }
+
+    /// A patch the service did not write (a manual `chain-backfill
+    /// --no-request`) is never asked to be sealed by it.
+    #[test]
+    fn only_the_services_own_patches_are_asked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let h = hour_id("2026-11-21-14")?;
+        store_hour(d, h, &archive_rows())?;
+        let mut row = archive_rows()[0].clone();
+        row[cb::REPAIRED_FROM] = cb::REPAIRED_CHAIN.into();
+        let p = cb::patch_path(d, "2026-11-21-14");
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, format!("{row}\n"))?;
+        File::options()
+            .write(true)
+            .open(&p)?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 3600))?;
+        let work = d.join(WORK_DIR);
+        fs::create_dir_all(&work)?;
+        fs::write(
+            work.join("state.json"),
+            serde_json::to_vec(&json!({"next_hour": h + 1}))?,
+        )?;
+        let s = pass(d, &config(0), (h + 2) * HOUR_MS)?;
+        assert_eq!(s["pass"]["reseal_requested"], 0);
+        assert!(!d.join("live/repair_requests").exists());
         Ok(())
     }
 }
