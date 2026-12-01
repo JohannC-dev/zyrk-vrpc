@@ -40,6 +40,16 @@ ou `503 history_preparing` avec `retryAfterSeconds: 1` quand seule la toute
 dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
 (par exemple pour un `until_ms` dans le futur).
 
+`with_checks=true` (historique d'un token, achats d'un wallet, recherche par
+volume, cumul depuis création) ajoute `coverage.checks` : ruptures de la
+chaîne des réserves (`reserveBreaks`, trades probablement perdus par le
+fournisseur), ruptures expliquées (`directionFlips`), lignes réparées depuis
+la chaîne (`repairedFromChain`), lignes non finalisées (`notFinalizedRows`,
+`droppedSlots`), pools non vérifiables (`unverifiedPools`, `unverified`) et
+`verified` (avec `reasons`). Pour un token, seuls ses pools comptent. Sans ce
+paramètre, la réponse est identique à avant. Définitions :
+[FUNCTIONS.md](FUNCTIONS.md#vérifications-de-complétude-coveragechecks).
+
 ## Historique d'un token
 
 `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order`
@@ -164,7 +174,11 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 7 derniers jours, 31 jours au plus ; `limit` 1 à 1000, défaut 100), triés par
 `(slot, timeMs, kind)`.
 
-* Réponse : `{mint, decimals, items, truncated, complete, corruptHours, window, transfersCoverage, burnsCoverage}`.
+* Réponse : `{mint, decimals, items, truncated, complete, gaps, corruptHours, window, transfersCoverage, burnsCoverage}`.
+* `complete` est faux s'il y a un trou de collecte dans la fenêtre (`gaps`,
+  comme `coverage.gaps`), une heure non couverte, ou une heure ouverte
+  indexée seulement avant la fin de la fenêtre. Une heure non scellée ne
+  compte comme couverte que si c'est une heure ouverte indexée.
 * Chaque item porte `kind`, `mint`, `from`, `to` (`null` pour un burn),
   `amount`, `amountRaw`, `decimals`, `slot`, `timeMs` (plus `signer`/`signature`
   pour un transfert et `txIndex` pour un burn).
