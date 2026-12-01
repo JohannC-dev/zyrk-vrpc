@@ -3690,6 +3690,40 @@ mod tests {
         Ok(())
     }
 
+    /// Not a test: seals a real archive hour into a new store, as the
+    /// collector's archive import does (measures, `coverage.checks`
+    /// validation). `REAL_ARCHIVE=<file.jsonl.zst> REAL_STORE=<new dir>
+    /// cargo test --release --bin history2 seal_real_archive -- --ignored`.
+    #[test]
+    #[ignore]
+    fn seal_real_archive() -> Result<()> {
+        let (Ok(src), Ok(out)) = (std::env::var("REAL_ARCHIVE"), std::env::var("REAL_STORE"))
+        else {
+            return Ok(());
+        };
+        let src = Path::new(&src);
+        let d = Path::new(&out);
+        let base = src.file_name().unwrap().to_string_lossy();
+        let name = base.split('.').next().unwrap().to_owned();
+        let hour = hour_id(&name)?;
+        let (p, s) = cache_paths(d, &name);
+        fs::create_dir_all(p.parent().unwrap())?;
+        std::os::unix::fs::symlink(src.canonicalize()?, &p)?;
+        let mut h = Sha256::new();
+        std::io::copy(&mut File::open(src)?, &mut h)?;
+        fs::write(&s, format!("{:x}", h.finalize()))?;
+        let size = fs::metadata(src)?.len();
+        let mut o = opts();
+        o.block_rows = 2048;
+        o.level = 9;
+        let (_, dict, _) = open_rw(d)?;
+        let r = fetch_archive_hour(d, d, hour, "local", size, &o, &dict)?;
+        let (db, _, mut persisted) = open_rw(d)?;
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        eprintln!("sealed {name}: {} rows", r.rows);
+        Ok(())
+    }
+
     /// An archive import with a patch: archive rows, then the patch rows
     /// numbered after the archive's last line, the marker kept in the
     /// stored rows, the cached copy used (no download) and consumed. A bad
