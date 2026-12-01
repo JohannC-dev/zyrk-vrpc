@@ -181,6 +181,49 @@ services:
     stop_grace_period: 15s
     restart: unless-stopped
 
+  # Réparation automatique des trades manquants (history2 chain-repair,
+  # docs/ORDER.md) : chaque heure scellée (après son order.t2) est lue une
+  # fois ; les ruptures de chaîne de réserve, slots NOT_FINALIZED et blocs
+  # jamais envoyés deviennent des candidats, cherchés sur RPC dans un budget
+  # de requêtes par heure, puis ajoutés au patch de l'heure (live/relanded),
+  # rescellée par thp2-live une fois le patch stable. Désactivé tant que
+  # TOKEN_HISTORY_CHAIN_REPAIR n'est pas « on » (le service attend alors sans
+  # rien faire). Magasin en lecture seule ; thp2/live (patchs, demandes de
+  # rescellement, travail dans live/chain-repair, copies d'archives) et
+  # thp2/index en écriture. Même utilisateur que thp2-live (uid de l'image).
+  thp2-repair:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "15", "history2", "chain-repair", "/data/thp2", "--loop", "300"]
+    environment:
+      TOKEN_HISTORY_CHAIN_REPAIR: ${TOKEN_HISTORY_CHAIN_REPAIR:-off}
+      CHAIN_RPC_URLS: ${CHAIN_RPC_URLS:-}
+      ORDER_RPC_URLS: ${ORDER_RPC_URLS:-}
+      TOKEN_HISTORY_CHAIN_REPAIR_RPH: ${TOKEN_HISTORY_CHAIN_REPAIR_RPH:-1200}
+      TOKEN_HISTORY_CHAIN_REPAIR_SETTLE_MIN: ${TOKEN_HISTORY_CHAIN_REPAIR_SETTLE_MIN:-120}
+      TOKEN_HISTORY_CHAIN_REPAIR_POOL_HOURS: ${TOKEN_HISTORY_CHAIN_REPAIR_POOL_HOURS:-72}
+      TOKEN_HISTORY_CHAIN_REPAIR_CACHE_GB: ${TOKEN_HISTORY_CHAIN_REPAIR_CACHE_GB:-3}
+    depends_on: [thp2-live]
+    volumes:
+      - type: volume
+        source: thp2-data
+        target: /data
+        read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/live
+        volume:
+          subpath: thp2/live
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/index
+        volume:
+          subpath: thp2/index
+    read_only: true
+    mem_limit: 1g
+    cpus: 0.5
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   token-api:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]

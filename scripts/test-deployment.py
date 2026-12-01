@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-burns', 'thp2-derived', 'thp2-live', 'thp2-order', 'thp2-quotes', 'thp2-snapshots', 'token-api']
+assert sorted(services) == ['thp2-burns', 'thp2-derived', 'thp2-live', 'thp2-order', 'thp2-quotes', 'thp2-repair', 'thp2-snapshots', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -64,6 +64,16 @@ assert snaps_mount['source'] == 'thp2-data' and snaps_mount['target'] == '/data'
 assert snaps_rw['target'] == '/data/thp2/derived' and snaps_rw['volume']['subpath'] == 'thp2/derived'
 assert not snaps_rw.get('read_only') and snaps['read_only'] and 'thp2-live' in snaps['depends_on']
 assert snaps['mem_limit'] and snaps['cpus'] and 'healthcheck' not in snaps
+# Réparation automatique : le magasin en lecture seule, thp2/live (patchs,
+# demandes) en écriture ; éteinte par défaut.
+repair = services['thp2-repair']
+assert repair['command'] == ['nice', '-n', '15', 'history2', 'chain-repair', '/data/thp2', '--loop', '300']
+repair_mount, repair_rw, repair_index = repair['volumes']
+assert repair_mount['target'] == '/data' and repair_mount.get('read_only')
+assert repair_rw['target'] == '/data/thp2/live' and repair_rw['volume']['subpath'] == 'thp2/live'
+assert not repair_rw.get('read_only') and repair['read_only'] and 'thp2-live' in repair['depends_on']
+assert repair['environment']['TOKEN_HISTORY_CHAIN_REPAIR'] == 'off'
+assert repair['mem_limit'] and repair['cpus'] and 'healthcheck' not in repair
 # Cotations SOL : le magasin en lecture seule, seul thp2/quotes en écriture.
 quotes = services['thp2-quotes']
 assert quotes['command'] == ['nice', '-n', '10', 'thp2-quotes', '/data/thp2']

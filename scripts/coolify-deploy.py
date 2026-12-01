@@ -15,6 +15,7 @@ import urllib.request
 SERVICES = {
     'RUST_SHA': ('rust', {'thp2-live': False, 'thp2-order': False, 'thp2-derived': False,
                           'thp2-snapshots': False, 'thp2-quotes': False, 'thp2-burns': False,
+                          'thp2-repair': False,
                           'token-api': True}),
     'FUNRUN_SHA': ('funrun', {'funrun': True}),
 }

@@ -944,7 +944,7 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
     if journal.bytes() > JOURNAL_COMPACT_BYTES {
         journal.compact(&queue.iter().map(Candidate::key).collect())?;
     }
-    tidy_work(&work, now)?;
+    tidy_work(&work)?;
     cb::append_lines(
         &work.join("notes.jsonl"),
         &notes
@@ -971,8 +971,7 @@ pub(super) fn pass(dir: &Path, cfg: &Config, now: i64) -> Result<Value> {
 
 /// Cached transactions and block lists older than [`CACHE_KEEP_MS`], and
 /// the RPC log past [`RPC_LOG_MAX_BYTES`] (a cache: answers are asked again).
-fn tidy_work(work: &Path, now: i64) -> Result<()> {
-    let _ = now;
+fn tidy_work(work: &Path) -> Result<()> {
     for kind in ["tx", "blocks"] {
         let Ok(rd) = fs::read_dir(work.join(kind)) else {
             continue;

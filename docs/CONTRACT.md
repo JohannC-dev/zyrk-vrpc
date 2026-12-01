@@ -163,7 +163,20 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
   partie antérieure au trou, lue quand elle était complète. Le client doit donc
   traiter `provisional` comme révisable et relire après `cursor_expired`.
-* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` ajoute à une
+* **Lignes du direct gardées au rescellement.** Quand une heure scellée
+  depuis le direct (WebSocket) est réimportée depuis l'archive du
+  fournisseur (réparation d'un trou, patch de la chaîne), les lignes que le
+  direct avait et que l'archive n'a pas sont gardées : elles suivent les
+  lignes de l'archive et du patch (`_archiveLine` après eux), avec
+  `"_repairedFrom": "live"` (aucun autre champ nouveau). Une ligne est « dans
+  l'archive » si l'archive a une ligne du même pool, bloc et signataire et de
+  même signature, ou, quand le magasin a perdu les signatures (après 2 h),
+  de même `txIndex`, même sorte d'action et des montants à 3 % près (les deux
+  règles de montants du fournisseur). Une ligne qu'un patch de la chaîne a
+  aussi n'est pas gardée deux fois. `source-report.json` compte
+  `live_rows_kept`. Le journal scellé d'une heure qui attend une réparation de
+  trou est gardé jusqu'à elle (3 jours au plus) au lieu de 2 h.
+* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` (ou, heure par heure, `chain-repair`) ajoute à une
   heure scellée des trades que PumpAPI n'a jamais envoyés (transactions
   ré-atterries après un slot sauté, premier trade des mints froids au
   redémarrage du 21 novembre ~14:44:57 UTC), au format exact des lignes
