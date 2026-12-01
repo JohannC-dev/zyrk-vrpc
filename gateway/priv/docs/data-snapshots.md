@@ -36,7 +36,9 @@ with the sequence time of `ctx.compute`: the largest `timeMs` so far).
   PumpSwap transitions. Positions (`holders`, `top1Raw`, `top10Raw`,
   `top1Share`, `top10Share`) count every quote and include wallet-to-wallet
   SPL transfers and SPL / Token-2022 burns, while excluding pool addresses and
-  Meteora DBC / DAMM v2 custody authorities (`FhVo3…`, `HLnp…`).
+  Meteora DBC / DAMM v2 custody authorities (`FhVo3…`, `HLnp…`). A trade
+  through a router counts for its `trader` (the router's account), in every
+  hour: the router-to-wallet moves (`routerHop` transfers) are not applied.
 - **Coverage.** Snapshots are built sealed hour by sealed hour, in order,
   about an hour after the hour ends: the open hour is not covered (read
   `tokenTrades` for it). `coverage.snapshotsUntilMs` is the end of the last

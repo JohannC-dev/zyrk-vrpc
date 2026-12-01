@@ -1114,14 +1114,51 @@ fn router_trades_name_the_owner_and_their_hops_are_transfers() -> Result<()> {
         &[t(5, None), t(5, Some("routerHop")), t(6, Some("routerHop"))],
     )?;
     let open = token_history::serve::open::OpenHours::new();
+    let slots = |v: &Value| -> Vec<(u64, Value)> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["slot"].as_u64().unwrap(), i["derivedFrom"].clone()))
+            .collect()
+    };
+    // Default: no hop (the answer an existing caller had).
     let all = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
-    let got: Vec<(u64, Value)> = all["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| (i["slot"].as_u64().unwrap(), i["derivedFrom"].clone()))
-        .collect();
-    assert_eq!(got, [(5, Value::Null), (6, json!("routerHop"))], "{all}");
+    assert_eq!(slots(&all), [(5, Value::Null)], "{all}");
+    // A hop is not counted in `limit` when not asked.
+    let one = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&limit=1")),
+    )?;
+    assert_eq!(
+        (slots(&one).len(), &one["truncated"]),
+        (1, &json!(false)),
+        "{one}"
+    );
+    // Opt-in.
+    let all = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&with_router_hops=true")),
+    )?;
+    assert_eq!(
+        slots(&all),
+        [(5, Value::Null), (6, json!("routerHop"))],
+        "{all}"
+    );
+    let bad = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&with_router_hops=yes")),
+    );
+    assert!(bad.is_err());
     Ok(())
 }
 

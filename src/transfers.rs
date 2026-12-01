@@ -99,25 +99,33 @@ impl TransferRow {
 }
 
 /// Drops the router hops ([`crate::router_hops`]) the provider already
-/// reported as a transfer (same signature, mint, from and to: whatever its
-/// amount, the move is known; measured on 2026-11-24 05h: 192 of 1 990
-/// hops, 7 of them with another amount), and a hop given twice. Order
-/// kept.
+/// reported as a transfer (same signature, slot, mint, from and to: whatever
+/// its amount, the move is known; measured on 2026-11-24 05h: 192 of 1 990
+/// hops, 7 of them with another amount), and a hop given twice. The slot
+/// keeps apart the two landings of a relanded transaction (same
+/// signature). Order kept.
 pub fn drop_duplicate_hops(rows: &mut Vec<TransferRow>) {
     if !rows.iter().any(|r| r.kind.is_some()) {
         return;
     }
-    let key = |r: &TransferRow| {
+    fn key(r: &TransferRow) -> (Option<&str>, u64, &str, &str, &str) {
         (
-            r.signature.clone(),
-            r.mint.clone(),
-            r.from.clone(),
-            r.to.clone(),
+            r.signature.as_deref(),
+            r.slot,
+            r.mint.as_str(),
+            r.from.as_str(),
+            r.to.as_str(),
         )
-    };
+    }
     let mut seen: std::collections::HashSet<_> =
         rows.iter().filter(|r| r.kind.is_none()).map(key).collect();
-    rows.retain(|r| r.kind.is_none() || seen.insert(key(r)));
+    let keep: Vec<bool> = rows
+        .iter()
+        .map(|r| r.kind.is_none() || seen.insert(key(r)))
+        .collect();
+    drop(seen);
+    let mut k = keep.into_iter();
+    rows.retain(|_| k.next().unwrap_or(true));
 }
 
 /// One finalized SPL Token / Token-2022 `Burn` or `BurnChecked` instruction from SQD Portal.
@@ -911,6 +919,17 @@ mod tests {
         assert_eq!(
             (got[1].amount.as_str(), got[1].kind.as_deref()),
             ("7", Some("routerHop"))
+        );
+        // A relanded transaction (same signature, another slot): its hop
+        // stays.
+        let mut rows = vec![tr("M", 1, "5"), hop(1, "5"), hop(1, "5")];
+        rows[2].slot = 3;
+        drop_duplicate_hops(&mut rows);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.slot, r.kind.is_some()))
+                .collect::<Vec<_>>(),
+            [(1, false), (3, true)]
         );
         // An old reader's row (no `kind`) still reads.
         let old: TransferRow = serde_json::from_str(

@@ -2389,6 +2389,19 @@ pub fn token_transfers(
         }
         None => 100,
     };
+    // Router hops (`crate::router_hops`) only when asked: not transfer
+    // instructions, so the default answer stays the provider's transfers.
+    let with_hops = match p.get("with_router_hops").map(String::as_str) {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => {
+            return Err(api_err(
+                400,
+                "invalid_parameter",
+                json!({"parameter": "with_router_hops"}),
+            ));
+        }
+    };
     let start = Instant::now();
     let h_start = since.div_euclid(crate::quotes::HOUR_MS);
     let h_end = (until - 1).div_euclid(crate::quotes::HOUR_MS);
@@ -2401,9 +2414,10 @@ pub fn token_transfers(
         for h in (h_start..=h_end).filter(|h| !s.hours.contains_key(h)) {
             check_work(start, 0)?;
             if live_path(h).exists()
-                && !crate::transfers::read_live_transfers(dir, h, Some(mint))
+                && crate::transfers::read_live_transfers(dir, h, Some(mint))
                     .unwrap_or_default()
-                    .is_empty()
+                    .iter()
+                    .any(|t| with_hops || t.kind.is_none())
             {
                 live = true;
                 break;
@@ -2492,9 +2506,14 @@ pub fn token_transfers(
             }
         };
         // A live journal holds the hops the provider also sent as transfers
-        // (`transfers.t2` has them dropped already).
+        // (`transfers.t2` has them dropped already). Without
+        // `with_router_hops`, no hop (nor counted in `limit`).
         let mut trs = trs;
-        crate::transfers::drop_duplicate_hops(&mut trs);
+        if with_hops {
+            crate::transfers::drop_duplicate_hops(&mut trs);
+        } else {
+            trs.retain(|t| t.kind.is_none());
+        }
         for t in trs {
             if t.time_ms < since || t.time_ms >= until {
                 continue;

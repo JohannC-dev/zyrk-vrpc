@@ -339,11 +339,19 @@ impl Sidecars for DirSidecars {
             self.open.insert(hour, (t, b, n));
         }
         let (t, b, _) = &self.open[&hour];
-        Ok((
-            t.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?,
-            b.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?,
-        ))
+        let mut tr: Vec<TransferRow> = t.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?;
+        tr.retain(is_spl_transfer);
+        Ok((tr, b.as_ref().map_or(Ok(Vec::new()), |f| f.rows(mint))?))
     }
+}
+
+/// Whether a transfers row is an SPL transfer the provider reported. Router
+/// hops (`kind` = `routerHop`, `token_history::router_hops`) are never
+/// applied: hours written before them have none, and a position must not
+/// depend on the hour's write date (holders stay "net bought minus sold per
+/// `trader`, plus SPL transfers" for every hour).
+fn is_spl_transfer(t: &TransferRow) -> bool {
+    t.kind.is_none()
 }
 
 /// The balance changes of one token's transfers and burns of file hour
@@ -358,7 +366,7 @@ fn deltas_of(
     wallets: &mut Interner,
     out: &mut Vec<Delta>,
 ) {
-    for t in transfers {
+    for t in transfers.iter().filter(|t| is_spl_transfer(t)) {
         let Some(raw) = token_history::serve::ops::raw_units(
             &serde_json::Value::String(t.amount.clone()),
             decimals,
@@ -837,7 +845,7 @@ impl Tracker {
         // one), of tokens tracked or woken now.
         let mut by_mint: std::collections::BTreeMap<&str, (Vec<&TransferRow>, Vec<&BurnRow>)> =
             Default::default();
-        for t in transfers {
+        for t in transfers.iter().filter(|t| is_spl_transfer(t)) {
             by_mint.entry(t.mint.as_str()).or_default().0.push(t);
         }
         for b in burns {
@@ -1606,6 +1614,19 @@ mod tests {
             signature: None,
             kind: None,
         }
+    }
+
+    /// A router hop (`kind` set) moves no position, in any hour.
+    #[test]
+    fn router_hops_move_no_position() {
+        let mut hop = transfer(9, 5, "router", "signer", "5");
+        hop.kind = Some("routerHop".into());
+        let plain = transfer(9, 5, "a", "b", "5");
+        let mut wallets = Interner::default();
+        let mut out = Vec::new();
+        deltas_of(H0, 6, &[&hop, &plain], &[], &mut wallets, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(wallets.list.len(), 2);
     }
 
     fn burn(slot: u64, time: i64, owner: &str, raw: u64) -> BurnRow {

@@ -33,8 +33,10 @@
 //!   neither a trader of the row, the pool (`poolId`) nor a protocol
 //!   authority ([`crate::transfers::EXCLUDED_HOLDER_AUTHORITIES`]), whose
 //!   change is within `tol(|d|)` of `d` (a buy: tokens received, a sell:
-//!   tokens given). Exactly one: the hop; none or several: skipped. An owner
-//!   claimed by two traders of the row: both skipped;
+//!   tokens given). Exactly one, and it is the row's `txSigner`: the hop;
+//!   none, several or another owner (a vault of another pool or DEX of the
+//!   same transaction): skipped. An owner claimed by two traders of the
+//!   row: both skipped;
 //! * the hop moves the owner's observed change (exact on chain): trader →
 //!   owner for a buy, owner → trader for a sell; the operations of that
 //!   trader get `recipient` (buy) or `source` (sell) = the owner.
@@ -181,6 +183,14 @@ pub fn find_map(row: &Map<String, Value>) -> Vec<Hop> {
         .and_then(|(n, s)| crate::serve::amounts::fee_bps(n, s))
         .unwrap_or(0);
     let pool = row.get("poolId").and_then(Value::as_str);
+    let Some(signer) = row
+        .get("txSigner")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return out;
+    };
+    let signer = Some(signer);
     let is_trader = |a: &str| traders.iter().any(|t| t.0 == a);
     for (t, buys, sells, idx, usable) in &traders {
         if !usable || (*buys > 0 && *sells > 0) || !listed(pre, post, t) {
@@ -218,7 +228,12 @@ pub fn find_map(row: &Map<String, Value>) -> Vec<Hop> {
             }
             found = Some((owner, c));
         }
-        if let (Some((owner, c)), false) = (found, several) {
+        // The real wallet is the signer (measured: always); another owner
+        // with the amount is a vault of another pool or DEX of the same
+        // transaction (a multi-row route), never named.
+        if let (Some((owner, c)), false) = (found, several)
+            && Some(owner) == signer
+        {
             out.push(Hop {
                 trader: (*t).to_owned(),
                 owner: owner.to_owned(),
@@ -440,6 +455,59 @@ mod tests {
         assert_eq!(r["breakdown"][0][RECIPIENT], SIGNER);
         assert_eq!(r["breakdown"][2][RECIPIENT], SIGNER);
         assert!(r["breakdown"][1].get(RECIPIENT).is_none());
+    }
+
+    /// An arbitrage: the router buys in pool A, the tokens go straight to
+    /// pool B's vault, and sells them there (two rows of one transaction).
+    /// Neither row names the other pool's vault.
+    #[test]
+    fn a_route_through_two_pools_names_no_vault() {
+        const POOL_B: &str = "PoolB11111111111111111111111111111111111111";
+        let pre = json!({ROUTER: {MINT: 0.0}, POOL: {MINT: 5000.0}, POOL_B: {MINT: 7000.0},
+            SIGNER: {"sol": 1.0}});
+        let post = json!({ROUTER: {MINT: 0.0}, POOL: {MINT: 4900.0}, POOL_B: {MINT: 7100.0},
+            SIGNER: {"sol": 1.1}});
+        let mut a = row(
+            "buy",
+            json!([{"action": "buy", "trader": ROUTER, "tokenAmount": 100, "quoteAmount": 0.1}]),
+            pre.clone(),
+            post.clone(),
+        );
+        let mut b = row(
+            "sell",
+            json!([{"action": "sell", "trader": ROUTER, "tokenAmount": 100, "quoteAmount": 0.2}]),
+            pre,
+            post,
+        );
+        b["poolId"] = POOL_B.into();
+        assert!(apply(&mut a).is_empty());
+        assert!(apply(&mut b).is_empty());
+        assert!(a["breakdown"][0].get(RECIPIENT).is_none());
+        assert!(b["breakdown"][0].get(SOURCE).is_none());
+    }
+
+    /// A single router buy whose tokens are forwarded to another DEX's vault
+    /// (not the signer): no field, no hop.
+    #[test]
+    fn a_buy_forwarded_to_another_dex_vault_names_nothing() {
+        const VAULT: &str = "DexVau1t111111111111111111111111111111111111";
+        let mut r = row(
+            "buy",
+            json!([{"action": "buy", "trader": ROUTER, "tokenAmount": 100, "quoteAmount": 0.1}]),
+            json!({ROUTER: {MINT: 0.0}, POOL: {MINT: 5000.0}, VAULT: {MINT: 1.0}, SIGNER: {"sol": 1.0}}),
+            json!({ROUTER: {MINT: 0.0}, POOL: {MINT: 4900.0}, VAULT: {MINT: 101.0}, SIGNER: {"sol": 0.9}}),
+        );
+        assert!(apply(&mut r).is_empty());
+        assert!(r["breakdown"][0].get(RECIPIENT).is_none());
+        // Without a signer: nothing either.
+        let mut r = row(
+            "buy",
+            json!([{"action": "buy", "trader": ROUTER, "tokenAmount": 100, "quoteAmount": 0.1}]),
+            json!({ROUTER: {MINT: 0.0}}),
+            json!({ROUTER: {MINT: 0.0}, SIGNER: {MINT: 100.0}}),
+        );
+        r.as_object_mut().unwrap().remove("txSigner");
+        assert!(apply(&mut r).is_empty());
     }
 
     #[test]

@@ -449,8 +449,10 @@ export interface HourBatch {
    * (the `trader` is the router's account), the wallet that really
    * received the tokens (a buy) or gave them (a sell), as an index in
    * `addresses`; `-1` when it is the trader or unknown (hours sealed
-   * before it, rows without the provider's balances). A position by wallet
-   * counts the trade for `tokenOwner` when it is `>= 0`.
+   * before it, rows without the provider's balances). Wallet reads
+   * (`walletTrades`) index by `trader`, not by this column; a program that
+   * keeps positions by wallet may credit the trade to `tokenOwner` when it
+   * is `>= 0` (to `trader` otherwise).
    */
   readonly tokenOwner?: Int32Array;
 }

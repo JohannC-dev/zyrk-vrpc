@@ -341,7 +341,9 @@ transaction que le fournisseur envoie avec chaque ligne. Règles : le solde du
 `trader` dans le token n'a pas bougé du montant du trade, et **un seul** autre
 wallet (ni un autre trader de la ligne, ni le pool, ni une autorité de
 protocole) a reçu (achat) ou donné (vente) ce montant, à 2 unités brutes près
-plus les frais du pool. Sinon `-1` : soldes absents, plusieurs candidats, ou
+plus les frais du pool, et ce wallet est le signataire de la transaction. Sinon
+`-1` (aussi quand le seul candidat est un autre compte, par exemple le vault
+d'un autre pool ou d'un autre DEX) : soldes absents, plusieurs candidats, ou
 transaction dont les trades sont sur plusieurs lignes (arbitrages, routes
 multi-pools), que la règle ne tranche pas. Mesuré sur deux heures réelles
 (2026-11-21 14h, 2026-11-24 05h) : 0,24–0,32 % des lignes de trade, toujours
@@ -349,8 +351,12 @@ vers le signataire, routeur `proVF4pM…` dans 80 % des cas.
 
 Seules les heures écrites depuis ce changement ont la colonne (ou une heure
 reconstruite depuis l'archive du fournisseur, qui garde les soldes) ; avant,
-`-1`. Une position par wallet compte le trade pour `tokenOwner` quand il vaut
-`>= 0`, pour `trader` sinon.
+`-1`.
+
+Les lectures par wallet (`walletTrades`, listes par wallet) indexent par
+`trader` et ne voient pas `tokenOwner`. Conseil : un programme qui tient une
+position par wallet peut, s'il le veut, attribuer le trade à `tokenOwner`
+quand il vaut `>= 0` (à `trader` sinon) ; rien ne le fait pour lui.
 
 ### Couverture et rétention
 

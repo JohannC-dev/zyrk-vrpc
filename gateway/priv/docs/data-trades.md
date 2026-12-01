@@ -58,9 +58,12 @@ incomplete hour fails with `partial_coverage`.
   provider reports it), the wallet that really received (buy) or gave
   (sell) the tokens, as an index into `addresses`; `-1` otherwise. Derived
   from the transaction's balances: the trader's balance did not move by the
-  trade's amount and exactly one other wallet (not the pool) did. A
-  position by wallet counts the trade for `tokenOwner` when it is `>= 0`.
-  Hours written before this change: `-1`. Not a fast column.
+  trade's amount and exactly one other wallet (not the pool) did, and that
+  wallet is the transaction's signer. Hours written before this change:
+  `-1`. Not a fast column. Wallet reads (`walletTrades`) index by `trader`
+  and ignore this column; a program that keeps positions by wallet may
+  credit the trade to `tokenOwner` when it is `>= 0` (to `trader`
+  otherwise), nothing does it for you.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
 - One amount rule everywhere: `quoteRaw`/`quoteAmount` (and `usdValue`) is
