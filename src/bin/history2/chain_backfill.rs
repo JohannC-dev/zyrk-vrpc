@@ -5,7 +5,8 @@
 //! * **relanded**: after a skipped slot `S`, PumpAPI published the rows of
 //!   the skipped fork (they stay, flagged `NOT_FINALIZED` in `order.t2`),
 //!   then never sent their transactions when they landed again in a later
-//!   real slot (`S+1 ..` about `S+300`). `getTransaction` of a phantom
+//!   real slot (`S+1 ..` about `S+300`; on a fork whose abandoned block was
+//!   built on an earlier parent, an earlier slot). `getTransaction` of a phantom
 //!   row's signature gives the slot where it landed for good (none: it
 //!   expired).
 //! * **break**: the provider restart of 2026-11-21 ~14:44:57 UTC swallowed
@@ -68,8 +69,8 @@ pub(super) const REQUEST_TAG: &str = "chain:";
 /// First provider row with `txIndex` (2026-11-25 18:43:49 UTC).
 const TXINDEX_SINCE_MS: i64 = 1_795_632_229_000;
 const WSOL: &str = "So11111111111111111111111111111111111111112";
-/// Most slots a transaction may land after the skipped slot it was first
-/// seen in (a blockhash lives 150 blocks, ~300 slots with skips): a later
+/// Most slots a transaction may land from the skipped slot it was first
+/// seen in (after it, or before it on a fork) (a blockhash lives 150 blocks, ~300 slots with skips): a later
 /// one is another transaction's story and is reported, not added.
 const MAX_RELAND_SLOTS: u64 = 1_000;
 /// Fields of the raw provider line that a chain row never carries (the
@@ -1798,7 +1799,11 @@ fn collect_relanded(
             continue;
         };
         let slot = tx["slot"].as_u64().context("slot")?;
-        if slot <= skipped_slot || slot > skipped_slot + MAX_RELAND_SLOTS {
+        // Usually later than the skipped slot; on a fork the abandoned block
+        // can be the later one (built on an earlier parent), and the
+        // transaction landed below it. Rows the provider sent at the landing
+        // block are left out when the rows are built (`Evidence::sent`).
+        if slot == skipped_slot || slot.abs_diff(skipped_slot) > MAX_RELAND_SLOTS {
             out.notes.push(json!({"signature": sig, "slot": slot,
                 "skipped": "landed outside the re-landing window"}));
             continue;
@@ -3644,6 +3649,47 @@ mod tests {
         Ok(())
     }
 
+    /// The landing slot may be before the skipped one (a fork whose
+    /// abandoned block was built on an earlier parent), within the window;
+    /// the skipped slot itself (the row was final) or too far is refused.
+    #[test]
+    fn relanded_window_takes_an_earlier_landing_slot() -> Result<()> {
+        let case = &cases()[0];
+        let sig = case["provider"]["signature"].as_str().unwrap().to_owned();
+        let slot = case["placed"]["slot"].as_u64().unwrap();
+        let hour = case["provider"]["timestamp"]
+            .as_i64()
+            .unwrap()
+            .div_euclid(HOUR_MS);
+        let dir = tempfile::tempdir()?;
+        for (skipped, found) in [
+            (slot - 3, true),
+            (slot + 3, true),
+            (slot, false),
+            (slot + MAX_RELAND_SLOTS + 1, false),
+        ] {
+            let mut phantom = case["provider"].clone();
+            phantom["block"] = skipped.into();
+            let mut t = Templates::open(dir.path());
+            let o = collect_relanded(
+                &mut calls(),
+                &mut t,
+                "k",
+                hour,
+                skipped,
+                std::slice::from_ref(&sig),
+                &[phantom],
+            )?;
+            assert_eq!(o.found.len(), usize::from(found), "skipped {skipped}");
+            if found {
+                assert_eq!(o.found[0].slot, slot);
+            } else {
+                assert!(serde_json::to_string(&o.notes)?.contains("re-landing window"));
+            }
+        }
+        Ok(())
+    }
+
     /// An archive import with a patch: archive rows, then the patch rows
     /// numbered after the archive's last line, the marker kept in the
     /// stored rows, the cached copy used (no download) and consumed. A bad
@@ -3716,13 +3762,12 @@ mod tests {
     }
 
     /// The provider sent a transaction twice, the phantom of a skipped slot
-    /// then the copy that landed later (same signature and pools): the
-    /// import keeps the copy only (`provider_phantoms_dropped`), in either
-    /// line order. One transaction over two pools at one block is kept
-    /// whole, under one `tx.id`; a phantom whose copy is not in the hour
-    /// (next hour) is kept, under its own `tx.id`.
+    /// and the copy that landed in another slot (same signature and pools):
+    /// the import keeps both (`order-hours` flags the phantom
+    /// `notFinalized`), each under its own `tx.id`, in either line order.
+    /// One transaction over two pools at one block shares one `tx.id`.
     #[test]
-    fn fetch_archive_hour_drops_the_provider_phantom_of_a_relanded_copy() -> Result<()> {
+    fn a_provider_phantom_and_its_relanded_copy_get_their_own_tx_ids() -> Result<()> {
         let case = &cases()[0];
         let base = case["provider"].clone();
         let hour = base["timestamp"].as_i64().unwrap().div_euclid(HOUR_MS);
@@ -3762,12 +3807,7 @@ mod tests {
         fs::write(&sh, format!("{:x}", Sha256::digest(&z)))?;
         let (db, dict, mut persisted) = open_rw(d)?;
         let r = fetch_archive_hour(d, d, hour, "no-download", z.len() as u64, &opts(), &dict)?;
-        assert_eq!(r.rows, 5);
-        let report: Value = serde_json::from_slice(&fs::read(
-            d.join("hours").join(&name).join("source-report.json"),
-        )?)?;
-        assert_eq!(report["provider_phantoms_dropped"], 2);
-        assert_eq!(report["chain_phantoms_dropped"], 0);
+        assert_eq!(r.rows, 7);
         append_hour(d, &db, &dict, &mut persisted, &r)?;
         let mut s = Store::open(d)?;
         let mut stored = Vec::new();
@@ -3795,7 +3835,15 @@ mod tests {
             v.sort();
             v
         };
-        assert_eq!(of(1), [(2, slot, 2), (4, slot, 2)]);
+        assert_eq!(
+            of(1),
+            [
+                (1, slot - 80, 1),
+                (2, slot, 2),
+                (3, slot - 80, 1),
+                (4, slot, 2)
+            ]
+        );
         assert_eq!(of(2), [(5, slot, 5), (6, slot, 5)]);
         assert_eq!(of(3), [(7, slot - 80, 7)]);
         Ok(())

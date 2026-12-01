@@ -181,12 +181,11 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   l'origine sont retirées par l'import qui lit le patch : une ligne de
   l'archive de même `(signature, poolId)` qu'une ligne du patch mais d'un
   autre `block` n'est pas scellée (`chain_phantoms_dropped` dans
-  `source-report.json`), indépendamment de `order.t2`. Sans patch aussi,
-  une ligne de l'archive dont la même heure a une autre ligne de même
-  `(signature, poolId)` à un `block` plus grand (fantôme d'un slot sauté
-  dont PumpAPI a aussi envoyé la copie ré-atterrie) n'est pas scellée
-  (`provider_phantoms_dropped`, reçu `projection: pumpapi-economic-v3`) ;
-  une copie dans l'heure suivante laisse le fantôme en place.
+  `source-report.json`), indépendamment de `order.t2`. Sans patch, quand
+  PumpAPI a envoyé à la fois le fantôme d'un slot sauté et la copie
+  ré-atterrie (même signature, autre slot), les deux lignes sont gardées,
+  chacune avec son `tx.id` ; le fantôme est marqué `notFinalized` par
+  `order-hours`.
   **`tx.id`** (`withTx`) regroupe par `(signature, slot)` et n'est stable
   que tant que l'heure n'est pas rescellée : un rescellement ou un nouveau
   calcul de `tx.t2` peut le changer. Un patch invalide est

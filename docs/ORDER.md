@@ -207,17 +207,19 @@ les autres lignes de son token dans l'heure.
 **Fantôme et copie tous deux envoyés par PumpAPI.** Parfois PumpAPI envoie
 quand même la copie ré-atterrie (exemple : 2026-11-18 17 h, mint
 `5BaYm2U9…pump`, slot sauté 471021833, copie au slot 471021913, 17 s plus
-tard). Chaque import d'archive (projection `pumpapi-economic-v3` dans le
-reçu de l'heure) écarte alors la ligne fantôme : une ligne de l'archive dont
-une autre ligne de la même heure a la même `(signature, poolId)` à un
-`block` **plus grand** n'est pas scellée (`provider_phantoms_dropped` dans
-`source-report.json`). Une transaction atterrit dans un seul slot : les
-lignes d'une transaction à plusieurs pools ou opérations ont toutes le même
-`block` et ne sont jamais touchées. Une copie dans l'heure suivante ne se
-voit pas depuis l'heure du fantôme : le fantôme reste (`notFinalized` une
-fois ordonné). Dans tous les cas `tx.id` regroupe par `(signature, slot)`,
-donc la copie a son propre `tx.id`, jamais celui du fantôme. Les heures déjà
-scellées changent à leur prochain rescellement (aucun rescellement forcé).
+tard). Les deux lignes sont gardées telles que PumpAPI les a envoyées : le
+scellement ne choisit pas entre elles (sur un fork, le bloc abandonné peut
+être le plus tardif, construit sur un parent plus ancien : « le plus grand
+slot gagne » garderait parfois le fantôme). C'est `order-hours` qui tranche
+avec la chaîne finalisée : la ligne du slot sans bloc finalisé est marquée
+`NOT_FINALIZED`, la vraie est ordonnée normalement. `tx.id` regroupe par
+`(signature, slot)` : chacune a son propre `tx.id`, la vraie ne prend jamais
+celui du fantôme. Les heures déjà scellées gardent leur `tx.t2` jusqu'au
+prochain rescellement (ou `names-from-archives --force --hours <heures>`).
+`chain-backfill` accepte aussi une transaction ré-atterrie à un slot
+**antérieur** au slot sauté (même fork), dans la même fenêtre de 1 000
+slots ; une ligne que PumpAPI a envoyée au slot d'atterrissage n'est pas
+ajoutée deux fois.
 
 Validation (28 novembre, trades que PumpAPI a envoyés, reconstruits depuis la
 chaîne sur la ligne précédente du pool) : 288 lignes du 27 novembre 10 h et

@@ -143,9 +143,9 @@ pub const WINDOW: u64 = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GroupKey {
-    /// First 8 bytes of the signature (ed25519: uniformly random), and the
+    /// First 16 bytes of the signature (ed25519: uniformly random), and the
     /// row's slot (`u64::MAX` when it has none).
-    Sig(u64, u64),
+    Sig(u128, u64),
     Chain(u64, u32),
 }
 
@@ -177,7 +177,7 @@ impl Assigner {
         }
         let sig = k.signature.map(|s| {
             GroupKey::Sig(
-                u64::from_le_bytes(s[..8].try_into().unwrap()),
+                u128::from_le_bytes(s[..16].try_into().unwrap()),
                 k.slot.unwrap_or(u64::MAX),
             )
         });

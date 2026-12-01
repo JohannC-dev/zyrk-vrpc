@@ -662,13 +662,12 @@ signatures (2 h).
   l'un ni l'autre, `unknown`. Une ligne rejoint sa transaction dans les
   65 536 lignes qui suivent la première (le fournisseur les envoie
   ensemble). Le slot compte : après un slot sauté, PumpAPI peut envoyer une
-  transaction deux fois, la ligne fantôme du slot sauté (`notFinalized`)
-  puis la copie ré-atterrie à un slot suivant, même signature. Ce sont deux
-  `tx.id` : la vraie ligne garde le sien (avant décembre 2026 elle prenait
-  celui du fantôme, des secondes plus tôt). L'import d'archive écarte en
-  plus le fantôme quand sa copie est dans la même heure (voir
-  [ORDER.md](ORDER.md)) ; une copie dans l'heure suivante laisse le
-  fantôme dans son heure, avec son propre `tx.id`.
+  transaction deux fois, la ligne fantôme du slot sauté puis la copie
+  ré-atterrie à un autre slot, même signature. Les deux lignes sont gardées,
+  chacune avec son propre `tx.id` : la vraie ne prend plus celui du fantôme
+  (avant décembre 2026, des secondes plus tôt). Le fantôme est marqué
+  `notFinalized` (`order.flags`) une fois l'heure ordonnée : écartez-le d'un
+  backtest (voir [ORDER.md](ORDER.md)).
 - **Stabilité** : `tx.id` est stable tant que l'heure n'est pas rescellée.
   Un rescellement (réparation, patch `chain-backfill`, nouvel import de
   l'archive) ou un nouveau calcul de `tx.t2` peut le changer (lignes
