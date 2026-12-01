@@ -153,11 +153,13 @@ enum Item {
     Genesis,
     NoPrior,
     Unchecked,
-    /// A break on a single-operation row of an inverted pool: that link is
-    /// not verified (the provider's reserve follows the fee rule on most
-    /// rows only), no evidence of a missing trade.
+    /// A break (not a sign flip) on a single-operation row of an inverted
+    /// pool: that link is not verified (the provider's reserve follows the
+    /// fee rule on most rows only), no evidence of a missing trade. It
+    /// still pairs as a reorder ([`pair`]).
     Unverified {
-        flip: bool,
+        residual: i128,
+        tol: i128,
     },
 }
 
@@ -352,19 +354,7 @@ pub(crate) fn compute(
                 }
                 Link::First(_) => Item::Unchecked,
             };
-            // Inverted pools: a break on a single-operation row is that
-            // link unverified; on a multi-operation row (an older one, still
-            // judged), the pool is not checked.
-            let item = match item {
-                Item::Break { flip, .. } if row.iter().any(|e| e.inverted()) => {
-                    if row.len() == 1 {
-                        Item::Unverified { flip }
-                    } else {
-                        Item::Unchecked
-                    }
-                }
-                i => i,
-            };
+            let item = on_inverted(item, row);
             if !items.contains_key(&l.pool) {
                 order.push(l.pool);
             }
@@ -389,7 +379,7 @@ pub(crate) fn compute(
                 .filter(|x| {
                     matches!(
                         x.0,
-                        Item::Break { flip: false, .. } | Item::Unverified { flip: false }
+                        Item::Break { flip: false, .. } | Item::Unverified { .. }
                     )
                 })
                 .count();
@@ -398,12 +388,6 @@ pub(crate) fn compute(
                 .filter(|x| matches!(x.0, Item::Ok | Item::Break { .. } | Item::Unverified { .. }))
                 .count();
             let systematic = breaks >= SYSTEMATIC_BREAKS && breaks * SYSTEMATIC_SHARE > judged;
-            if !systematic {
-                counts.unverified_links += its
-                    .iter()
-                    .filter(|x| matches!(x.0, Item::Unverified { .. }))
-                    .count() as u64;
-            }
             match its
                 .iter()
                 .find(|x| matches!(x.0, Item::NoPrior | Item::Unchecked))
@@ -491,6 +475,26 @@ fn key_bytes(k: &Key) -> Vec<u8> {
     }
 }
 
+/// Inverted pools: a sign flip stays one; another break on a row of one
+/// trade operation (its events not counted) is that link unverified; on a
+/// row of several (an older one, still judged), the pool is not checked.
+fn on_inverted(item: Item, row: &[Tr]) -> Item {
+    match item {
+        Item::Break {
+            residual,
+            tol,
+            flip: false,
+        } if row.iter().any(|e| e.inverted()) => {
+            if row.iter().filter(|e| e.side != SIDE_EVENT).count() <= 1 {
+                Item::Unverified { residual, tol }
+            } else {
+                Item::Unchecked
+            }
+        }
+        i => i,
+    }
+}
+
 /// A pool's first row of the hour against its state before.
 fn judge_first(end: &PoolEnd, open: Option<&Open>) -> Item {
     let (Some(prev), Some(open)) = (end.reserve, open) else {
@@ -523,8 +527,9 @@ fn item_of(residual: i128, tol: i128, flip: bool, reserve: u64) -> Item {
 }
 
 /// Counts the breaks of a pool's items (reorder pairs first, then sign
-/// flips, the rest breaks); `trail_before`: the previous hour's last break
-/// of the pool. Returns the pool's trailing break, if any.
+/// flips, then unverified links, the rest breaks); `trail_before`: the
+/// previous hour's last break of the pool. Returns the pool's trailing
+/// break, if any.
 fn pair(
     its: &[(Item, u64, Option<u64>)],
     trail_before: Option<(i128, i128, u64)>,
@@ -533,7 +538,9 @@ fn pair(
     let cancel = |r1: i128, t1: i128, r2: i128, t2: i128| (r1 + r2).abs() <= t1 + t2;
     let mut used = vec![false; its.len()];
     let brk = |k: usize| match its[k].0 {
-        Item::Break { residual, tol, .. } => Some((residual, tol)),
+        Item::Break { residual, tol, .. } | Item::Unverified { residual, tol } => {
+            Some((residual, tol))
+        }
         _ => None,
     };
     // Across the hour: only the pool's first link of the hour, against the
@@ -564,18 +571,15 @@ fn pair(
         if used[k] {
             continue;
         }
-        if let Item::Break {
-            residual,
-            tol,
-            flip,
-        } = *it
-        {
-            if flip {
-                c.flips += 1;
-            } else {
+        match *it {
+            Item::Break { flip: true, .. } => c.flips += 1,
+            Item::Break { residual, tol, .. } => {
                 c.breaks += 1;
                 trail = before.map(|b| (residual, tol, b));
             }
+            // Not a break: no trail (an across pair takes one off `breaks`).
+            Item::Unverified { .. } => c.unverified_links += 1,
+            _ => {}
         }
     }
     trail
@@ -1089,6 +1093,71 @@ mod tests {
         let mut c = Counts::default();
         let t = pair(&[b(-7, 101, Some(100))], Some((7, 0, 99)), &mut c);
         assert_eq!((c.breaks, c.across, t), (0, 1, None));
+    }
+
+    /// Inverted pools' reorder pairs still pair; a lone unverified link
+    /// counts as one, not as a break.
+    #[test]
+    fn unverified_links_pair_as_reorders() {
+        let u = |residual, slot, before| (Item::Unverified { residual, tol: 0 }, slot, before);
+        let mut c = Counts::default();
+        let t = pair(&[u(5, 11, Some(10)), u(-5, 12, Some(11))], None, &mut c);
+        assert_eq!((c.breaks, c.flips, c.unverified_links, t), (0, 2, 0, None));
+        let mut c = Counts::default();
+        let t = pair(
+            &[u(5, 11, Some(10)), (Item::Ok, 12, Some(11))],
+            None,
+            &mut c,
+        );
+        assert_eq!((c.breaks, c.flips, c.unverified_links, t), (0, 0, 1, None));
+    }
+
+    /// On an inverted pool: a sign flip stays one; another break is
+    /// unverified on a row of one trade operation (events not counted),
+    /// unchecked on a row of several.
+    #[test]
+    fn inverted_rows_by_trade_operations() {
+        let e = |side: u8, event: u8| Tr {
+            line: 1,
+            op: 0,
+            slot: 1,
+            time: 0,
+            side,
+            protocol: 0,
+            pool: 0,
+            token_raw: 0,
+            quote_raw: 0,
+            flags: mf::INVERTED_POOL,
+            event,
+            tok_res: 0,
+            quo_res: 0,
+            vq_signed: 0,
+            pool_fee: 0,
+            route_fee: 0,
+            row: NONE,
+        };
+        let brk = |flip| Item::Break {
+            residual: 9,
+            tol: 1,
+            flip,
+        };
+        let trade = e(0, mf::EVENT_NONE);
+        let with_event = [e(SIDE_EVENT, mf::EVENT_CREATE_POOL), trade.clone()];
+        let one = [trade.clone()];
+        let two = [trade.clone(), trade.clone()];
+        let unverified = Item::Unverified {
+            residual: 9,
+            tol: 1,
+        };
+        assert_eq!(on_inverted(brk(false), &one), unverified);
+        assert_eq!(on_inverted(brk(false), &with_event), unverified);
+        assert_eq!(on_inverted(brk(false), &two), Item::Unchecked);
+        assert_eq!(on_inverted(brk(true), &one), brk(true));
+        assert_eq!(on_inverted(brk(true), &two), brk(true));
+        // Not an inverted pool: unchanged.
+        let mut plain = trade.clone();
+        plain.flags = 0;
+        assert_eq!(on_inverted(brk(false), &[plain.clone(), plain]), brk(false));
     }
 
     /// Two mints or two pools of one 64-bit hash: merged, none dropped

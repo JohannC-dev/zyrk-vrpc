@@ -259,13 +259,13 @@ pub fn coverage_with_gaps(
         "preparing":preparing,"ingestion":crate::ingestion::status(s.directory()),
         "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}))
 }
-/// `with_checks=true`: adds `coverage.checks` (`crate::coverage_checks`)
-/// to `cov`, for mint `mint` or the whole market. Opt-in: without it, a
-/// read neither reads nor reports the checks.
 /// `with_checks=true` (or `1`): the caller opted in to the checks.
 fn with_checks(p: &Params) -> bool {
     matches!(p.get("with_checks").map(String::as_str), Some("1" | "true"))
 }
+/// `with_checks=true`: adds `coverage.checks` (`crate::coverage_checks`)
+/// to `cov`, for mint `mint` or the whole market. Opt-in: without it, a
+/// read neither reads nor reports the checks.
 pub(super) fn add_checks(
     s: &Store,
     cov: &mut Value,

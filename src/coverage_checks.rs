@@ -95,9 +95,10 @@ pub struct Counts {
     pub no_prior: u64,
     pub unchecked: u64,
     pub other_protocol: u64,
-    /// Links not verified, their pool otherwise checked: a break on a
-    /// single-operation row of an inverted pool (its provider reserve
-    /// follows the fee rule on most rows only), not counted in `breaks`.
+    /// Links not verified, their pool otherwise checked: a break (not a
+    /// sign flip, not in a reorder pair) on a row of one trade operation of
+    /// an inverted pool (its provider reserve follows the fee rule on most
+    /// rows only), not counted in `breaks`.
     pub unverified_links: u64,
 }
 

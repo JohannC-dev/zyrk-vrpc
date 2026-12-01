@@ -196,6 +196,23 @@ fn breaks_flips_and_priors_across_hours() -> Result<()> {
         Built::Written { .. }
     ));
     assert_eq!(fill(dir)?.current, 3);
+
+    // A file of format v1 (before `unverifiedLinks`): not read, its hour
+    // without checks; `fill` rewrites it.
+    let file = history_columns::checks::path(dir, &name);
+    let mut bytes = std::fs::read(&file)?;
+    assert_eq!(&bytes[..4], b"THCK");
+    bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&file, &bytes)?;
+    let v = checks(dir, Some(1), H0, H0 + 3)?;
+    assert_eq!(v["hoursWithoutChecks"], 1, "{v}");
+    assert_eq!(v["reasons"][0], "hoursWithoutChecks", "{v}");
+    assert!(matches!(Builder::open(dir)?.status(H0)?, Status::Due(_)));
+    let st = fill(dir)?;
+    assert_eq!((st.written, st.current), (1, 2));
+    let v = checks(dir, Some(1), H0, H0 + 3)?;
+    assert_eq!(v["hoursWithoutChecks"], 0, "{v}");
+    assert_eq!(pick(&v), json!([1, 1, 0, 3, false]), "{v}");
     Ok(())
 }
 
@@ -238,7 +255,8 @@ fn amm_row(
 /// PumpSwap pools in one hour: a plain pool that loses a trade (a break);
 /// an inverted pool whose single-operation row breaks (that link
 /// unverified, the pool checked, no break); an inverted pool with a
-/// multi-operation row (not judged: the pool unchecked).
+/// multi-operation row (not judged: the pool unchecked); inverted pools
+/// with a sign flip and a reorder pair (direction flips, as on any pool).
 #[test]
 fn pumpswap_and_inverted_pools() -> Result<()> {
     let h0 = H0 + 100;
@@ -286,7 +304,32 @@ fn pumpswap_and_inverted_pools() -> Result<()> {
             "999500.0",
             true,
         ),
+        // Inverted pool, a sign flip: a direction flip, not unverified.
+        amm_row(4, t(8), 8, "createPool", &[], "1000000.0", true),
+        amm_row(
+            4,
+            t(9),
+            9,
+            "sell",
+            &[("sell", "1000", "0.03")],
+            "999000.0",
+            true,
+        ),
     ];
+    // Inverted pool, two single-operation rows within 4 slots whose
+    // breaks cancel (the second sell's reserve takes the provider's
+    // token fee of the row before, 2.75 tokens): a reorder pair (2 flips),
+    // not unverified.
+    let mut rows = rows;
+    for (line, action, ops, reserve) in [
+        (10, "createPool", &[][..], "1000000.0"),
+        (11, "sell", &[("sell", "1000", "0.03")][..], "1000000.0"),
+        (12, "sell", &[("sell", "1000", "0.03")][..], "1002002.75"),
+    ] {
+        let mut r = amm_row(5, t(line as i64), line, action, ops, reserve, true);
+        r["block"] = (SLOT0 + 1000 + line).into();
+        rows.push(r);
+    }
     let built = build(&BTreeMap::from([(h0, rows)]), 64, 64)?;
     let dir = built.dir.path();
     history_columns::derived::Builder::open(dir)?.build(h0, false)?;
@@ -313,6 +356,12 @@ fn pumpswap_and_inverted_pools() -> Result<()> {
     let multi = of(3)?;
     assert_eq!(pick(&multi), json!([0, 0, 1, 0, false]), "{multi}");
     assert_eq!(multi["reasons"], json!(["unverifiedPools"]));
+    for i in [4, 5] {
+        let v = of(i)?;
+        let flips = if i == 4 { 1 } else { 2 };
+        assert_eq!(pick(&v), json!([0, 0, 0, 0, true]), "{i} {v}");
+        assert_eq!(v["directionFlips"], flips, "{v}");
+    }
     Ok(())
 }
 

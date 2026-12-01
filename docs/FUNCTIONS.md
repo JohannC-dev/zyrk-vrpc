@@ -376,7 +376,7 @@ ce token ; `"market"` ailleurs) :
 | `repairedFromChain` | lignes reconstruites depuis la chaîne (`"_repairedFrom": "chain"`) |
 | `notFinalizedRows` / `droppedSlots` | lignes `notFinalized` d'`order.t2` et leurs slots distincts (somme par heure) ; 0 pour une heure sans `order.t2` (`hoursWithoutOrder`) |
 | `unverifiedPools` | pools (comptés une fois par heure) dont la chaîne n'a pas pu être vérifiée ; détail dans `unverified` : `noPrior` (première ligne du pool sans état antérieur connu, hors création : token apparu avant la rétention ou après une heure manquante), `unchecked` (ligne sans réserve, taux de frais inconnu, ligne à plusieurs opérations d'un pool inversé, ou pool qui casse sur au moins 3 liens et plus d'1 sur 5 : sa réserve suit une règle que nous ne connaissons pas), `otherProtocol` (Meteora : pas d'équation de réserve) |
-| `unverifiedLinks` | liens non vérifiés d'un pool par ailleurs vérifié : rupture sur une ligne à une seule opération d'un pool inversé (pas comptée dans `reserveBreaks`) |
+| `unverifiedLinks` | liens non vérifiés d'un pool par ailleurs vérifié : rupture sur une ligne à une seule opération de trade d'un pool inversé (pas comptée dans `reserveBreaks`) ; une inversion de sens ou une paire réordonnée y reste dans `directionFlips` |
 | `hours`, `checkedHours`, `unsealedHours`, `hoursWithoutChecks` | heures touchées par la fenêtre ; celles qui ont un fichier courant ; les heures pas encore scellées ; les heures scellées sans fichier courant (pas encore calculé, ou heure rescellée depuis) |
 | `verified`, `reasons` | voir ci-dessous |
 
