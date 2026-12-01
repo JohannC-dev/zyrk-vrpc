@@ -121,6 +121,8 @@ struct FastOp {
     op_index: u32,
     side: u8,
     trader: Option<u32>,
+    /// `NormOp::owner` as a word.
+    owner: Option<u32>,
     token_raw: i64,
     quote_raw: i64,
     usd_micro: Option<i64>,
@@ -389,6 +391,10 @@ impl Scan {
             None => -1,
         };
         let quote = self.word_address(ctx.quote, w, m)?;
+        let token_owner = match op.owner {
+            Some(id) if self.token_owner => self.word_address(id, w, m)? as i32,
+            _ => -1,
+        };
         let market = match t.market {
             true => Some(Box::new(self.flat_market(ctx, f, w, m)?)),
             false => None,
@@ -413,6 +419,7 @@ impl Scan {
             price_usd,
             quote_price_usd,
             quote_price_sol,
+            token_owner,
             price,
             usd_micro: op.usd_micro,
             signature,
@@ -558,6 +565,11 @@ fn normalize(
             op_index: i as u32,
             side,
             trader: match f.op(k, 1) {
+                Val::Word(id) => Some(id),
+                _ => None,
+            },
+            // `recipient` of a buy, `source` of a sell (`row::OP_SPEC`).
+            owner: match f.op(k, 6 + usize::from(side)) {
                 Val::Word(id) => Some(id),
                 _ => None,
             },

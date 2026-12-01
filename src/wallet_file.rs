@@ -126,13 +126,15 @@ pub const KEEP: [&str; 37] = [
     "mayhemMode",
     "priorityFee",
 ];
-const KEEP_OP: [&str; 7] = [
+const KEEP_OP: [&str; 9] = [
     "action",
     "trader",
     "tokenAmount",
     "quoteAmount",
     "tokenChange",
     "quoteChange",
+    crate::router_hops::RECIPIENT,
+    crate::router_hops::SOURCE,
     ELIDED,
 ];
 

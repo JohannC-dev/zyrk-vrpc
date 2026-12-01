@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `thp2-snapshots` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `thp2-snapshots` + `thp2-repair` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -977,6 +977,103 @@ Cohabitation, vérifiée dans le code :
   tourne** : la commande prend le même verrou (`order/order-hours.lock`) et
   s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
   `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
+
+### Réparation automatique des trades manquants (`thp2-repair`)
+
+Service `thp2-repair` du compose `rust` :
+`nice -n 15 history2 chain-repair /data/thp2 --loop 300`. **Éteint par
+défaut** : tant que `TOKEN_HISTORY_CHAIN_REPAIR` n'est pas `on`, il écrit
+`live/chain-repair/status.json` (`"enabled": false`) et attend sans rien
+faire. Allumé, il lit chaque heure scellée une fois (dès que `thp2-order` a
+écrit son `order.t2`, ou 3 h après la fin de l'heure sans lui), dans l'ordre,
+à partir de la plus récente au premier passage (pas de rattrapage du passé :
+pour le passé, `history2 chain-backfill`), cherche sur la chaîne les trades
+que PumpAPI n'a pas envoyés et les ajoute au patch de l'heure
+(`live/relanded/<heure>.jsonl`), comme `chain-backfill` ; `thp2-live`
+rescelle l'heure (demande `<heure> chain:<sha8>`) une fois que son patch n'a
+pas changé depuis `TOKEN_HISTORY_CHAIN_REPAIR_SETTLE_MIN` minutes (120 par
+défaut : plusieurs passages groupés en un seul rescellement). Détail :
+[ORDER.md](ORDER.md#réparation-automatique).
+
+Variables (toutes facultatives) :
+
+| Variable | Défaut | Rôle |
+| --- | --- | --- |
+| `TOKEN_HISTORY_CHAIN_REPAIR` | `off` | `on` pour l'allumer |
+| `CHAIN_RPC_URLS` | vide | RPC Solana (virgules), par exemple une URL Helius avec clé ; vide : `ORDER_RPC_URLS`, sinon PublicNode puis `api.mainnet-beta.solana.com` |
+| `TOKEN_HISTORY_CHAIN_REPAIR_RPH` | `1200` | requêtes RPC par heure au plus (seau d'une heure) |
+| `TOKEN_HISTORY_CHAIN_REPAIR_SETTLE_MIN` | `120` | minutes sans changement du patch avant de demander le rescellement |
+| `TOKEN_HISTORY_CHAIN_REPAIR_POOL_HOURS` | `72` | durée de garde de la dernière ligne de chaque pool (ruptures entre heures) |
+| `TOKEN_HISTORY_CHAIN_REPAIR_CACHE_GB` | `3` | copies d'archives gardées pour les rescellements (`live/archive-cache`) |
+
+Pourquoi un service à part et non une boucle de `thp2-live` ou un mode de
+`thp2-order` : les appels RPC peuvent attendre plusieurs minutes (RPC
+surchargé, 15 min au plus) et lire une heure entière prend de la mémoire et
+du CPU ; dans `thp2-live` cela retarderait les scellements, dans
+`thp2-order` l'ordre des nouvelles heures. Un conteneur à part, plafonné
+(`cpus: 0.5`, `mem_limit: 1g`, `nice -n 15`), ne peut gêner ni la collecte ni
+l'ordre, et s'éteint par une variable. Il écrit seulement sous `thp2/live`
+(monté en écriture par-dessus le magasin en lecture seule) et `thp2/index`
+(fichier `-shm` des lecteurs), sous le même utilisateur que `thp2-live`
+(vérifié au démarrage).
+
+Coût estimé par heure (pas de mesure en prod ; à suivre dans `status.json`) :
+
+- **RPC** : une heure normale donne quelques ruptures isolées (≈ 4 100 par mois
+  au recensement de novembre, ≈ 6 par heure), un slot sauté toutes les 3 h
+  environ et rarement un bloc jamais envoyé : ≈ 30 à 80 requêtes
+  (`getSignaturesForAddress` puis `getTransaction` par rupture,
+  `getTransaction` et `getBlock` (signatures) par transaction ré-atterrie,
+  `getBlocks` par rupture courte, `getBlock` complet par bloc manquant). Un
+  redémarrage du fournisseur (≈ 15 000 ruptures) est absorbé au rythme du
+  budget : ≈ 300 à 400 candidats par heure à 1 200 requêtes, soit 1 à 2 jours ;
+  au-delà de 50 000 candidats en attente, ceux d'une heure sont abandonnés
+  (comptés : `dropped_queue_full_total`, à rattraper par `chain-backfill`).
+- **CPU** : lecture de l'heure (décodage de tous ses blocs) ≈ 10 à 40 s d'un
+  cœur à `nice 15` ; construction des lignes : relecture de l'archive de
+  l'heure du bloc (≈ 30 à 60 s).
+- **Réseau / disque** : chaque heure patchée télécharge son archive
+  (0,3 à 0,6 Go), gardée dans `live/archive-cache` pour le rescellement qui la
+  consomme ; travail dans `live/chain-repair` (transactions et listes de
+  blocs gardées 7 jours, journal compacté au-delà de 32 Mo) : quelques
+  dizaines de Mo.
+- **Rescellements** : au plus un par heure patchée (`thp2-live` : quelques
+  minutes, puis `order.t2`, `derived/` et instantanés refaits). Si la plupart
+  des heures ont une ligne réparée, c'est jusqu'à 24 rescellements par jour.
+
+Suivi : une ligne JSON par heure lue (`chain_repair_hour` : lignes, ruptures,
+dont entre heures, inversions de sens, paires réordonnées, ruptures
+d'arrondi, autour d'un fantôme, sans signature, slots fantômes, blocs
+manquants, candidats) et par passage (`chain_repair_pass`) ;
+`live/chain-repair/status.json` : prochaine heure, file d'attente, jetons
+restants, compteurs des 24 dernières heures, blocs manquants écartés
+(`missed_dropped_cap_total` : au-delà de 24 par heure ;
+`missed_spans_skipped_cap_total` / `missed_spans_skipped_budget_total` :
+ruptures courtes non parcourues, plafond ou budget), heures en erreur
+(`hour_errors`) et heures passées (`hours_passed_total`). Une candidate
+qui échoue 3 fois sur au moins 6 h, ou qui n'aboutit toujours pas 48 h après
+sa première recherche, ou une transaction trouvée mais pas construite après
+48 h, est abandonnée (notée dans `live/chain-repair/notes.jsonl`). Ne
+comptent pas comme échecs (nouvel essai espacé, de 10 min à 2 h) : RPC
+saturé ou en panne, plafond de pages d'une rupture, archive pas encore
+publiée (une candidate ré-atterrie sans signatures n'est jamais terminée
+sans ses lignes fantômes). Une heure dont la lecture échoue 3 fois, sur au
+moins 30 min, est passée (notée dans `status.json`, `hours_skipped`) puis
+relue seule toutes les 6 h, jusqu'à 7 jours ; un RPC qui refuse la clé
+(HTTP 401/403) arrête le passage sans compter d'échec. Une erreur de
+construction ne coûte que le passage ; les heures patchées sont enregistrées
+dès l'écriture du patch (et retrouvées depuis le journal après une coupure).
+Le service ne demande le rescellement que des patchs qu'il a écrits : un
+patch qui contient aussi des lignes d'un `chain-backfill --no-request`
+manuel pas encore demandé n'est pas demandé par le service
+(`reseal_held` dans `status.json`) tant que quelqu'un ne l'a pas demandé.
+
+**Avant le premier déploiement qui contient ce service** : coller le compose
+`deploy/rust.compose.yml` dans Coolify (la CI ne le met pas à jour) et
+réinstaller `scripts/coolify-service-status.sh` sur Contabo
+(`/usr/local/bin/zyrk-deploy-status`) : sa liste inclut `thp2-repair`, que
+`scripts/coolify-deploy.py` attend. `thp2/live` existe déjà (créé par
+`thp2-live`).
 
 ### Colonnes pré-décodées (`derived/`)
 

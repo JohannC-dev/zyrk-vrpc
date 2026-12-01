@@ -1,4 +1,6 @@
 pub mod btree;
+pub mod chain_check;
+pub mod coverage_checks;
 pub mod decode;
 pub mod derived_summary;
 pub mod history;
@@ -14,6 +16,7 @@ pub mod pread;
 pub mod pumpapi;
 pub mod quotes;
 pub mod read_queue;
+pub mod router_hops;
 pub mod rpc;
 pub mod serve;
 pub mod store;

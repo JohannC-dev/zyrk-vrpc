@@ -718,7 +718,8 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
             funrun_proto::columns::column::row_bytes(
                 mask & (funrun_proto::columns::column::BASE
                     | funrun_proto::columns::column::SIGNAL_FLAGS
-                    | funrun_proto::columns::column::QUOTE_PRICE_SOL),
+                    | funrun_proto::columns::column::QUOTE_PRICE_SOL
+                    | funrun_proto::columns::column::TOKEN_OWNER),
             )
         }
     };
@@ -891,6 +892,10 @@ fn batch_object<'s>(
     if mask.is_some_and(|m| m & funrun_proto::columns::column::QUOTE_PRICE_SOL != 0) {
         let v = column!(scope, budget, b.quote_price_sol, Float64Array)?;
         put(scope, "quotePriceSol", v.into());
+    }
+    if mask.is_some_and(|m| m & funrun_proto::columns::column::TOKEN_OWNER != 0) {
+        let v = column!(scope, budget, b.token_owner, Int32Array)?;
+        put(scope, "tokenOwner", v.into());
     }
     if let Some(signatures) = &b.signatures {
         let v = strings(scope, signatures.iter().map(Option::as_deref));

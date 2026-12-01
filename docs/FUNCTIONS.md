@@ -295,6 +295,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
 | `signalFlags?`                                      | `Uint8Array`                 | seulement si `columns` nomme `"signalFlags"` : signaux de manipulation (`SignalFlag`, voir « Signaux de manipulation ») |
 | `quotePriceSol?`                                    | `Float64Array`               | seulement si `columns` nomme `"quotePriceSol"` : prix fournisseur d'une unité de quote en SOL (jambe SOL d'un multihop `SOL -> quote -> token`, `NaN` si absent) |
+| `tokenOwner?`                                       | `Int32Array`                 | seulement si `columns` nomme `"tokenOwner"` : pour un trade passé par un routeur (`trader` = compte du routeur), le wallet qui a vraiment reçu (achat) ou donné (vente) les tokens, index dans `addresses` ; `-1` sinon (voir « Trades via routeur ») |
 
 ### Montants : une seule règle
 
@@ -328,6 +329,35 @@ Le trader « mayhem » de pump.fun ne paie pas de frais : ses montants ne
 changent pas. Les pools Meteora envoyaient déjà les montants réels : non
 convertis.
 
+### Trades via routeur
+
+Un achat passé par un routeur (par exemple
+`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`) a pour `trader` le compte du
+routeur, tel que le fournisseur le donne, alors que les tokens arrivent chez
+un autre wallet (presque toujours le signataire) ; une vente, l'inverse. Le
+`trader` ne change pas. La colonne `tokenOwner` (à nommer dans `columns`)
+donne ce wallet quand il est connu : déduit, à l'ingestion, des soldes de la
+transaction que le fournisseur envoie avec chaque ligne. Règles : le solde du
+`trader` dans le token n'a pas bougé du montant du trade, et **un seul** autre
+wallet (ni un autre trader de la ligne, ni le pool, ni une autorité de
+protocole) a reçu (achat) ou donné (vente) ce montant, à 2 unités brutes près
+plus les frais du pool, et ce wallet est le signataire de la transaction. Sinon
+`-1` (aussi quand le seul candidat est un autre compte, par exemple le vault
+d'un autre pool ou d'un autre DEX) : soldes absents, plusieurs candidats, ou
+transaction dont les trades sont sur plusieurs lignes (arbitrages, routes
+multi-pools), que la règle ne tranche pas. Mesuré sur deux heures réelles
+(2026-11-21 14h, 2026-11-24 05h) : 0,24–0,32 % des lignes de trade, toujours
+vers le signataire, routeur `proVF4pM…` dans 80 % des cas.
+
+Seules les heures écrites depuis ce changement ont la colonne (ou une heure
+reconstruite depuis l'archive du fournisseur, qui garde les soldes) ; avant,
+`-1`.
+
+Les lectures par wallet (`walletTrades`, listes par wallet) indexent par
+`trader` et ne voient pas `tokenOwner`. Conseil : un programme qui tient une
+position par wallet peut, s'il le veut, attribuer le trade à `tokenOwner`
+quand il vaut `>= 0` (à `trader` sinon) ; rien ne le fait pour lui.
+
 ### Couverture et rétention
 
 `coverage` (dans chaque réponse de `tokenTotals`, chaque page de
@@ -341,6 +371,85 @@ L'historique est gardé un nombre entier de jours UTC : 30 par défaut
 heure avant l'horizon n'est pas complète : sans `allowPartial`, une fenêtre
 qui commence avant échoue en `partial_coverage`. La doc publique dit
 « entre 30 et 60 jours selon l'hôte » : lire `retentionHorizonMs`.
+
+### Vérifications de complétude (`coverage.checks`)
+
+`complete` ne connaît que les trous de **notre** collecte (table `gaps`,
+heures absentes) ; il redevient vrai quand une heure est remplacée par
+l'archive du fournisseur. Or le fournisseur perd parfois des trades sans
+rien dire (redémarrages, transactions ré-atterries après un slot sauté,
+blocs jamais envoyés). `coverage.checks` les cherche dans les données
+elles-mêmes. Il est **optionnel** : `with_checks=true` sur l'API HTTP
+(historique d'un token, opérations d'un wallet, `volume/search`, cumul depuis
+création) ; sans lui, rien n'est lu ni ajouté, `complete` est inchangé. Il
+n'est pas encore exposé à `ctx.data` / `ctx.compute`.
+
+Comment : la réserve en tokens d'un pool après une ligne doit valoir celle
+d'après la ligne précédente du pool, plus ou moins les tokens de la ligne
+(courbe pump.fun ; côté token des pools PumpSwap ; pools inversés avec la
+règle des frais ci-dessous, toutes ses variantes acceptées). Calculé **une
+fois par heure scellée** par `thp2-derived fill` (fichier
+`derived/<heure>/checks.t2`, des plus anciennes aux plus récentes), puis
+additionné heure par heure à la lecture, sans relire de lignes. Une rupture
+entre la dernière ligne d'un pool dans une heure antérieure et sa première
+ligne de l'heure compte dans l'heure de cette première ligne (l'état du pool
+est lu dans le fichier de l'heure précédente, ou de la dernière heure
+antérieure du token, toutes les heures entre les deux étant stockées).
+
+Champs (`scope` : `"token"` sur les routes d'un token, qui ne comptent que
+ce token ; `"market"` ailleurs) :
+
+| Champ | Sens |
+| --- | --- |
+| `reserveBreaks` | lignes dont la réserve ne suit pas la ligne précédente du pool, sans explication : un trade manque probablement juste avant |
+| `directionFlips` | ruptures expliquées sans trade manquant : la réserve a bougé de −Δ au lieu de +Δ (erreur de sens du fournisseur), ou deux ruptures consécutives d'un pool qui s'annulent en 4 slots au plus (lignes inversées), chacune comptée |
+| `repairedFromChain` | lignes reconstruites depuis la chaîne (`"_repairedFrom": "chain"`) |
+| `notFinalizedRows` / `droppedSlots` | lignes `notFinalized` d'`order.t2` et leurs slots distincts (somme par heure) ; 0 pour une heure sans `order.t2` (`hoursWithoutOrder`) |
+| `unverifiedPools` | pools (comptés une fois par heure) dont la chaîne n'a pas pu être vérifiée ; détail dans `unverified` : `noPrior` (première ligne du pool sans état antérieur connu, hors création : token apparu avant la rétention ou après une heure manquante), `unchecked` (ligne sans réserve, taux de frais inconnu, ligne à plusieurs opérations d'un pool inversé, ou pool qui casse sur au moins 3 liens et plus d'1 sur 5 : sa réserve suit une règle que nous ne connaissons pas), `otherProtocol` (Meteora : pas d'équation de réserve) |
+| `unverifiedLinks` | liens non vérifiés d'un pool par ailleurs vérifié : rupture sur une ligne à une seule opération de trade d'un pool inversé (pas comptée dans `reserveBreaks`) ; une inversion de sens ou une paire réordonnée y reste dans `directionFlips` |
+| `hours`, `checkedHours`, `unsealedHours`, `hoursWithoutChecks` | heures touchées par la fenêtre ; celles qui ont un fichier courant ; les heures pas encore scellées ; les heures scellées sans fichier courant (pas encore calculé, ou heure rescellée depuis) |
+| `verified`, `reasons` | voir ci-dessous |
+
+`verified` est vrai seulement si `complete` est vrai, chaque heure touchée
+est scellée et a ses vérifications, `reserveBreaks`, `unverifiedPools` et
+`unverifiedLinks` valent 0. Sinon `reasons` dit pourquoi : `incomplete`,
+`unsealedHours`, `hoursWithoutChecks`, `reserveBreaks`, `unverifiedPools`,
+`unverifiedLinks`.
+`directionFlips`, `repairedFromChain` et `notFinalizedRows` n'empêchent pas
+`verified` (rien ne manque ; les lignes `notFinalized` sont marquées dans
+`order.flags`).
+
+Précisions :
+- Granularité : l'heure. Une fenêtre qui coupe une heure compte toute
+  l'heure.
+- Pools inversés : la réserve publiée ne suit la règle des frais que sur
+  la plupart des lignes (voir plus bas). Une rupture isolée sur une ligne à
+  une seule opération compte dans `unverifiedLinks` (ce lien seulement, pas
+  dans `reserveBreaks`) ; le pool n'est `unchecked` que pour une ligne à
+  plusieurs opérations (non jugée) ou des ruptures systématiques (au moins
+  3 liens et plus d'1 sur 5, comme tout pool).
+- Une heure scellée qui ne peut pas avoir de fichier (pas de `cols.t2`
+  courant, erreur) ne bloque pas les suivantes : elles sont calculées sans
+  état antérieur des pools (`noPrior`), puis recalculées quand elle a le
+  sien.
+- Écarts d'arrondi (≤ 8 unités brutes, plus 1 par 2^50 de réserve : réserves
+  écrites en flottants, trades d'une unité brute) : pas une rupture.
+- Une paire inversée à cheval sur deux heures compte comme expliquée quand
+  les deux heures sont dans la fenêtre ; si la fenêtre s'arrête entre les
+  deux, la première rupture reste comptée.
+- Un fichier est utilisé tant que son heure et l'heure précédente n'ont pas
+  été rescellées ; `fill` réécrit aussi les heures suivantes quand l'état de
+  fin des pools d'une heure change.
+- Validation : sur les heures réelles 2026-11-21 14 h, 2026-11-24 04 h et
+  05 h, les ruptures internes à l'heure sont exactement celles du
+  recensement des trous (106 + 2 inversions de sens, 14 + 5, 7 + 1), et
+  aucune entre 04 h et 05 h, comme lui.
+- Coût : ~120–175 Ko par heure (≈ 100 Ko pour la table des pools, 8 octets
+  d'empreinte + réserve par pool ; ~20 Ko de compteurs par token), soit
+  ~175–250 Mo pour 60 jours ; ~1 s de CPU par heure pour `fill` (lecture de
+  `cols.t2` comprise). À la lecture : l'en-tête de chaque heure (348
+  octets) pour une fenêtre du marché, plus la section des tokens (~20 Ko
+  compressés) pour une fenêtre d'un token.
 
 ### Ne lire que certaines colonnes (`columns`)
 
@@ -1372,7 +1481,9 @@ dernière heure construite où le token a tradé.
 
 - **Positions** : par wallet, tokens achetés moins vendus **dans les trades**
   (toutes quotes) ; les pools et la courbe n'en sont pas (ce ne sont jamais
-  des traders). **Les transferts de tokens hors trades ne sont pas vus** :
+  des traders). Un trade via routeur compte pour son `trader` (le compte du
+  routeur), comme le fournisseur le donne ; la colonne `tokenOwner` dit qui a
+  reçu les tokens (voir « Trades via routeur »). **Les transferts de tokens hors trades ne sont pas vus** :
   un wallet qui reçoit des tokens par transfert et les vend a une position
   négative (non comptée), celui qui les envoie garde sa position. Les parts
   sont donc celles des acheteurs, pas l'état réel des comptes.

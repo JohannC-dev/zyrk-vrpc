@@ -188,12 +188,20 @@ impl LiquidityTwins {
     }
 }
 
-/// Applies [`OMIT_PROJECTED`] and caps the names.
-pub fn project(o: &mut serde_json::Map<String, serde_json::Value>) {
+/// Applies [`OMIT_PROJECTED`] and caps the names. Before the balances go,
+/// the row's router hops ([`crate::router_hops`]): its operations get
+/// `recipient` / `source`, their transfers are returned (for the hour's
+/// transfer sidecar).
+#[must_use = "the router hops of the row belong to its hour's transfers"]
+pub fn project(
+    o: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<crate::transfers::TransferRow> {
+    let hops = crate::router_hops::apply_map(o);
     for k in OMIT_PROJECTED {
         o.remove(*k);
     }
     crate::token_meta::cap_row(o);
+    hops
 }
 
 #[cfg(test)]
@@ -217,7 +225,7 @@ mod tests {
             "recentBlockhash": "9sii3YPc4TMEYjuB7woWwZHLNgHnFNZkiYZH1zpN6BG5",
             "tokenChange": -1.5, "quoteChange": 0.0,
             "breakdown": [{"action": "changeLiquidity", "tokenChange": -1.5, "quoteChange": 0.0}]});
-        super::project(row.as_object_mut().unwrap());
+        assert!(super::project(row.as_object_mut().unwrap()).is_empty());
         assert_eq!(
             row,
             json!({"action": "changeLiquidity", "txIndex": 312, "tokenChange": -1.5, "quoteChange": 0.0,

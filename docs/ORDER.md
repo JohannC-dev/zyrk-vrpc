@@ -237,6 +237,45 @@ PumpAPI écrit les montants en nombres JSON : au-delà de 2⁵³ unités brutes
 perdu leurs derniers chiffres. Ces montants sont égaux à 2 pas de flottant
 près, et seulement eux.
 
+## Réparation automatique
+
+`history2 chain-repair` (service `thp2-repair`, éteint tant que
+`TOKEN_HISTORY_CHAIN_REPAIR` n'est pas `on`, [DEPLOY.md](DEPLOY.md)) fait le
+travail de `chain-backfill` heure par heure, sans recensement préalable.
+Chaque heure scellée est lue une fois, dans l'ordre, quand son `order.t2` est
+écrit (ou 3 h après sa fin sans lui). Candidats :
+
+- **rupture** : la chaîne de réserve d'un pool casse entre deux lignes, avec
+  la règle des lectures (`chainBreak`, `token_history::chain_check`) : réserve
+  token de la courbe Pump.fun et de PumpSwap, pools inversés avec leur règle
+  de frais. Les lignes sont prises dans l'ordre de la chaîne (bloc, `txIndex`,
+  ligne). La dernière ligne de chaque pool est gardée d'une heure à l'autre
+  (72 h par défaut) : une rupture dont la ligne suivante n'arrive que des
+  heures ou des jours plus tard devient candidate quand le pool retrade.
+  Écartées comme au recensement : l'inversion de sens (la ligne a bougé la
+  réserve de −2 fois son propre montant, rien ne manque), les paires
+  réordonnées (deux ruptures qui s'annulent à travers une même ligne, en
+  4 slots au plus), les ruptures de moins de 2·10⁻³ token (arrondis) et
+  celles qui entourent une ligne fantôme du pool (la candidate ré-atterrie
+  s'en charge) ;
+- **ré-atterrie** : les slots des lignes `NOT_FINALIZED`, avec leurs
+  signatures (sans elles, si l'heure a perdu ses signatures, les lignes
+  fantômes de l'archive) ;
+- **bloc manquant** : dans une rupture d'au plus 300 slots de l'heure, les
+  slots sans aucune ligne qui ont un bloc finalisé (`getBlocks`, une requête
+  par rupture ; 24 par heure au plus).
+
+Les candidats vont dans `live/chain-repair/queue.jsonl` ; chaque passage
+(5 min) en cherche autant que le budget de requêtes le permet
+(`TOKEN_HISTORY_CHAIN_REPAIR_RPH`, 1 200 par heure par défaut), construit
+les lignes trouvées dans les patchs (mêmes règles que `chain-backfill`) et
+demande le rescellement d'une heure une fois son patch stable depuis
+`TOKEN_HISTORY_CHAIN_REPAIR_SETTLE_MIN` minutes (120). Tout reprend après une
+coupure (file, journal, état et dernières lignes des pools sous
+`live/chain-repair`). Limite : une heure lue plus de 2 h après sa fin n'a plus
+de signatures dans le magasin ; ses ruptures sont alors seulement comptées
+(`without_signature`), pas cherchées.
+
 ### Taux mesurés
 
 Sur 5 heures (4 754 146 lignes, détail dans l'audit) : **99,85 % des lignes

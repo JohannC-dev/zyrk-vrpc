@@ -26,6 +26,10 @@ pub struct Op {
     pub protocol: String,
     pub quote_mint: String,
     pub trader: Option<String>,
+    /// Wallet qui a réellement reçu (achat : `recipient`) ou donné (vente :
+    /// `source`) les tokens quand ce n'est pas `trader` (routeur), déduit
+    /// des soldes du fournisseur ([`crate::router_hops`]).
+    pub token_owner: Option<String>,
     pub side: Side,
     pub token_raw: i64,
     pub quote_raw: i64,
@@ -565,12 +569,18 @@ pub fn row_ops_provider(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
             continue;
         };
         let trader = op.get("trader").and_then(Value::as_str).map(str::to_owned);
+        let owner_key = match side {
+            Side::Buy => crate::router_hops::RECIPIENT,
+            Side::Sell => crate::router_hops::SOURCE,
+        };
+        let token_owner = op.get(owner_key).and_then(Value::as_str).map(str::to_owned);
         out.push(Op {
             mint: h.mint.to_owned(),
             pool_id: pool_id.clone(),
             protocol: protocol.to_owned(),
             quote_mint: h.quote.to_owned(),
             trader,
+            token_owner,
             side,
             token_raw: t,
             quote_raw: q,

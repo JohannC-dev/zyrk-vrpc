@@ -169,6 +169,7 @@ pub mod column {
         ),
         ("signalFlags", SIGNAL_FLAGS, 1),
         ("quotePriceSol", QUOTE_PRICE_SOL, 8),
+        ("tokenOwner", TOKEN_OWNER, 4),
     ];
     pub const LINE: u64 = 1 << 0;
     pub const OP: u64 = 1 << 1;
@@ -216,6 +217,11 @@ pub mod column {
     /// another token (multihop `SOL -> quote -> token`). `NaN` for SOL-quoted
     /// trades and hours sealed without it. Only sent when named in `columns`.
     pub const QUOTE_PRICE_SOL: u64 = 1 << 37;
+    /// The wallet whose tokens a router trade moved (`HourBatch::token_owner`):
+    /// that received them (a buy, `recipient` of the HTTP operation) or gave
+    /// them (a sell, `source`), when it is not `trader`; `-1` otherwise.
+    /// Only sent when named in `columns`.
+    pub const TOKEN_OWNER: u64 = 1 << 38;
     /// Every top-level column.
     pub const BASE: u64 = (1 << 22) - 1;
     /// Every column of `market` a read without `columns` gets (`with_market`).
@@ -225,7 +231,7 @@ pub mod column {
     /// Every column a read without `columns` gets.
     pub const EVERY: u64 = BASE | MARKET;
     /// Every column a read can name.
-    pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS | QUOTE_PRICE_SOL;
+    pub const NAMED: u64 = EVERY | MARKET_SIGNED | SIGNAL_FLAGS | QUOTE_PRICE_SOL | TOKEN_OWNER;
     /// The columns pre-decoded files (v3 and v4) hold (the price is not one
     /// of them: `quoteAmount / tokenAmount` is the execution price).
     pub const FAST: u64 = LINE
@@ -392,6 +398,10 @@ pub struct HourBatch {
     /// [`HourBatch::select`] drops it when not named.
     #[serde(default)]
     pub quote_price_sol: Vec<f64>,
+    /// [`column::TOKEN_OWNER`] of each trade (index in `addresses`, `-1`
+    /// none): only when the read names it in `columns`, empty otherwise.
+    #[serde(default)]
+    pub token_owner: Vec<i32>,
     /// The columns this batch holds ([`column`] bits): `None`, every one; a
     /// column not in the set is empty (and not sent to the guest). Set by
     /// [`HourBatch::select`].
@@ -872,9 +882,12 @@ impl HourBatch {
             || (self.columns.is_none() && self.signal_flags.len() == n);
         let quote_sol = self.quote_price_sol.len() == want(column::QUOTE_PRICE_SOL)
             || (self.columns.is_none() && self.quote_price_sol.len() == n);
+        let owner = self.token_owner.len() == want(column::TOKEN_OWNER)
+            || (self.columns.is_none() && self.token_owner.len() == n);
         base && market
             && signals
             && quote_sol
+            && owner
             && self.signatures.as_ref().is_none_or(|s| s.len() == n)
             && self
                 .order
@@ -902,7 +915,8 @@ impl HourBatch {
     /// ones only when the batch has `market`), the others emptied, and a
     /// dictionary of the addresses those columns name only: in order of
     /// first use, trade by trade, columns `mint`, `pool`, `trader`,
-    /// `quoteMint`, `market.creatorFeeRecipient`, `market.signer`. The same
+    /// `quoteMint`, `market.creatorFeeRecipient`, `market.signer`,
+    /// `tokenOwner`. The same
     /// trades give the same batch whichever columns the reader filled
     /// beyond `mask`: a read with `columns` does not depend on where it was
     /// served from. `signatures`, `order` and `tx` are kept as they are.
@@ -952,6 +966,9 @@ impl HourBatch {
                     m.signer[i] = map(m.signer[i] as i64) as i32;
                 }
             }
+            if has(column::TOKEN_OWNER) && i < self.token_owner.len() {
+                self.token_owner[i] = map(self.token_owner[i] as i64) as i32;
+            }
         }
         self.addresses = addresses;
         macro_rules! keep {
@@ -966,7 +983,8 @@ impl HourBatch {
             QUOTE_DECIMALS => quote_decimals, TOKEN_AMOUNT => token_amount,
             QUOTE_AMOUNT => quote_amount, PRICE => price, PRICE_SOL => price_sol,
             PRICE_USD => price_usd, QUOTE_PRICE_USD => quote_price_usd, USD_VALUE => usd_value,
-            SIGNAL_FLAGS => signal_flags, QUOTE_PRICE_SOL => quote_price_sol);
+            SIGNAL_FLAGS => signal_flags, QUOTE_PRICE_SOL => quote_price_sol,
+            TOKEN_OWNER => token_owner);
         let mut mask = mask;
         if market_cols {
             let m = self.market.as_mut().unwrap();
@@ -1017,7 +1035,8 @@ impl HourBatch {
             quote_price_usd,
             usd_value,
             signal_flags,
-            quote_price_sol
+            quote_price_sol,
+            token_owner
         );
         if let Some(s) = &mut self.signatures {
             s.shrink_to_fit();

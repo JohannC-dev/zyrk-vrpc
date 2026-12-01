@@ -38,7 +38,7 @@ fn main() -> Result<()> {
             continue;
         }
         let o = v.as_object_mut().context("row")?;
-        token_history::pumpapi::project(o);
+        let _ = token_history::pumpapi::project(o);
         rows += 1;
         for (k, l) in token_meta::FIELDS.iter().zip(longest.iter_mut()) {
             if let Some(s) = o.get(*k).and_then(Value::as_str) {

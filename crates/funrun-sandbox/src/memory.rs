@@ -199,7 +199,15 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         len: keep.len(),
         ..HourBatch::default()
     };
+    // `tokenOwner` when the read names it (`-1` for a test batch without).
+    let owners = request
+        .columns
+        .is_some_and(|c| c & funrun_proto::columns::column::TOKEN_OWNER != 0);
     for &i in &keep {
+        if owners {
+            let w = batch.token_owner.get(i).copied().unwrap_or(-1);
+            out.token_owner.push(address(w as i64) as i32);
+        }
         out.line.push(batch.line[i]);
         out.op.push(batch.op[i]);
         out.slot.push(batch.slot[i]);
@@ -444,6 +452,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
         }),
         signal_flags: Vec::new(),
         quote_price_sol: Vec::new(),
+        token_owner: Vec::new(),
         columns: None,
     }
 }

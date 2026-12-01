@@ -18,7 +18,7 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 | `GET /health/ready` | THP2 lisible, réception du collecteur et publication fraîches, hors drainage |
 | `GET /internal/v1/tokens/{mint}/operations` | opérations des heures scellées puis ouvertes, pagination fournisseur |
 | `GET /internal/v1/tokens/{mint}/totals?quote` | somme des bougies retenues ; `asOfMs` et garantie de création explicites |
-| `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet |
+| `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet (un achat via routeur reste à son `trader`, le routeur ; son `recipient` nomme le wallet qui a reçu les tokens, voir API.md « Opération ») |
 | `GET /internal/v1/wallets/{w}/operations` | achats et ventes, également utilisé par les fonctions hébergées |
 | `GET /internal/v1/volume/search` | volumes en devise native depuis les bougies THP2 |
 | `GET /internal/v1/events?after_seq&limit[&type][&market]` | publication live volatile, `publishSeq` croissant dans un processus ; `market=true` ajoute `market` (réserves après la ligne, frais, signataire) aux trades, absent par défaut (les événements de pool l'ont toujours) ; sans `type` (ou `trade`) les trades seuls, au format inchangé ; `type=poolEvent` les événements de pool seuls (`{"type":"poolEvent","kind","code",…}`, gardés 20 000 au plus contre 10 000 trades) ; `type=all` les deux, fusionnés. Trades et événements partagent la numérotation : une page filtrée saute des numéros, `scannedSeq` dit jusqu'où le filtre a tout vu |
@@ -60,6 +60,13 @@ son heure : une heure ordonnée entre deux pages garde l'ordre fournisseur
 jusqu'à la fin de la pagination ; un `order.t2` de l'heure du curseur qui
 n'est plus courant donne `409 cursor_expired`. Règles détaillées :
 [API.md](API.md#ordre-on-chain). La gateway transmet `order`.
+
+`with_checks=true` (opérations d'un token ou d'un wallet, `totals`,
+`volume/search`) ajoute `coverage.checks`, calculé par heure scellée
+(`derived/<heure>/checks.t2`, écrit par `thp2-derived fill`) ; absent sans le
+paramètre, et `coverage.complete` n'en dépend jamais. Définitions :
+[FUNCTIONS.md](FUNCTIONS.md#vérifications-de-complétude-coveragechecks). La
+gateway transmet `with_checks`.
 
 `volume/search` décode les bougies journalières des tokens concernés. Pour une
 fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
@@ -163,7 +170,20 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
   partie antérieure au trou, lue quand elle était complète. Le client doit donc
   traiter `provisional` comme révisable et relire après `cursor_expired`.
-* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` ajoute à une
+* **Lignes du direct gardées au rescellement.** Quand une heure scellée
+  depuis le direct (WebSocket) est réimportée depuis l'archive du
+  fournisseur (réparation d'un trou, patch de la chaîne), les lignes que le
+  direct avait et que l'archive n'a pas sont gardées : elles suivent les
+  lignes de l'archive et du patch (`_archiveLine` après eux), avec
+  `"_repairedFrom": "live"` (aucun autre champ nouveau). Une ligne est « dans
+  l'archive » si l'archive a une ligne du même pool, bloc et signataire et de
+  même signature, ou, quand le magasin a perdu les signatures (après 2 h),
+  de même `txIndex`, même sorte d'action et des montants à 3 % près (les deux
+  règles de montants du fournisseur). Une ligne qu'un patch de la chaîne a
+  aussi n'est pas gardée deux fois. `source-report.json` compte
+  `live_rows_kept`. Le journal scellé d'une heure qui attend une réparation de
+  trou est gardé jusqu'à elle (3 jours au plus) au lieu de 2 h.
+* **Lignes réparées depuis la chaîne.** `history2 chain-backfill` (ou, heure par heure, `chain-repair`) ajoute à une
   heure scellée des trades que PumpAPI n'a jamais envoyés (transactions
   ré-atterries après un slot sauté, premier trade des mints froids au
   redémarrage du 21 novembre ~14:44:57 UTC), au format exact des lignes

@@ -1067,6 +1067,135 @@ fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> 
     Ok(())
 }
 
+/// Open hours as a collector publishes them: `hours` indexed up to `until`.
+struct FakeOpen {
+    hours: std::collections::BTreeSet<i64>,
+    until: Option<i64>,
+}
+impl token_history::serve::open::LiveCurves for FakeOpen {
+    fn coverage(
+        &self,
+        _: &std::collections::HashMap<i64, String>,
+    ) -> token_history::serve::open::LiveCoverage {
+        token_history::serve::open::LiveCoverage {
+            hours: self.hours.clone(),
+            until: self.until,
+        }
+    }
+    fn each_curves(
+        &self,
+        _: &std::collections::BTreeSet<i64>,
+        _: &mut dyn FnMut(&str, &token_history::history::Curves) -> Result<()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn summary(
+        &self,
+        _: &std::collections::BTreeSet<i64>,
+        _: &str,
+    ) -> token_history::serve::open::Summary {
+        token_history::serve::open::Summary {
+            curves: Vec::new(),
+            created: None,
+        }
+    }
+}
+
+/// Router trades: the operation names the wallet whose tokens moved
+/// (`recipient` for a buy, `source` for a sell) next to the unchanged
+/// `trader`; the transfers carry the hop with `derivedFrom: "routerHop"`
+/// (a hop the provider also sent as a transfer, in an open hour's journal,
+/// once). Rows without it have neither field.
+#[test]
+fn router_trades_name_the_owner_and_their_hops_are_transfers() -> Result<()> {
+    use token_history::transfers::*;
+    const SIGNER: &str = "44gphomgwHFbjcMLdP2T8RjaDp4RaAHvFnom9cUURs63";
+    let mut buy = row(1, true);
+    buy["breakdown"][0]["recipient"] = SIGNER.into();
+    let mut sell = row(2, false);
+    sell["breakdown"][0]["source"] = SIGNER.into();
+    let plain = row(3, true);
+    let dir = fixture(&[buy, sell, plain])?;
+    let d = dir.path();
+    let mut s = Store::snapshot(d)?;
+    let window = format!("since_ms={}&until_ms={}", START, START + 2 * query::HOUR);
+    let hour = format!("since_ms={}&until_ms={}", START, START + query::HOUR);
+    let ops = query::token_operations(&mut s, MINT, &parse_query(&hour))?;
+    let items = ops["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{ops}");
+    for i in items {
+        assert_eq!(i["trader"], WALLET);
+    }
+    assert_eq!(items[0]["recipient"], SIGNER);
+    assert!(items[0].get("source").is_none());
+    assert_eq!(items[1]["source"], SIGNER);
+    assert!(items[2].get("recipient").is_none() && items[2].get("source").is_none());
+
+    let t = |slot: u64, kind: Option<&str>| TransferRow {
+        slot,
+        time_ms: START + query::HOUR + slot as i64,
+        mint: MINT.into(),
+        from: WALLET.into(),
+        to: SIGNER.into(),
+        amount: "1000.5".into(),
+        signer: Some(SIGNER.into()),
+        signature: Some(format!("s{slot}")),
+        kind: kind.map(str::to_owned),
+    };
+    append_live_transfers(
+        d,
+        HOUR + 1,
+        &[t(5, None), t(5, Some("routerHop")), t(6, Some("routerHop"))],
+    )?;
+    let open = token_history::serve::open::OpenHours::new();
+    let slots = |v: &Value| -> Vec<(u64, Value)> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["slot"].as_u64().unwrap(), i["derivedFrom"].clone()))
+            .collect()
+    };
+    // Default: no hop (the answer an existing caller had).
+    let all = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
+    assert_eq!(slots(&all), [(5, Value::Null)], "{all}");
+    // A hop is not counted in `limit` when not asked.
+    let one = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&limit=1")),
+    )?;
+    assert_eq!(
+        (slots(&one).len(), &one["truncated"]),
+        (1, &json!(false)),
+        "{one}"
+    );
+    // Opt-in.
+    let all = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&with_router_hops=true")),
+    )?;
+    assert_eq!(
+        slots(&all),
+        [(5, Value::Null), (6, json!("routerHop"))],
+        "{all}"
+    );
+    let bad = query::token_transfers(
+        &mut s,
+        &open,
+        d,
+        MINT,
+        &parse_query(&format!("{window}&with_router_hops=yes")),
+    );
+    assert!(bad.is_err());
+    Ok(())
+}
+
 /// `GET /internal/v1/tokens/{mint}/transfers`: sealed hours from their
 /// sidecars (a sealed hour without `transfers.t2` from its live journal),
 /// open hours from theirs, in slot order; burns with their coverage;
@@ -1086,6 +1215,7 @@ fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
         amount: amount.into(),
         signer: None,
         signature: Some(format!("s{slot}")),
+        kind: None,
     };
     write_transfers_file(
         &transfers_path(d, HOUR),
@@ -1105,7 +1235,10 @@ fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
     write_burns_file(&burns_path(d, HOUR), 10, 12, vec![burn], 3)?;
     // The next hour is open: its live journal.
     append_live_transfers(d, HOUR + 1, &[t(20, START + query::HOUR + 5, "3")])?;
-    let open = token_history::serve::open::OpenHours::new();
+    let open = FakeOpen {
+        hours: [HOUR + 1].into(),
+        until: Some(START + 2 * query::HOUR),
+    };
     let mut s = Store::snapshot(d)?;
     let window = format!("since_ms={}&until_ms={}", START, START + 2 * query::HOUR);
     let all = query::token_transfers(&mut s, &open, d, MINT, &parse_query(&window))?;
@@ -1204,6 +1337,55 @@ fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
     assert_eq!(gap["complete"], false);
     assert_eq!(gap["corruptHours"], json!([]));
 
+    // `with_checks=true`: an unsealed hour that is not an indexed open hour
+    // is not covered, nor an open hour indexed short of the window's end.
+    // Without it, the response is as before (unsealed hours covered, no
+    // `gaps`).
+    let no_open = FakeOpen {
+        hours: Default::default(),
+        until: None,
+    };
+    let plain = &parse_query(&window);
+    let w = &parse_query(&format!("{window}&with_checks=true"));
+    write_transfers_file(
+        &transfers_path(d, HOUR),
+        vec![t(10, START + 1_000, "1.5")],
+        3,
+    )?;
+    let r = query::token_transfers(&mut s, &no_open, d, MINT, plain)?;
+    assert_eq!(r["transfersCoverage"]["coveredHours"], 2);
+    assert_eq!(r["complete"], true);
+    assert!(r.get("gaps").is_none());
+    let r = query::token_transfers(&mut s, &no_open, d, MINT, w)?;
+    assert_eq!(r["transfersCoverage"]["coveredHours"], 1);
+    assert_eq!(r["complete"], false);
+    let short = FakeOpen {
+        hours: [HOUR + 1].into(),
+        until: Some(START + query::HOUR + 10),
+    };
+    let r = query::token_transfers(&mut s, &short, d, &unknown, w)?;
+    assert_eq!(r["transfersCoverage"]["coveredHours"], 2);
+    assert_eq!(r["complete"], false);
+    // A collection gap in the window: not complete.
+    let r = query::token_transfers(&mut s, &open, d, &unknown, w)?;
+    assert_eq!(r["complete"], true, "{r}");
+    drop(s);
+    let db = rusqlite::Connection::open(d.join("index.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER, to_ms INTEGER, reason TEXT)",
+    )?;
+    db.execute(
+        "INSERT INTO gaps VALUES (?1, ?2, 'reconnect')",
+        [START + query::HOUR + 1_000, START + query::HOUR + 2_000],
+    )?;
+    let mut s2 = Store::snapshot(d)?;
+    let r = query::token_transfers(&mut s2, &open, d, &unknown, w)?;
+    assert_eq!(r["complete"], false);
+    assert_eq!(r["gaps"].as_array().map(Vec::len), Some(1));
+    let r = query::token_transfers(&mut s2, &open, d, &unknown, plain)?;
+    assert_eq!(r["complete"], true);
+    assert!(r.get("gaps").is_none());
+
     // Parameters.
     let code = |mint: &str, q: &str| {
         query::token_transfers(
@@ -1255,5 +1437,29 @@ fn a_create_without_a_fee_address_has_its_signer_as_creator() -> Result<()> {
     let c = &query::token_info(&mut s, &mint)?["creation"];
     assert_eq!(c["creator"], signer.as_str());
     assert_eq!(c["signer"], signer.as_str());
+    Ok(())
+}
+
+/// `with_checks=true` adds `coverage.checks` (per token on token routes,
+/// market-wide on wallet routes); without it, nothing is read nor added.
+#[test]
+fn with_checks_adds_coverage_checks() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let p = params();
+    let plain = query::token_operations(&mut s, MINT, &p)?;
+    assert!(plain["coverage"].get("checks").is_none());
+    let mut p2 = p.clone();
+    p2.insert("with_checks".into(), "true".into());
+    let v = query::token_operations(&mut s, MINT, &p2)?;
+    let c = &v["coverage"]["checks"];
+    assert_eq!(c["scope"], "token");
+    // No `checks.t2` for the hour: not verified, and said why.
+    assert_eq!(c["hoursWithoutChecks"], 1);
+    assert_eq!(c["verified"], false);
+    assert_eq!(c["reasons"], json!(["hoursWithoutChecks"]));
+    assert_eq!(v["items"], plain["items"]);
+    let w = query::wallet_operations(&mut s, WALLET, &p2)?;
+    assert_eq!(w["coverage"]["checks"]["scope"], "market");
     Ok(())
 }

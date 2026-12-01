@@ -77,6 +77,11 @@ pub struct TransferRow {
     pub signer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// `None`: an SPL transfer the provider reported. `Some("routerHop")`:
+    /// derived from a trade's balances ([`crate::router_hops`]), not an
+    /// instruction of the transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl TransferRow {
@@ -91,6 +96,36 @@ impl TransferRow {
             self.amount.clone(),
         )
     }
+}
+
+/// Drops the router hops ([`crate::router_hops`]) the provider already
+/// reported as a transfer (same signature, slot, mint, from and to: whatever
+/// its amount, the move is known; measured on 2026-11-24 05h: 192 of 1 990
+/// hops, 7 of them with another amount), and a hop given twice. The slot
+/// keeps apart the two landings of a relanded transaction (same
+/// signature). Order kept.
+pub fn drop_duplicate_hops(rows: &mut Vec<TransferRow>) {
+    if !rows.iter().any(|r| r.kind.is_some()) {
+        return;
+    }
+    fn key(r: &TransferRow) -> (Option<&str>, u64, &str, &str, &str) {
+        (
+            r.signature.as_deref(),
+            r.slot,
+            r.mint.as_str(),
+            r.from.as_str(),
+            r.to.as_str(),
+        )
+    }
+    let mut seen: std::collections::HashSet<_> =
+        rows.iter().filter(|r| r.kind.is_none()).map(key).collect();
+    let keep: Vec<bool> = rows
+        .iter()
+        .map(|r| r.kind.is_none() || seen.insert(key(r)))
+        .collect();
+    drop(seen);
+    let mut k = keep.into_iter();
+    rows.retain(|_| k.next().unwrap_or(true));
 }
 
 /// One finalized SPL Token / Token-2022 `Burn` or `BurnChecked` instruction from SQD Portal.
@@ -189,6 +224,7 @@ pub fn extract_pumpapi_transfers(row: &Value) -> Vec<TransferRow> {
             amount,
             signer: signer.clone(),
             signature: signature.clone(),
+            kind: None,
         });
     }
     out
@@ -474,8 +510,10 @@ fn read_all_opt<T: for<'de> Deserialize<'de>>(
 }
 
 /// Writes `transfers/<hour>/transfers.t2` atomically, grouped by mint and sorted
-/// by `(slot, time_ms)`.
+/// by `(slot, time_ms)`. Router hops that repeat a transfer are dropped
+/// ([`drop_duplicate_hops`]).
 pub fn write_transfers_file(path: &Path, mut rows: Vec<TransferRow>, level: i32) -> Result<u64> {
+    drop_duplicate_hops(&mut rows);
     let mut by_mint: BTreeMap<String, Vec<TransferRow>> = BTreeMap::new();
     let (mut slot_min, mut slot_max) = (u64::MAX, 0u64);
     for r in rows.drain(..) {
@@ -812,6 +850,7 @@ mod tests {
                 amount: "12.5".into(),
                 signer: Some("W1".into()),
                 signature: Some("sigB".into()),
+                kind: None,
             },
             TransferRow {
                 slot: 10,
@@ -822,6 +861,7 @@ mod tests {
                 amount: "100".into(),
                 signer: None,
                 signature: None,
+                kind: None,
             },
         ];
         write_transfers_file(&transfers_path(dir.path(), hour), rows, 3).unwrap();
@@ -851,6 +891,54 @@ mod tests {
         assert_eq!(read_all_burns(dir.path(), hour).unwrap().len(), 1);
     }
 
+    /// A hop the provider also sent as a transfer is kept once (the
+    /// provider's, unmarked); a hop given twice once; the others stay, in
+    /// the file with their marker.
+    #[test]
+    fn router_hops_repeating_a_transfer_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let hop = |slot: u64, amount: &str| TransferRow {
+            kind: Some(crate::router_hops::KIND.into()),
+            ..tr("M", slot, amount)
+        };
+        let rows = vec![
+            tr("M", 1, "5.0"),
+            hop(1, "5"),
+            hop(1, "4.9"),
+            hop(2, "7"),
+            hop(2, "7"),
+        ];
+        let path = transfers_path(dir.path(), 7);
+        write_transfers_file(&path, rows, 3).unwrap();
+        let got = read_transfers_for_mint(dir.path(), 7, "M").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].amount.as_str(), got[0].kind.as_deref()),
+            ("5.0", None)
+        );
+        assert_eq!(
+            (got[1].amount.as_str(), got[1].kind.as_deref()),
+            ("7", Some("routerHop"))
+        );
+        // A relanded transaction (same signature, another slot): its hop
+        // stays.
+        let mut rows = vec![tr("M", 1, "5"), hop(1, "5"), hop(1, "5")];
+        rows[2].slot = 3;
+        drop_duplicate_hops(&mut rows);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.slot, r.kind.is_some()))
+                .collect::<Vec<_>>(),
+            [(1, false), (3, true)]
+        );
+        // An old reader's row (no `kind`) still reads.
+        let old: TransferRow = serde_json::from_str(
+            r#"{"slot":1,"time_ms":2,"mint":"M","from":"a","to":"b","amount":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.kind, None);
+    }
+
     fn tr(mint: &str, slot: u64, amount: &str) -> TransferRow {
         TransferRow {
             slot,
@@ -861,6 +949,7 @@ mod tests {
             amount: amount.into(),
             signer: None,
             signature: Some(format!("sig{slot}")),
+            kind: None,
         }
     }
 

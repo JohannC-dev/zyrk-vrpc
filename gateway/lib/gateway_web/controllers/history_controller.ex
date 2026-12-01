@@ -6,19 +6,26 @@ defmodule GatewayWeb.HistoryController do
   """
   use Phoenix.Controller, formats: [:json]
 
-  @window ~w(since_ms until_ms limit cursor allow_partial order market)
+  @window ~w(since_ms until_ms limit cursor allow_partial order market with_checks)
 
   def token_operations(conn, %{"mint" => m} = p),
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/operations", p, @window)
 
   def token_totals(conn, %{"mint" => m} = p),
-    do: proxy(conn, m, "/internal/v1/tokens/#{m}/totals", p, ~w(quote allow_partial))
+    do: proxy(conn, m, "/internal/v1/tokens/#{m}/totals", p, ~w(quote allow_partial with_checks))
 
   def token_info(conn, %{"mint" => m} = p),
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/info", p, [])
 
   def token_transfers(conn, %{"mint" => m} = p),
-    do: proxy(conn, m, "/internal/v1/tokens/#{m}/transfers", p, ~w(since_ms until_ms limit))
+    do:
+      proxy(
+        conn,
+        m,
+        "/internal/v1/tokens/#{m}/transfers",
+        p,
+        ~w(since_ms until_ms limit with_checks with_router_hops)
+      )
 
   def wallet_buys(conn, %{"wallet" => w} = p),
     do: proxy(conn, w, "/internal/v1/wallets/#{w}/buys", p, @window)
@@ -30,7 +37,7 @@ defmodule GatewayWeb.HistoryController do
         nil,
         "/internal/v1/volume/search",
         p,
-        ~w(since until min max currency quote limit cursor allow_partial)
+        ~w(since until min max currency quote limit cursor allow_partial with_checks)
       )
 
   defp proxy(conn, addr, path, params, allowed) do

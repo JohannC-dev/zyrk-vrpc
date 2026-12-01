@@ -103,10 +103,23 @@ pub(super) fn patch_path(dir: &Path, name: &str) -> std::path::PathBuf {
 /// without patch. Every row must be a chain row the import accepts.
 /// The patch rows as the import emits them: projected, numbered after the
 /// archive's `lines` lines.
+#[cfg(test)]
 pub(super) fn patch_rows(patch: &[Value], lines: u64) -> Result<Vec<Value>> {
+    Ok(patch_rows_hops(patch, lines)?
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect())
+}
+
+/// [`patch_rows`] with each row's router hops (from the balances
+/// [`rows_from_tx`] takes from `getTransaction`).
+pub(super) fn patch_rows_hops(
+    patch: &[Value],
+    lines: u64,
+) -> Result<Vec<(Value, Vec<token_history::transfers::TransferRow>)>> {
     let mut out = Vec::with_capacity(patch.len());
     for (k, row) in patch.iter().enumerate() {
-        if let Some(r) = project_archive(lines + 1 + k as u64, row.clone())? {
+        if let Some(r) = project_archive_hops(lines + 1 + k as u64, row.clone())? {
             out.push(r);
         }
     }
@@ -206,7 +219,7 @@ fn row_key(r: &Value) -> (String, String) {
 fn request_reseal(dir: &Path, h: i64, sha: &str) -> Result<bool> {
     let path = dir.join("live").join("repair_requests");
     let key = (h, format!("{REQUEST_TAG}{}", &sha[..8]));
-    if repair_keys(&fs::read_to_string(&path).unwrap_or_default()).contains(&key) {
+    if requested(dir, h, sha) {
         return Ok(false);
     }
     fs::create_dir_all(dir.join("live"))?;
@@ -441,13 +454,16 @@ impl Rpc {
         // a forbidden or malformed request) is not retried.
         if code != 200 {
             if code == 429 || code >= 500 {
-                bail!("HTTP {code}");
+                return Err(RpcDown(format!("HTTP {code}")).into());
             }
-            return Err(BadRequest(format!(
+            let m = format!(
                 "HTTP {code} from {}",
                 token_history::order::finality::host_of(url)
-            ))
-            .into());
+            );
+            if code == 401 || code == 403 {
+                return Err(Denied(m).into());
+            }
+            return Err(BadRequest(m).into());
         }
         let v: Value = r
             .body_mut()
@@ -499,7 +515,12 @@ impl Rpc {
                         self.current = i;
                         return Ok(v);
                     }
-                    Err(e) if e.downcast_ref::<BadRequest>().is_some() => return Err(e),
+                    Err(e)
+                        if e.downcast_ref::<BadRequest>().is_some()
+                            || e.downcast_ref::<Denied>().is_some() =>
+                    {
+                        return Err(e);
+                    }
                     Err(e) if e.downcast_ref::<Unavailable>().is_some() => unavailable += 1,
                     Err(e) => {
                         self.retries += 1;
@@ -519,11 +540,11 @@ impl Rpc {
             if nulls + unavailable == self.urls.len() {
                 bail!("{method}: missing in the long-term storage of every RPC");
             }
-            ensure!(
-                started.elapsed() < self.max_wait,
-                "no RPC answered {method} for {:?}",
-                self.max_wait
-            );
+            if started.elapsed() >= self.max_wait {
+                return Err(
+                    RpcDown(format!("no RPC answered {method} for {:?}", self.max_wait)).into(),
+                );
+            }
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_secs(60));
         }
@@ -547,6 +568,27 @@ impl std::fmt::Display for BadRequest {
     }
 }
 impl std::error::Error for BadRequest {}
+
+/// The RPC refuses this client (HTTP 401 or 403: a bad or missing key).
+#[derive(Debug)]
+pub(super) struct Denied(pub String);
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Denied {}
+
+/// The RPC overloaded or down: no node answered, or an overload or server
+/// error (HTTP 429, 5xx).
+#[derive(Debug)]
+pub(super) struct RpcDown(pub String);
+impl std::fmt::Display for RpcDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RpcDown {}
 
 /// RPC answers kept by request (`method params`): small ones loaded from
 /// cache or fixture files (JSON lines `{"k": key, "r": result}`), the
@@ -779,6 +821,26 @@ impl Calls {
             before.is_some() && until.is_some(),
         )?;
         Ok(v.as_array().context("signature list")?.clone())
+    }
+
+    /// Requests sent to the live RPC so far.
+    pub(super) fn requests(&self) -> u64 {
+        self.live.as_ref().map_or(0, |r| r.requests)
+    }
+
+    /// Slots of `from..=to` with a finalized block (`getBlocks`).
+    pub(super) fn finalized_blocks(&mut self, from: u64, to: u64) -> Result<Vec<u64>> {
+        let v = self.get(
+            "getBlocks",
+            json!([from, to, {"commitment": "finalized"}]),
+            false,
+            true,
+        )?;
+        v.as_array()
+            .context("block list")?
+            .iter()
+            .map(|s| s.as_u64().context("slot"))
+            .collect()
     }
 
     pub(super) fn stats(&self) -> Value {
@@ -1139,10 +1201,58 @@ pub(super) fn rows_from_tx(
                 o.remove("txIndex");
             }
         }
+        // Token balances of the row's mint by owner, in the provider's
+        // shape: the import derives the router hops from them
+        // (`token_history::router_hops`); its projection drops them.
+        let traders: Vec<&str> = ops.iter().map(|op| op.trader.as_str()).collect();
+        let (pre, post) = chain_balances(meta, mint, signer, &traders);
+        o.insert("preBalances".into(), pre);
+        o.insert("postBalances".into(), post);
         o.insert(REPAIRED_FROM.into(), REPAIRED_CHAIN.into());
         rows.push(row);
     }
     Ok((rows, skipped))
+}
+
+/// `preBalances` / `postBalances` of a chain row: `{owner: {mint: amount}}`
+/// from `pre/postTokenBalances` (exact decimal text), plus the signer and
+/// the traders on both sides (an owner without a token account of `mint`
+/// in the transaction kept its balance: listed empty).
+fn chain_balances(meta: &Value, mint: &str, signer: &str, traders: &[&str]) -> (Value, Value) {
+    let side = |k: &str| {
+        let mut m = serde_json::Map::new();
+        for w in std::iter::once(signer).chain(traders.iter().copied()) {
+            m.entry(w).or_insert_with(|| json!({}));
+        }
+        for b in meta[k].as_array().into_iter().flatten() {
+            let (Some(owner), Some(amount)) = (
+                b["owner"].as_str(),
+                b["uiTokenAmount"]["uiAmountString"].as_str(),
+            ) else {
+                continue;
+            };
+            if b["mint"].as_str() != Some(mint) {
+                continue;
+            }
+            let e = m.entry(owner).or_insert_with(|| json!({}));
+            // Two accounts of one owner: their total.
+            let prev = e[mint]
+                .as_str()
+                .and_then(|s| token_history::history::dec(&Value::String(s.into())));
+            let add = token_history::history::dec(&Value::String(amount.into()));
+            let total = match (prev, add) {
+                (Some((a, sa)), Some((b, sb))) => {
+                    let s = sa.max(sb);
+                    let up = |n: i128, f: u32| n * 10i128.pow(s - f);
+                    token_history::history::dec_text(up(a, sa) + up(b, sb), s)
+                }
+                _ => amount.to_owned(),
+            };
+            e[mint] = total.into();
+        }
+        Value::Object(m)
+    };
+    (side("preTokenBalances"), side("postTokenBalances"))
 }
 
 // ---- archive hours ---------------------------------------------------------------
@@ -1404,7 +1514,7 @@ pub(super) fn load_archive(path: &Path, hour: i64, want: &Want) -> Result<Archiv
 /// Archive files of a run: local copies, the store's archive cache
 /// ([`ARCHIVE_CACHE`], kept for the seals the run asks for, up to `cap`
 /// bytes), or downloads to `work` deleted after use.
-struct Archives<'a> {
+pub(super) struct Archives<'a> {
     store: &'a Path,
     work: &'a Path,
     local: HashMap<String, std::path::PathBuf>,
@@ -1416,6 +1526,23 @@ struct Archives<'a> {
 }
 
 impl Archives<'_> {
+    pub(super) fn new<'a>(
+        store: &'a Path,
+        work: &'a Path,
+        local: HashMap<String, std::path::PathBuf>,
+        cap: u64,
+        offline: bool,
+    ) -> Archives<'a> {
+        Archives {
+            store,
+            work,
+            local,
+            cap,
+            offline,
+            unused: BTreeSet::new(),
+        }
+    }
+
     fn cache_bytes(&self) -> u64 {
         fs::read_dir(self.store.join(ARCHIVE_CACHE))
             .map(|rd| {
@@ -1463,7 +1590,7 @@ impl Archives<'_> {
     }
 
     /// Copies of hours that got no seal request: deleted.
-    fn tidy(&mut self, sealed: &BTreeSet<i64>) {
+    pub(super) fn tidy(&mut self, sealed: &BTreeSet<i64>) {
         for h in std::mem::take(&mut self.unused) {
             if !sealed.contains(&h) {
                 drop_cached_archive(self.store, &hour_name(h * HOUR_MS));
@@ -1597,7 +1724,40 @@ pub(super) enum Candidate {
 }
 
 impl Candidate {
-    fn key(&self) -> String {
+    /// The candidate as [`parse_candidate`] reads it.
+    pub(super) fn to_json(&self) -> Value {
+        match self {
+            Candidate::Relanded {
+                hour,
+                skipped_slot,
+                signatures,
+            } => {
+                let mut v = json!({"kind": "relanded", "hour": hour, "skippedSlot": skipped_slot});
+                if let Some(s) = signatures {
+                    v["signatures"] = json!(s);
+                }
+                v
+            }
+            Candidate::Break {
+                hour,
+                mint,
+                pool,
+                prev_slot,
+                next_slot,
+                prev_sig,
+                next_sig,
+                prev_ms,
+                reserve_diff,
+            } => json!({"kind": "break", "hour": hour, "mint": mint, "pool": pool,
+                "prevSlot": prev_slot, "nextSlot": next_slot, "prevSig": prev_sig,
+                "nextSig": next_sig, "prevMs": prev_ms, "reserveDiff": reserve_diff}),
+            Candidate::MissedBlock { hour, slot } => {
+                json!({"kind": "missedBlock", "hour": hour, "slot": slot})
+            }
+        }
+    }
+
+    pub(super) fn key(&self) -> String {
         match self {
             Candidate::Relanded {
                 hour,
@@ -1813,7 +1973,16 @@ fn collect_relanded(
                 .push(json!({"signature": sig, "slot": slot, "skipped": "failed on chain"}));
             continue;
         }
-        let pools = trade_pools(&tx, 0)?;
+        // One transaction the decoder refuses (truncated logs) must not
+        // cost the other transactions of the slot.
+        let pools = match trade_pools(&tx, 0) {
+            Ok(p) => p,
+            Err(e) => {
+                out.notes.push(json!({"signature": sig, "slot": slot,
+                    "skipped": format!("not decodable: {e:#}")}));
+                continue;
+            }
+        };
         // The phantom row of the same transaction and pool, else the
         // store's row of the pool at the skipped slot (the phantom too).
         let mut templates = BTreeMap::new();
@@ -2129,33 +2298,105 @@ fn refresh(row: &mut Value, pool_row: Option<&Value>, quote: Option<&Value>, sol
 
 /// Every patch of the store whose request (`<hour> chain:<sha8>`) is not in
 /// `live/repair_requests` is asked; how many were.
-fn request_all_patches(dir: &Path) -> Result<usize> {
+fn request_all_patches(dir: &Path, settled_ms: i64) -> Result<usize> {
+    Ok(request_patches(dir, settled_ms, None, None)?.asked)
+}
+
+/// Whether the patch rows of an hour are held back from a request.
+pub(super) type Hold<'a> = dyn Fn(i64, &[Value]) -> bool + 'a;
+
+/// What [`request_patches`] did.
+pub(super) struct Requested {
+    /// Seals asked now.
+    pub asked: usize,
+    /// Hours whose patch now has its request (asked now or before) or is
+    /// gone.
+    pub handled: Vec<i64>,
+    /// Hours held back by `hold` (no request for the patch as it is).
+    pub held: Vec<i64>,
+}
+
+/// Whether the seal of hour `h` with the patch `sha` is already asked.
+pub(super) fn requested(dir: &Path, h: i64, sha: &str) -> bool {
+    let key = (h, format!("{REQUEST_TAG}{}", &sha[..8]));
+    repair_keys(&fs::read_to_string(dir.join("live").join("repair_requests")).unwrap_or_default())
+        .contains(&key)
+}
+
+/// Asks a seal for each patch without its request, among those unchanged
+/// for at least `settled_ms` (file time) and, with `only`, of these hours
+/// alone (`chain-repair` asks only for the patches it wrote). A patch whose
+/// rows `hold` refuses (rows of another writer: a manual `chain-backfill
+/// --no-request`) is not asked; it is handled once someone else asked it.
+pub(super) fn request_patches(
+    dir: &Path,
+    settled_ms: i64,
+    only: Option<&BTreeSet<i64>>,
+    hold: Option<&Hold>,
+) -> Result<Requested> {
     let mut asked = 0;
+    let mut handled = Vec::new();
+    let mut held = Vec::new();
+    if let Some(o) = only {
+        // Patches gone (removed by hand, past the retention).
+        handled.extend(
+            o.iter()
+                .copied()
+                .filter(|h| !patch_path(dir, &hour_name(h * HOUR_MS)).exists()),
+        );
+    }
     let Ok(rd) = fs::read_dir(dir.join(PATCH_DIR)) else {
-        return Ok(0);
+        return Ok(Requested {
+            asked: 0,
+            handled,
+            held,
+        });
     };
     let mut names: Vec<String> = rd
         .flatten()
+        .filter(|e| {
+            settled_ms <= 0
+                || e.metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d.as_millis() as i64 >= settled_ms)
+        })
         .filter_map(|e| {
             e.file_name()
                 .to_str()?
                 .strip_suffix(".jsonl")
-                .filter(|n| hour_id(n).is_ok())
+                .filter(|n| hour_id(n).is_ok_and(|h| only.is_none_or(|o| o.contains(&h))))
                 .map(str::to_owned)
         })
         .collect();
     names.sort();
     for name in names {
+        let h = hour_id(&name)?;
         match read_patch(dir, &name) {
-            Ok(Some((_, sha))) => asked += usize::from(request_reseal(dir, hour_id(&name)?, &sha)?),
-            Ok(None) => {}
+            Ok(Some((rows, sha))) if hold.is_some_and(|f| f(h, &rows)) => {
+                if requested(dir, h, &sha) {
+                    handled.push(h);
+                } else {
+                    held.push(h);
+                }
+            }
+            Ok(Some((_, sha))) => {
+                asked += usize::from(request_reseal(dir, h, &sha)?);
+                handled.push(h);
+            }
+            Ok(None) => handled.push(h),
             Err(e) => eprintln!(
                 "{}",
                 json!({"chain_patch_refused": name, "error": format!("{e:#}")})
             ),
         }
     }
-    Ok(asked)
+    Ok(Requested {
+        asked,
+        handled,
+        held,
+    })
 }
 
 /// Global (signature, poolId) of every patch row of the store.
@@ -2196,9 +2437,17 @@ fn build_found(
     // Transactions and their pools (decoded once).
     let mut txs: Vec<Option<Pools>> = Vec::with_capacity(found.len());
     for f in found {
+        // A transaction not read now (RPC down) waits for the next run.
         let tx = match &f.tx {
             Some(t) => Some(t.clone()),
-            None => calls.transaction(&f.sig)?,
+            None => match calls.transaction(&f.sig) {
+                Ok(t) => t,
+                Err(e) => {
+                    notes.push(json!({"signature": f.sig, "waiting": format!("{e:#}")}));
+                    txs.push(None);
+                    continue;
+                }
+            },
         };
         txs.push(match tx {
             Some(tx) => match trade_pools(&tx, f.tx_index.unwrap_or(0)) {
@@ -2237,10 +2486,19 @@ fn build_found(
     let mut ev: Vec<Evidence> = (0..found.len()).map(|_| Evidence::default()).collect();
     let mut published: Vec<bool> = vec![false; found.len()];
     for (h, w) in wants {
-        let Some(a) = arch.load(h, &w)? else {
-            notes
-                .push(json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}));
-            continue;
+        let a = match arch.load(h, &w) {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                notes.push(
+                    json!({"hour": hour_name(h * HOUR_MS), "note": "archive not published yet"}),
+                );
+                continue;
+            }
+            // Its transactions wait for the next run (not built).
+            Err(e) => {
+                notes.push(json!({"hour": hour_name(h * HOUR_MS), "waiting": format!("archive not read: {e:#}")}));
+                continue;
+            }
         };
         for &i in &by_hour[&h] {
             let f = &found[i];
@@ -2296,9 +2554,13 @@ fn build_found(
         }
         let tx = match &f.tx {
             Some(t) => t.clone(),
-            None => match calls.transaction(&f.sig)? {
-                Some(t) => t,
-                None => continue,
+            None => match calls.transaction(&f.sig) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => {
+                    notes.push(json!({"signature": f.sig, "waiting": format!("{e:#}")}));
+                    continue;
+                }
             },
         };
         let tx = &tx;
@@ -2373,13 +2635,13 @@ fn build_found(
 /// The work files of a run: what phase 1 found (`found` lines), the
 /// candidates finished (`done`) and the transactions turned into patch rows
 /// (`applied`), one JSON line each, appended durably.
-struct Journal {
+pub(super) struct Journal {
     path: std::path::PathBuf,
     file: File,
 }
 
 impl Journal {
-    fn open(path: std::path::PathBuf) -> Result<Journal> {
+    pub(super) fn open(path: std::path::PathBuf) -> Result<Journal> {
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2393,7 +2655,37 @@ impl Journal {
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     }
-    fn write(&mut self, lines: &[Value]) -> Result<()> {
+    pub(super) fn bytes(&self) -> u64 {
+        fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Rewrites the journal with what still matters: the transactions found
+    /// and not applied, and the done keys of candidates in `queued`.
+    pub(super) fn compact(&mut self, queued: &HashSet<String>) -> Result<()> {
+        let lines = self.lines();
+        let applied: HashSet<&str> = lines.iter().filter_map(|v| v["applied"].as_str()).collect();
+        let keep: Vec<&Value> = lines
+            .iter()
+            .filter(|v| match (v.get("found"), v["done"].as_str()) {
+                (Some(f), _) => !applied.contains(f["sig"].as_str().unwrap_or("")),
+                (None, Some(k)) => queued.contains(k),
+                _ => false,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for l in keep {
+            serde_json::to_writer(&mut out, l)?;
+            out.push(b'\n');
+        }
+        let tmp = self.path.with_extension("compact");
+        fs::write(&tmp, &out)?;
+        File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        Ok(())
+    }
+
+    pub(super) fn write(&mut self, lines: &[Value]) -> Result<()> {
         let mut out = Vec::new();
         for l in lines {
             serde_json::to_writer(&mut out, l)?;
@@ -2403,6 +2695,52 @@ impl Journal {
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+/// (signature, block time in s) of each transaction found and not applied.
+/// Every transaction of the journal still found in it (applied or not):
+/// signature and block time (s).
+pub(super) fn found_all(j: &Journal) -> Vec<(String, i64)> {
+    j.lines()
+        .iter()
+        .filter_map(|v| {
+            let f = v.get("found")?;
+            Some((
+                f["sig"].as_str()?.to_owned(),
+                f["block_time"].as_i64().unwrap_or(0),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn found_entries(j: &Journal) -> Vec<(String, i64)> {
+    let lines = j.lines();
+    let applied: HashSet<&str> = lines.iter().filter_map(|v| v["applied"].as_str()).collect();
+    lines
+        .iter()
+        .filter_map(|v| {
+            let f = v.get("found")?;
+            let sig = f["sig"].as_str()?;
+            (!applied.contains(sig))
+                .then(|| (sig.to_owned(), f["block_time"].as_i64().unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// Notes appended to `notes.jsonl`, tagged by run (collect and apply alike).
+fn append_notes(work: &Path, notes: &[Value]) -> Result<()> {
+    let run_id = format!("{}-{}", now_ms(), std::process::id());
+    append_lines(
+        &work.join("notes.jsonl"),
+        &notes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n["run"] = run_id.clone().into();
+                n.to_string()
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn note(notes: &mut Vec<Value>, key: &str, mut n: Value) {
@@ -2477,7 +2815,6 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let dry = flag("--dry-run");
     let mut journal = Journal::open(work.join("found.jsonl"))?;
     let mut notes: Vec<Value> = Vec::new();
     let mut summary = json!({});
@@ -2509,159 +2846,24 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             a.opt("--candidates").is_some() || a.opt("--from-order").is_some(),
             "chain-backfill needs --candidates FILE, --from-order HOURS or --apply-only"
         );
-        let done: HashSet<String> = journal
-            .lines()
-            .into_iter()
-            .filter_map(|v| v["done"].as_str().map(str::to_owned))
-            .collect();
-        let before = cands.len();
-        cands.retain(|c| !done.contains(&c.key()));
-        // Relanded candidates without signatures: the phantom rows of their
-        // slots, from their hour's archive (each hour read once).
-        let mut phantoms: HashMap<(i64, u64), Vec<Value>> = HashMap::new();
-        let mut need: BTreeMap<i64, Want> = BTreeMap::new();
-        for c in &cands {
-            if let Candidate::Relanded {
-                hour,
-                skipped_slot,
-                signatures: None,
-            } = c
-            {
-                need.entry(*hour).or_default().slots.insert(*skipped_slot);
-            }
-        }
-        for (h, w) in need {
-            if let Some(a) = arch.load(h, &w)? {
-                for s in w.slots {
-                    phantoms.insert((h, s), a.at_slots.get(&s).cloned().unwrap_or_default());
-                }
-            }
-        }
-        // Ordered so that the store templates of one hour are read together.
-        cands.sort_by_key(|c| match c {
-            Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
-            Candidate::Relanded { hour, .. } => (*hour, String::new()),
-            Candidate::MissedBlock { hour, slot } => (hour.unwrap_or(0), slot.to_string()),
-        });
-        let mut templates = Templates::open(dir);
-        let max_pages: usize = a.num("--max-pages", 50)?;
-        let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
-        let t0 = Instant::now();
-        for (k, c) in cands.iter().enumerate() {
-            let key = c.key();
-            let r = match c {
-                Candidate::Relanded {
-                    hour,
-                    skipped_slot,
-                    signatures,
-                } => {
-                    let ph = phantoms
-                        .get(&(*hour, *skipped_slot))
-                        .cloned()
-                        .unwrap_or_default();
-                    let sigs: Vec<String> = match signatures {
-                        Some(s) => s.clone(),
-                        None => {
-                            let mut seen = HashSet::new();
-                            ph.iter()
-                                .filter_map(|r| r["signature"].as_str().map(str::to_owned))
-                                .filter(|s| seen.insert(s.clone()))
-                                .collect()
-                        }
-                    };
-                    collect_relanded(
-                        &mut calls,
-                        &mut templates,
-                        &key,
-                        *hour,
-                        *skipped_slot,
-                        &sigs,
-                        &ph,
-                    )
-                }
-                Candidate::Break {
-                    hour,
-                    mint,
-                    pool,
-                    prev_slot,
-                    next_slot,
-                    prev_sig,
-                    next_sig,
-                    prev_ms,
-                    reserve_diff,
-                } => collect_break(
-                    &mut calls,
-                    &mut templates,
-                    &key,
-                    *hour,
-                    mint,
-                    pool,
-                    (*prev_slot, *next_slot),
-                    (prev_sig, next_sig),
-                    (*prev_ms, *reserve_diff),
-                    max_pages,
-                ),
-                Candidate::MissedBlock { slot, .. } => {
-                    collect_missed_block(&mut calls, &mut templates, &key, *slot)
-                }
-            };
-            match r {
-                Ok(o) => {
-                    for n in o.notes {
-                        note(&mut notes, &key, n);
-                    }
-                    found_n += o.found.len();
-                    let mut lines: Vec<Value> = o
-                        .found
-                        .iter()
-                        .map(|f| Ok(json!({"found": serde_json::to_value(f)?})))
-                        .collect::<Result<_>>()?;
-                    if o.complete {
-                        lines.push(json!({"done": key}));
-                    } else {
-                        incomplete += 1;
-                    }
-                    journal.write(&lines)?;
-                }
-                // A refused key stops the run (every candidate would fail).
-                Err(e)
-                    if ["HTTP 401", "HTTP 403"]
-                        .iter()
-                        .any(|c| format!("{e:#}").contains(c)) =>
-                {
-                    return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
-                }
-                Err(e) => {
-                    failed += 1;
-                    note(&mut notes, &key, json!({"error": format!("{e:#}")}));
-                }
-            }
-            if (k + 1) % 100 == 0 {
-                eprintln!(
-                    "{}",
-                    json!({"chain_backfill_progress": k + 1, "of": cands.len(), "found": found_n,
-                        "seconds": t0.elapsed().as_secs_f64(), "rpc": calls.stats()})
-                );
-            }
-        }
-        summary["candidates"] = json!({"given": before, "done_before": before - cands.len(),
-            "searched": cands.len(), "failed": failed, "incomplete": incomplete,
-            "transactions_found": found_n});
+        summary["candidates"] = collect(
+            dir,
+            &mut calls,
+            &mut arch,
+            &mut journal,
+            &mut notes,
+            cands,
+            a.num("--max-pages", 50)?,
+            &mut |_| true,
+        )?
+        .summary;
     }
     if flag("--collect-only") {
+        append_notes(&work, &notes)?;
         summary["rpc"] = calls.stats();
         println!("{summary}");
         return Ok(());
     }
-    // Phase 2, under the patch lock (one writer of the patches at a time).
-    fs::create_dir_all(dir.join(PATCH_DIR))?;
-    let lock = File::create(dir.join(PATCH_DIR).join(".lock"))?;
-    lock.lock()?;
-    let lines = journal.lines();
-    let applied: HashSet<String> = lines
-        .iter()
-        .filter_map(|v| v["applied"].as_str().map(str::to_owned))
-        .collect();
     // `--apply-hours FROM,TO` (hour names): only the transactions whose
     // block is in these hours, so that a batch of seals fits the archive
     // cache (the writer consumes it before the next batch).
@@ -2672,11 +2874,90 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         }
         None => None,
     };
+    let dry = flag("--dry-run");
+    let request = if dry || flag("--no-request") {
+        Request::Never
+    } else {
+        Request::All
+    };
+    let applied = apply(
+        dir,
+        &mut calls,
+        &mut arch,
+        &mut journal,
+        &mut notes,
+        range,
+        dry,
+        request,
+    )?;
+    let sealed = applied.patched;
+    if let Some(o) = applied.summary.as_object() {
+        for (k, v) in o {
+            summary[k] = v.clone();
+        }
+    }
+    arch.tidy(&sealed);
+    append_notes(&work, &notes)?;
+    summary["notes"] = notes.len().into();
+    summary["rpc"] = calls.stats();
+    println!("{summary}");
+    Ok(())
+}
+
+/// When [`apply`] asks the writer to seal the patched hours again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Never,
+    /// Every patch without its request.
+    All,
+}
+
+/// What [`apply`] did: its summary, the hours patched, the transactions
+/// found but not built (archive not published, no template), by signature.
+pub(super) struct Applied {
+    pub summary: Value,
+    pub patched: BTreeSet<i64>,
+    /// The signatures of the rows added to each patch by this run.
+    pub added: BTreeMap<i64, BTreeSet<String>>,
+    /// The signatures of the rows a patch had before this run merged into
+    /// it, when that patch's seal was already asked (by whoever wrote it).
+    pub covered: BTreeMap<i64, BTreeSet<String>>,
+    pub pending: Vec<String>,
+}
+
+/// Phase 2, under the patch lock (one writer of the patches at a time):
+/// the transactions found and not applied (in `range` of block hours) built
+/// into rows over their archive hours, merged into the patches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply(
+    dir: &Path,
+    calls: &mut Calls,
+    arch: &mut Archives,
+    journal: &mut Journal,
+    notes: &mut Vec<Value>,
+    range: Option<(i64, i64)>,
+    dry: bool,
+    request: Request,
+) -> Result<Applied> {
+    fs::create_dir_all(dir.join(PATCH_DIR))?;
+    let lock = File::create(dir.join(PATCH_DIR).join(".lock"))?;
+    lock.lock()?;
+    let lines = journal.lines();
+    let applied: HashSet<String> = lines
+        .iter()
+        .filter_map(|v| v["applied"].as_str().map(str::to_owned))
+        .collect();
     let mut found: Vec<Found> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for v in &lines {
         let Some(f) = v.get("found") else { continue };
-        let f: Found = serde_json::from_value(f.clone())?;
+        let f: Found = match serde_json::from_value(f.clone()) {
+            Ok(f) => f,
+            Err(e) => {
+                notes.push(json!({"skipped": format!("journal line not read: {e}"), "line": f}));
+                continue;
+            }
+        };
         let h = (f.block_time * 1000).div_euclid(HOUR_MS);
         if applied.contains(&f.sig) || range.is_some_and(|(x, y)| h < x || h > y) {
             continue;
@@ -2702,15 +2983,17 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             }
         }
     }
-    let no_request = flag("--no-request");
+    let mut summary = json!({});
     // Patches of an earlier run cut before its requests: asked now.
-    if !dry && !no_request {
-        summary["reseal_requested_earlier_patches"] = request_all_patches(dir)?.into();
+    if request == Request::All {
+        summary["reseal_requested_earlier_patches"] = request_all_patches(dir, 0)?.into();
     }
     let mut seen = patched(dir)?;
-    let (rows, done) = build_found(&mut calls, &mut arch, &found, &mut seen, &mut notes)?;
+    let (rows, mut done) = build_found(calls, arch, &found, &mut seen, notes)?;
     let mut hours = Vec::new();
     let mut sealed = BTreeSet::new();
+    let mut added_sigs: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut covered: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     let store = Store::open(dir).ok();
     for (h, rows) in &rows {
         let name = hour_name(h * HOUR_MS);
@@ -2721,9 +3004,43 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
             hours.push(json!({"hour": name, "rows": rows.len(), "dry_run": true}));
             continue;
         }
-        let (added, refused, sha) = merge_patch(dir, &name, rows)?;
+        if let Ok(Some((old, old_sha))) = read_patch(dir, &name)
+            && requested(dir, *h, &old_sha)
+        {
+            covered.entry(*h).or_default().extend(
+                old.iter()
+                    .filter_map(|r| r["signature"].as_str().map(str::to_owned)),
+            );
+        }
+        // One patch that cannot be written costs only its hour: its
+        // transactions are not applied (tried again by the next run).
+        let (added, refused, sha) = match merge_patch(dir, &name, rows) {
+            Ok(m) => m,
+            Err(e) => {
+                note(
+                    notes,
+                    &name,
+                    json!({"error": format!("patch not written: {e:#}")}),
+                );
+                for r in rows {
+                    if let Some(s) = r["signature"].as_str() {
+                        done.remove(s);
+                    }
+                }
+                hours.push(json!({"hour": name, "rows": rows.len(), "error": format!("{e:#}")}));
+                continue;
+            }
+        };
+        // The rows not refused were added (`seen` kept those already in
+        // a patch out of `rows`).
+        let refused_keys: HashSet<(String, String)> = refused.iter().map(row_key).collect();
+        added_sigs.entry(*h).or_default().extend(
+            rows.iter()
+                .filter(|r| !refused_keys.contains(&row_key(r)))
+                .filter_map(|r| r["signature"].as_str().map(str::to_owned)),
+        );
         for r in refused {
-            note(&mut notes, &name, json!({"refused_row": r}));
+            note(notes, &name, json!({"refused_row": r}));
         }
         sealed.insert(*h);
         hours.push(
@@ -2742,31 +3059,296 @@ pub fn run(dir: &Path, a: &Args) -> Result<()> {
         )?;
         // One request per patched hour, at the end: every hour asked once,
         // stored or not yet (the writer seals it once it is).
-        if !no_request {
-            summary["reseal_requested"] = request_all_patches(dir)?.into();
+        match request {
+            Request::All => summary["reseal_requested"] = request_all_patches(dir, 0)?.into(),
+            Request::Never => {}
         }
     }
     drop(lock);
-    arch.tidy(&sealed);
-    // Appended, by run.
-    let run_id = format!("{}-{}", now_ms(), std::process::id());
-    append_lines(
-        &work.join("notes.jsonl"),
-        &notes
-            .iter()
-            .map(|n| {
-                let mut n = n.clone();
-                n["run"] = run_id.clone().into();
-                n.to_string()
-            })
-            .collect::<Vec<_>>(),
-    )?;
     summary["transactions_built"] = done.len().into();
     summary["hours"] = hours.into();
-    summary["notes"] = notes.len().into();
-    summary["rpc"] = calls.stats();
-    println!("{summary}");
-    Ok(())
+    let pending = found
+        .iter()
+        .map(|f| f.sig.clone())
+        .filter(|s| !done.contains(s))
+        .collect();
+    Ok(Applied {
+        summary,
+        patched: sealed,
+        added: added_sigs,
+        covered,
+        pending,
+    })
+}
+
+/// What [`collect`] did: its summary, the candidates finished, those that
+/// failed, those that wait for a passing cause (tried again later), and
+/// those left for lack of budget.
+pub(super) struct Collected {
+    pub summary: Value,
+    pub done: Vec<String>,
+    /// Failed: the search itself went wrong (counts towards giving up).
+    pub failed: Vec<String>,
+    /// Not finished for a passing cause, not a failure: the RPC overloaded
+    /// or down, the page cap of a break, the archive of a relanded slot
+    /// without signatures not published yet (or not downloaded).
+    pub waiting: Vec<String>,
+    /// The candidates searched (done, failed or waiting).
+    pub tried: Vec<Candidate>,
+    pub left: Vec<Candidate>,
+}
+
+/// An error that says nothing of the candidate: the RPC overloaded, down
+/// or cut, an archive download cut (tried again later, never counted as a
+/// failure). Typed: [`RpcDown`], or a network error of the HTTP client
+/// (timeout, connection failed or cut, host not found, HTTP 429/5xx)
+/// anywhere in the error's chain.
+pub(super) fn is_passing(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind as K;
+    let io_net = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            K::TimedOut
+                | K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::NotConnected
+                | K::BrokenPipe
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+                | K::NetworkDown
+        )
+    };
+    e.chain().any(|c| {
+        if c.is::<RpcDown>() {
+            return true;
+        }
+        if let Some(u) = c.downcast_ref::<ureq::Error>() {
+            return match u {
+                ureq::Error::Timeout(_)
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::HostNotFound => true,
+                ureq::Error::StatusCode(s) => *s == 429 || *s >= 500,
+                ureq::Error::Io(io) => io_net(io),
+                _ => false,
+            };
+        }
+        c.downcast_ref::<std::io::Error>().is_some_and(io_net)
+    })
+}
+
+/// The RPC refuses this client (a refused key: every candidate would fail).
+pub(super) fn is_denied(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Denied>())
+}
+
+/// Phase 1: each candidate not done yet is searched on the chain and its
+/// transactions journaled; `go_on` is asked before each one (a budget).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect(
+    dir: &Path,
+    calls: &mut Calls,
+    arch: &mut Archives,
+    journal: &mut Journal,
+    notes: &mut Vec<Value>,
+    mut cands: Vec<Candidate>,
+    max_pages: usize,
+    go_on: &mut dyn FnMut(&Calls) -> bool,
+) -> Result<Collected> {
+    let done: HashSet<String> = journal
+        .lines()
+        .into_iter()
+        .filter_map(|v| v["done"].as_str().map(str::to_owned))
+        .collect();
+    let before = cands.len();
+    cands.retain(|c| !done.contains(&c.key()));
+    // Relanded candidates without signatures: the phantom rows of their
+    // slots, from their hour's archive, read when the first of them is
+    // searched (within the budget), each hour once: `None` not published,
+    // `Err` not read.
+    type Phantoms = std::result::Result<Option<HashMap<u64, Vec<Value>>>, String>;
+    let mut phantoms: HashMap<i64, Phantoms> = HashMap::new();
+    let sigless = |c: &Candidate| match c {
+        Candidate::Relanded {
+            hour,
+            skipped_slot,
+            signatures: None,
+        } => Some((*hour, *skipped_slot)),
+        _ => None,
+    };
+    // Ordered so that the store templates of one hour are read together.
+    cands.sort_by_key(|c| match c {
+        Candidate::Break { hour, mint, .. } => (*hour, mint.clone()),
+        Candidate::Relanded { hour, .. } => (*hour, String::new()),
+        Candidate::MissedBlock { hour, slot } => (hour.unwrap_or(0), slot.to_string()),
+    });
+    let mut templates = Templates::open(dir);
+    let (mut found_n, mut failed, mut incomplete) = (0usize, 0usize, 0usize);
+    let (mut searched, mut done_now, mut failed_keys) = (0usize, Vec::new(), Vec::new());
+    let (mut waiting, mut unpublished) = (Vec::new(), 0usize);
+    let t0 = Instant::now();
+    for (k, c) in cands.iter().enumerate() {
+        if !go_on(calls) {
+            break;
+        }
+        searched = k + 1;
+        let key = c.key();
+        let mut ph = Vec::new();
+        if let Some((hour, slot)) = sigless(c) {
+            let loaded = phantoms.entry(hour).or_insert_with(|| {
+                let want = Want {
+                    slots: cands[k..]
+                        .iter()
+                        .filter_map(sigless)
+                        .filter(|(h, _)| *h == hour)
+                        .map(|(_, s)| s)
+                        .collect(),
+                    ..Default::default()
+                };
+                match arch.load(hour, &want) {
+                    Ok(a) => Ok(a.map(|a| a.at_slots)),
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            });
+            match loaded {
+                // Not published yet: waits (never done without its phantoms).
+                Ok(None) => {
+                    unpublished += 1;
+                    waiting.push(key.clone());
+                    continue;
+                }
+                Err(e) => {
+                    note(
+                        notes,
+                        &key,
+                        json!({"waiting": format!("archive not read: {e}")}),
+                    );
+                    waiting.push(key.clone());
+                    continue;
+                }
+                Ok(Some(at)) => match at.get(&slot) {
+                    Some(rows) if !rows.is_empty() => ph = rows.clone(),
+                    // Published without a row at the slot: nothing to search
+                    // for; a failure (given up after its attempts), never done.
+                    _ => {
+                        failed += 1;
+                        failed_keys.push(key.clone());
+                        note(
+                            notes,
+                            &key,
+                            json!({"error": "no phantom row at the slot in the archive"}),
+                        );
+                        continue;
+                    }
+                },
+            }
+        }
+        let r = match c {
+            Candidate::Relanded {
+                hour,
+                skipped_slot,
+                signatures,
+            } => {
+                let sigs: Vec<String> = match signatures {
+                    Some(s) => s.clone(),
+                    None => {
+                        let mut seen = HashSet::new();
+                        ph.iter()
+                            .filter_map(|r| r["signature"].as_str().map(str::to_owned))
+                            .filter(|s| seen.insert(s.clone()))
+                            .collect()
+                    }
+                };
+                collect_relanded(
+                    calls,
+                    &mut templates,
+                    &key,
+                    *hour,
+                    *skipped_slot,
+                    &sigs,
+                    &ph,
+                )
+            }
+            Candidate::Break {
+                hour,
+                mint,
+                pool,
+                prev_slot,
+                next_slot,
+                prev_sig,
+                next_sig,
+                prev_ms,
+                reserve_diff,
+            } => collect_break(
+                calls,
+                &mut templates,
+                &key,
+                *hour,
+                mint,
+                pool,
+                (*prev_slot, *next_slot),
+                (prev_sig, next_sig),
+                (*prev_ms, *reserve_diff),
+                max_pages,
+            ),
+            Candidate::MissedBlock { slot, .. } => {
+                collect_missed_block(calls, &mut templates, &key, *slot)
+            }
+        };
+        match r {
+            Ok(o) => {
+                for n in o.notes {
+                    note(notes, &key, n);
+                }
+                found_n += o.found.len();
+                let mut lines: Vec<Value> = o
+                    .found
+                    .iter()
+                    .map(|f| Ok(json!({"found": serde_json::to_value(f)?})))
+                    .collect::<Result<_>>()?;
+                if o.complete {
+                    lines.push(json!({"done": key}));
+                    done_now.push(key.clone());
+                } else {
+                    // The page cap of a long break: tried again later.
+                    incomplete += 1;
+                    waiting.push(key.clone());
+                }
+                journal.write(&lines)?;
+            }
+            // A refused key stops the run (every candidate would fail).
+            Err(e) if is_denied(&e) => {
+                return Err(e.context("the RPC refuses this client: check CHAIN_RPC_URLS"));
+            }
+            Err(e) if is_passing(&e) => {
+                waiting.push(key.clone());
+                note(notes, &key, json!({"waiting": format!("{e:#}")}));
+            }
+            Err(e) => {
+                failed += 1;
+                failed_keys.push(key.clone());
+                note(notes, &key, json!({"error": format!("{e:#}")}));
+            }
+        }
+        if (k + 1) % 100 == 0 {
+            eprintln!(
+                "{}",
+                json!({"chain_backfill_progress": k + 1, "of": cands.len(), "found": found_n,
+                    "seconds": t0.elapsed().as_secs_f64(), "rpc": calls.stats()})
+            );
+        }
+    }
+    Ok(Collected {
+        summary: json!({"given": before, "done_before": before - cands.len(),
+            "searched": searched, "failed": failed, "incomplete": incomplete,
+            "waiting": waiting.len(), "archive_not_published": unpublished,
+            "transactions_found": found_n, "stopped_by_budget": cands.len() - searched}),
+        done: done_now,
+        failed: failed_keys,
+        waiting,
+        tried: cands[..searched].to_vec(),
+        left: cands[searched..].to_vec(),
+    })
 }
 
 /// Default work directory, in the store: kept across runs. Never under
@@ -2810,7 +3392,7 @@ fn check_work(dir: &Path, work: &Path) -> Result<()> {
 /// The run writes files the writer must rewrite and remove (patches,
 /// requests, archive copies): it runs as the store's owner (the writer's
 /// uid, 10001 in the deployment).
-fn check_owner(dir: &Path) -> Result<()> {
+pub(super) fn check_owner(dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let owner = fs::metadata(dir.join("live"))
         .or_else(|_| fs::metadata(dir))?
@@ -3143,7 +3725,7 @@ fn validate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FIX: &str = concat!(
@@ -3610,6 +4192,63 @@ mod tests {
         Ok(())
     }
 
+    /// A relanded slot whose signatures were dropped from the store: its
+    /// phantom rows come from the hour's archive. Not published yet, or
+    /// published without a row at the slot, the candidate is not done (it
+    /// waits or fails, tried again); once the archive has the phantom, its
+    /// transaction is found and the candidate done.
+    #[test]
+    fn a_relanded_slot_without_signatures_waits_for_its_archive() -> Result<()> {
+        let case = cases()
+            .into_iter()
+            .find(|c| c["case"] == "real pump-sol buy")
+            .unwrap();
+        let p = case["provider"].clone();
+        let slot = case["placed"]["slot"].as_u64().unwrap();
+        let hour = p["timestamp"].as_i64().unwrap().div_euclid(HOUR_MS);
+        let name = hour_name(hour * HOUR_MS);
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        let mut phantom = p.clone();
+        phantom["block"] = (slot - 3).into();
+        phantom.as_object_mut().unwrap().remove("txIndex");
+        let mut other = case["template"].clone();
+        other["block"] = slot.into();
+        other["signature"] = bs58::encode([7u8; 64]).into_string().into();
+        let cands = d.join("candidates.jsonl");
+        write_lines(
+            &cands,
+            &[json!({"kind": "relanded", "hour": name, "skippedSlot": slot - 3})],
+        );
+        let fixtures = fixture("rpc.jsonl.zst");
+        let (ds, cs, fs_) = (
+            d.to_str().unwrap(),
+            cands.to_str().unwrap(),
+            fixtures.to_str().unwrap(),
+        );
+        let journal = || fs::read_to_string(d.join(WORK_DIR).join("found.jsonl")).unwrap();
+        // Not published (offline, no local copy).
+        let mut v = run_args(ds, cs, fs_, "");
+        v.push("--collect-only");
+        run(d, &args(&v))?;
+        assert!(!journal().contains("\"done\""), "{}", journal());
+        // Published without a row at the slot.
+        let archive = d.join("archive.jsonl");
+        write_lines(&archive, std::slice::from_ref(&other));
+        let files = format!("{name}={}", archive.display());
+        let mut v = run_args(ds, cs, fs_, &files);
+        v.push("--collect-only");
+        run(d, &args(&v))?;
+        assert!(!journal().contains("\"done\""), "{}", journal());
+        // With its phantom.
+        write_lines(&archive, &[phantom, other]);
+        run(d, &args(&v))?;
+        let j = journal();
+        assert!(j.contains("\"done\"") && j.contains("\"found\""), "{j}");
+        Ok(())
+    }
+
     #[test]
     fn expired_and_failed_relanded_transactions_add_nothing() -> Result<()> {
         let case = &cases()[0];
@@ -3687,6 +4326,40 @@ mod tests {
                 assert!(serde_json::to_string(&o.notes)?.contains("re-landing window"));
             }
         }
+        Ok(())
+    }
+
+    /// Not a test: seals a real archive hour into a new store, as the
+    /// collector's archive import does (measures, `coverage.checks`
+    /// validation). `REAL_ARCHIVE=<file.jsonl.zst> REAL_STORE=<new dir>
+    /// cargo test --release --bin history2 seal_real_archive -- --ignored`.
+    #[test]
+    #[ignore]
+    fn seal_real_archive() -> Result<()> {
+        let (Ok(src), Ok(out)) = (std::env::var("REAL_ARCHIVE"), std::env::var("REAL_STORE"))
+        else {
+            return Ok(());
+        };
+        let src = Path::new(&src);
+        let d = Path::new(&out);
+        let base = src.file_name().unwrap().to_string_lossy();
+        let name = base.split('.').next().unwrap().to_owned();
+        let hour = hour_id(&name)?;
+        let (p, s) = cache_paths(d, &name);
+        fs::create_dir_all(p.parent().unwrap())?;
+        std::os::unix::fs::symlink(src.canonicalize()?, &p)?;
+        let mut h = Sha256::new();
+        std::io::copy(&mut File::open(src)?, &mut h)?;
+        fs::write(&s, format!("{:x}", h.finalize()))?;
+        let size = fs::metadata(src)?.len();
+        let mut o = opts();
+        o.block_rows = 2048;
+        o.level = 9;
+        let (_, dict, _) = open_rw(d)?;
+        let r = fetch_archive_hour(d, d, hour, "local", size, &o, &dict)?;
+        let (db, _, mut persisted) = open_rw(d)?;
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        eprintln!("sealed {name}: {} rows", r.rows);
         Ok(())
     }
 
@@ -3961,8 +4634,8 @@ mod tests {
         let (_, _, sha) = merge_patch(d, "2026-11-27-10", std::slice::from_ref(&row))?;
         merge_patch(d, "2026-11-27-11", &[row])?;
         request_reseal(d, hour_id("2026-11-27-10")?, &sha)?;
-        assert_eq!(request_all_patches(d)?, 1);
-        assert_eq!(request_all_patches(d)?, 0);
+        assert_eq!(request_all_patches(d, 0)?, 1);
+        assert_eq!(request_all_patches(d, 0)?, 0);
         assert_eq!(
             repair_keys(&fs::read_to_string(d.join("live/repair_requests"))?).len(),
             2
@@ -4004,7 +4677,7 @@ mod tests {
     }
 
     /// A local RPC answering every request with `status` and `body`.
-    fn server(status: u16, body: &'static str) -> String {
+    pub(in super::super) fn server(status: u16, body: &'static str) -> String {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
@@ -4055,6 +4728,41 @@ mod tests {
         assert!(r.call("getBlock", &json!([1]), true)?.is_null());
         let mut r = Rpc::new(vec![skipped, missing], ms)?;
         assert!(r.call("getBlock", &json!([1]), true).is_err());
+        Ok(())
+    }
+
+    /// Passing causes are told by their type, not their words.
+    #[test]
+    fn passing_errors_are_typed() -> Result<()> {
+        let io = |k| anyhow::Error::from(std::io::Error::from(k)).context("read");
+        assert!(is_passing(
+            &anyhow::Error::from(RpcDown("x".into())).context("a")
+        ));
+        assert!(is_passing(&anyhow::Error::from(
+            ureq::Error::ConnectionFailed
+        )));
+        assert!(is_passing(&anyhow::Error::from(ureq::Error::StatusCode(
+            503
+        ))));
+        assert!(!is_passing(&anyhow::Error::from(ureq::Error::StatusCode(
+            404
+        ))));
+        assert!(is_passing(&io(std::io::ErrorKind::ConnectionReset)));
+        assert!(is_passing(&io(std::io::ErrorKind::TimedOut)));
+        assert!(!is_passing(&io(std::io::ErrorKind::NotFound)));
+        // Words alone no longer pass.
+        assert!(!is_passing(&anyhow::anyhow!(
+            "Connection of pool X: HTTP 500 timed out"
+        )));
+        // A refused key: denied, never passing.
+        let denied = Rpc::new(vec![server(403, "{}")], Duration::from_millis(1))?
+            .call("getSlot", &json!([]), false)
+            .unwrap_err();
+        assert!(is_denied(&denied) && !is_passing(&denied));
+        let busy = Rpc::new(vec![server(429, "{}")], Duration::from_millis(1))?
+            .one(&server(503, "{}"), &json!({}))
+            .unwrap_err();
+        assert!(is_passing(&busy));
         Ok(())
     }
 
@@ -4135,6 +4843,58 @@ mod tests {
             parse_candidate(v)?;
         }
         assert_eq!(iso_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        Ok(())
+    }
+
+    /// The customer's transaction (slot 470342537, `getTransaction` of
+    /// 2026-12-01): a buy through the router `proVF4pM…`, trader = the
+    /// router's account `ARu4n5…`, the tokens on the signer `44gpho…`. The
+    /// chain row's balances give the hop router → signer of the exact amount.
+    #[test]
+    fn a_chain_row_of_a_router_buy_gets_its_hop() -> Result<()> {
+        const MINT: &str = "9qpMaJoJL9C8a4JbDLcykHDjQdd58e6VTys2RWUXpump";
+        const ROUTER: &str = "ARu4n5mFdZogZAravu7CcizaojWnS6oqka37gdLT5SZn";
+        const SIGNER: &str = "44gphomgwHFbjcMLdP2T8RjaDp4RaAHvFnom9cUURs63";
+        const CURVE: &str = "HAJBKttyy6poGThEbqozmuJbcxJ7pWV5oGm1JxZxHkgC";
+        const FEE: &str = "33zdNtc9NcA2GZtuRTvGSc8XxaABedRDrny31fGkDpWF";
+        let b = |owner: &str, mint: &str, a: &str| json!({"owner": owner, "mint": mint, "uiTokenAmount": {"uiAmountString": a}});
+        let meta = json!({
+            "preTokenBalances": [b(FEE, WSOL, "70.655455431"),
+                b(CURVE, MINT, "924347679.127377"), b(ROUTER, WSOL, "7.206470775")],
+            "postTokenBalances": [b(FEE, WSOL, "70.655955431"),
+                b(ROUTER, MINT, "0"), b(SIGNER, MINT, "7496793.481819"), b(SIGNER, WSOL, "0"),
+                b(CURVE, MINT, "916850885.645558"), b(ROUTER, WSOL, "7.206470775")]});
+        let (pre, post) = chain_balances(&meta, MINT, SIGNER, &[ROUTER]);
+        assert_eq!(
+            pre,
+            json!({SIGNER: {}, ROUTER: {}, CURVE: {MINT: "924347679.127377"}})
+        );
+        assert_eq!(post[SIGNER][MINT], "7496793.481819");
+        let row = json!({"signature": "3NaK99fpvPZ9nEnbxqyVWwLgBSMkgceh3d1i1RdDZpzxVCvkpMH3dLAb7z9P1iWF4AXuMnMzBvjWepARNQwAKgYk",
+            "action": "buy", "pool": "pump", "poolId": CURVE, "mint": MINT, "quoteMint": WSOL,
+            "txSigner": SIGNER, "decimals": 6, "block": 470342537u64, "timestamp": 1794877424000i64,
+            "tokenAmount": "7496793.481819", "quoteAmount": "0.5", "poolFeeRate": 0.0125,
+            "breakdown": [{"action": "buy", "trader": ROUTER, "tokenAmount": "7496793.481819", "quoteAmount": "0.5"}],
+            "preBalances": pre, "postBalances": post, REPAIRED_FROM: REPAIRED_CHAIN});
+        let (projected, hops) = patch_rows_hops(&[row], 100)?.remove(0);
+        assert_eq!(hops.len(), 1);
+        assert_eq!(
+            (
+                hops[0].from.as_str(),
+                hops[0].to.as_str(),
+                hops[0].amount.as_str()
+            ),
+            (ROUTER, SIGNER, "7496793.481819")
+        );
+        assert_eq!(
+            hops[0].kind.as_deref(),
+            Some(token_history::router_hops::KIND)
+        );
+        // The trader stays the router; the operation names the recipient;
+        // the balances are not stored.
+        assert_eq!(projected["breakdown"][0]["trader"], ROUTER);
+        assert_eq!(projected["breakdown"][0]["recipient"], SIGNER);
+        assert!(projected.get("preBalances").is_none());
         Ok(())
     }
 }
