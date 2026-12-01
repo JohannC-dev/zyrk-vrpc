@@ -18,7 +18,7 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 | `GET /health/ready` | THP2 lisible, réception du collecteur et publication fraîches, hors drainage |
 | `GET /internal/v1/tokens/{mint}/operations` | opérations des heures scellées puis ouvertes, pagination fournisseur |
 | `GET /internal/v1/tokens/{mint}/totals?quote` | somme des bougies retenues ; `asOfMs` et garantie de création explicites |
-| `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet |
+| `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet (un achat via routeur reste à son `trader`, le routeur ; son `recipient` nomme le wallet qui a reçu les tokens, voir API.md « Opération ») |
 | `GET /internal/v1/wallets/{w}/operations` | achats et ventes, également utilisé par les fonctions hébergées |
 | `GET /internal/v1/volume/search` | volumes en devise native depuis les bougies THP2 |
 | `GET /internal/v1/events?after_seq&limit[&type][&market]` | publication live volatile, `publishSeq` croissant dans un processus ; `market=true` ajoute `market` (réserves après la ligne, frais, signataire) aux trades, absent par défaut (les événements de pool l'ont toujours) ; sans `type` (ou `trade`) les trades seuls, au format inchangé ; `type=poolEvent` les événements de pool seuls (`{"type":"poolEvent","kind","code",…}`, gardés 20 000 au plus contre 10 000 trades) ; `type=all` les deux, fusionnés. Trades et événements partagent la numérotation : une page filtrée saute des numéros, `scannedSeq` dit jusqu'où le filtre a tout vu |

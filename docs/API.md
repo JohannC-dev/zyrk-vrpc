@@ -169,7 +169,7 @@ Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux ligne
 
 ## Transferts et burns d'un token
 
-`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit&with_checks` (privé : `/internal/v1/tokens/{mint}/transfers`)
+`GET /v1/tokens/{mint}/transfers?since_ms&until_ms&limit&with_checks&with_router_hops` (privé : `/internal/v1/tokens/{mint}/transfers`)
 renvoie les transferts SPL entre wallets (`kind: "transfer"`) et les burns
 SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut :
 7 derniers jours, 31 jours au plus ; `limit` 1 à 1000, défaut 100), triés par
@@ -187,6 +187,20 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 * Chaque item porte `kind`, `mint`, `from`, `to` (`null` pour un burn),
   `amount`, `amountRaw`, `decimals`, `slot`, `timeMs` (plus `signer`/`signature`
   pour un transfert et `txIndex` pour un burn).
+* **Trades via routeur** (seulement avec `with_router_hops=true` ; sans
+  lui, ces lignes sont absentes et ne comptent pas dans `limit` : la réponse
+  par défaut est inchangée) : un transfert avec `"derivedFrom": "routerHop"`
+  n'est pas une instruction de transfert mais le mouvement de tokens entre le
+  `trader` d'un trade (compte d'un routeur) et le wallet qui a vraiment reçu
+  (achat : `from` = routeur, `to` = wallet) ou donné (vente : `from` = wallet,
+  `to` = routeur) les tokens, déduit des soldes de la transaction (règles :
+  `recipient` / `source` dans « Opération » ci-dessous). Même
+  `signature`/`signer` que le trade, montant exact (variation du solde du
+  wallet). Ajouter ces transferts aux trades donne le bon solde des deux
+  wallets. Absent quand le fournisseur a déjà envoyé ce transfert (même
+  signature, token, `from`, `to`). Les autres transferts n'ont pas le champ.
+  Heures écrites depuis ce changement, ou reconstruites depuis l'archive du
+  fournisseur, seulement.
 * `burnsCoverage` compte uniquement les heures scellées (les heures ouvertes
   n'ont pas encore leurs burns finalisés). Au-delà de 5 s de travail serveur :
   `429 query_work_limit`.
@@ -195,6 +209,7 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 
 ```json
 {"id":"…32 hex…","mint":"…","pool":"…","protocol":"pumpfun|pumpswap|meteora-dbc|meteora-damm-v2","trader":"…","signature":null,
+ "recipient":"…"|absent, "source":"…"|absent,
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So111…","raw":"…","amount":"…","decimals":9},
  "time":{"ms":…,"precision":"provider_timestamp_ms","receivedMs":…},
@@ -208,6 +223,27 @@ SPL / Token-2022 (`kind: "burn"`) de `mint` sur `[since_ms, until_ms)` (défaut 
 ```
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
+
+**`recipient` / `source` (trades via routeur).** `trader` est celui du
+fournisseur : pour un trade passé par un routeur, le compte du routeur. Quand
+les tokens sont arrivés chez (achat : `recipient`) ou partis de (vente :
+`source`) un autre wallet, l'opération le nomme ; sinon le champ est absent.
+Déduit à l'ingestion des soldes par propriétaire que le fournisseur joint à
+chaque transaction : le solde du `trader` dans le token n'a pas varié du
+montant du trade, et un seul autre propriétaire (ni un trader de la ligne, ni
+le pool, ni une autorité de protocole) a reçu ou donné ce montant, à 2 unités
+brutes près plus les frais du pool, et ce propriétaire est le signataire de la
+transaction (`txSigner`) ; un autre propriétaire (le vault d'un autre pool ou
+d'un autre DEX de la même transaction) : pas de champ ; un trader qui achète et vend dans la même
+ligne, des soldes absents ou plusieurs candidats : pas de champ. Une
+transaction répartie sur plusieurs lignes (arbitrage, route multi-pools) est
+jugée ligne par ligne, donc le plus souvent sans champ. Mesures (2026-11-21
+14h, 2026-11-24 05h) : 0,24–0,32 % des lignes de trade, le wallet est toujours
+le signataire ; 4 cas vérifiés sur la chaîne, exacts. Le transfert
+correspondant est dans `/transfers?with_router_hops=true` (`derivedFrom: "routerHop"`). `id`,
+`trader` et les listes par wallet ne changent pas. Heures écrites depuis ce
+changement, ou reconstruites depuis l'archive du fournisseur (qui garde les
+soldes) ; pas avant.
 
 **Montants : une seule règle.** `quote.raw` / `quote.amount` (et `usdValue`)
 sont ce que le trader a **vraiment payé** (achat) ou **reçu** (vente), **frais

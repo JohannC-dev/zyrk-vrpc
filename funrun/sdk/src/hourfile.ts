@@ -139,6 +139,15 @@ export const QUOTE_SOL_COLUMN: readonly [string, ColumnType] = [
   "quotePriceSol",
   "f64",
 ];
+/**
+ * `tokenOwner` (index in `addresses`, `-1` none): the wallet whose tokens a
+ * router trade moved, when it is not `trader`. Sent, and written to an
+ * export, only when a read names it in `columns`.
+ */
+export const TOKEN_OWNER_COLUMN: readonly [string, ColumnType] = [
+  "tokenOwner",
+  "i32",
+];
 /** Names (`market.…`) of {@link MARKET_SIGNED_COLUMNS}. */
 export const SIGNED_COLUMN_NAMES: readonly string[] = MARKET_SIGNED_COLUMNS.map(
   ([n]) => `market.${n}`,
@@ -162,6 +171,7 @@ export const COLUMN_NAMES: readonly string[] = [
   ...SIGNED_COLUMN_NAMES,
   SIGNAL_COLUMN[0],
   QUOTE_SOL_COLUMN[0],
+  TOKEN_OWNER_COLUMN[0],
 ];
 /** Columns of the pre-decoded files: a read of these only is served from them. */
 export const FAST_COLUMNS: readonly string[] = [
@@ -191,7 +201,8 @@ export function columnBytes(name: string): number {
   const t = (base ??
     market ??
     (name === SIGNAL_COLUMN[0] ? SIGNAL_COLUMN : undefined) ??
-    (name === QUOTE_SOL_COLUMN[0] ? QUOTE_SOL_COLUMN : undefined))?.[1];
+    (name === QUOTE_SOL_COLUMN[0] ? QUOTE_SOL_COLUMN : undefined) ??
+    (name === TOKEN_OWNER_COLUMN[0] ? TOKEN_OWNER_COLUMN : undefined))?.[1];
   return t === undefined ? 0 : SIZE[t];
 }
 
@@ -317,6 +328,9 @@ export function parseHour(bytes: Uint8Array): RawHour {
     ...(header.columnSet?.includes(QUOTE_SOL_COLUMN[0])
       ? [QUOTE_SOL_COLUMN]
       : []),
+    ...(header.columnSet?.includes(TOKEN_OWNER_COLUMN[0])
+      ? [TOKEN_OWNER_COLUMN]
+      : []),
     ...(header.market
       ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const).filter(
           ([k]) => holds(k),
@@ -430,6 +444,8 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
     batch.signalFlags = column(...SIGNAL_COLUMN);
   if (header.columnSet?.includes(QUOTE_SOL_COLUMN[0]))
     batch.quotePriceSol = column(...QUOTE_SOL_COLUMN);
+  if (header.columnSet?.includes(TOKEN_OWNER_COLUMN[0]))
+    batch.tokenOwner = column(...TOKEN_OWNER_COLUMN);
   if (header.signatures) batch.signatures = strings(header.signatures);
   if (header.market) {
     const m = new realm.Object() as Record<string, unknown>;
@@ -500,6 +516,11 @@ export function encodeHour(batch: HourBatch): Uint8Array {
   if (b.quotePriceSol !== undefined) {
     add(QUOTE_SOL_COLUMN[0], QUOTE_SOL_COLUMN[1], b.quotePriceSol);
     set.push(QUOTE_SOL_COLUMN[0]);
+    partial = true;
+  }
+  if (b.tokenOwner !== undefined) {
+    add(TOKEN_OWNER_COLUMN[0], TOKEN_OWNER_COLUMN[1], b.tokenOwner);
+    set.push(TOKEN_OWNER_COLUMN[0]);
     partial = true;
   }
   const m = batch.market as unknown as Record<

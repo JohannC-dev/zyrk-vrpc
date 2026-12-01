@@ -24,7 +24,7 @@ defmodule GatewayWeb.HistoryController do
         m,
         "/internal/v1/tokens/#{m}/transfers",
         p,
-        ~w(since_ms until_ms limit with_checks)
+        ~w(since_ms until_ms limit with_checks with_router_hops)
       )
 
   def wallet_buys(conn, %{"wallet" => w} = p),

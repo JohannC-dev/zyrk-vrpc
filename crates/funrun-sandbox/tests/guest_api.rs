@@ -534,6 +534,46 @@ fn quote_price_sol_only_when_named() {
     assert_eq!(out[1]["secondIsNaN"], true);
 }
 
+/// `tokenOwner`: an `Int32Array` of addresses (`-1` none), only when named.
+#[test]
+fn token_owner_only_when_named() {
+    const OWNER: &str = "44gphomgwHFbjcMLdP2T8RjaDp4RaAHvFnom9cUURs63";
+    let mut h = history();
+    let mut b = sample_batch(H0, 2, WALLET, MINT);
+    b.addresses.push(OWNER.into());
+    b.token_owner = vec![b.addresses.len() as i32 - 1, -1];
+    h.add_token(MINT, b);
+    let mut fake = Fake::in_process(h, 2);
+    fake.load(
+        "p",
+        &program(&format!(
+            r#"read: async (ctx) => {{
+                const w = {w};
+                const out = [];
+                for await (const b of ctx.data.tokenTrades("{MINT}", w))
+                    out.push({{ absent: b.tokenOwner === undefined }});
+                for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, columns: ["trader", "tokenOwner"] }}))
+                    out.push({{
+                        kind: b.tokenOwner.constructor.name,
+                        first: b.addresses[b.tokenOwner[0]],
+                        second: b.tokenOwner[1],
+                        trader: b.addresses[b.trader[0]],
+                    }});
+                return out;
+            }}"#,
+            w = window(1)
+        )),
+    )
+    .unwrap();
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert_eq!(out[0]["absent"], true);
+    assert_eq!(out[1]["kind"], "Int32Array");
+    assert_eq!(out[1]["first"], OWNER);
+    assert_eq!(out[1]["second"], -1);
+    assert_eq!(out[1]["trader"], WALLET);
+}
+
 #[test]
 fn partial_hours_need_allow_partial() {
     let since = H0 * 3_600_000;

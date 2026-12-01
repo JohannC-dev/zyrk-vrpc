@@ -76,6 +76,7 @@ impl PriceService {
             protocol: op.protocol.clone(),
             quote_mint: op.quote_mint.clone(),
             trader: None,
+            token_owner: None,
             side: op.side,
             token_raw: op.token_raw,
             quote_raw: op.quote_raw,

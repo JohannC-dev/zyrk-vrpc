@@ -161,6 +161,11 @@ export type Column =
    * `SOL -> quote -> token` trade), only sent when named.
    */
   | "quotePriceSol"
+  /**
+   * The wallet whose tokens a router trade moved, when it is not `trader`
+   * (index in `addresses`, `-1` otherwise), only sent when named.
+   */
+  | "tokenOwner"
   | "receivedMs"
   | "price"
   | "priceSol"
@@ -439,6 +444,17 @@ export interface HourBatch {
    * With `quoteAmount`, the SOL value of a trade quoted in another token.
    */
   readonly quotePriceSol?: Float64Array;
+  /**
+   * Only when `columns` names `"tokenOwner"`: for a trade through a router
+   * (the `trader` is the router's account), the wallet that really
+   * received the tokens (a buy) or gave them (a sell), as an index in
+   * `addresses`; `-1` when it is the trader or unknown (hours sealed
+   * before it, rows without the provider's balances). Wallet reads
+   * (`walletTrades`) index by `trader`, not by this column; a program that
+   * keeps positions by wallet may credit the trade to `tokenOwner` when it
+   * is `>= 0` (to `trader` otherwise).
+   */
+  readonly tokenOwner?: Int32Array;
 }
 
 /** `MarketColumns.event` values. */

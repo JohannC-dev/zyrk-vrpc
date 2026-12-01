@@ -1400,6 +1400,11 @@ fn op_of(item: &Value) -> Option<Op> {
         protocol: protocol.to_owned(),
         quote_mint: item["quote"]["mint"].as_str()?.to_owned(),
         trader: item["trader"].as_str().map(str::to_owned),
+        token_owner: item
+            .get("recipient")
+            .or(item.get("source"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         side: if item["side"] == "buy" {
             Side::Buy
         } else {

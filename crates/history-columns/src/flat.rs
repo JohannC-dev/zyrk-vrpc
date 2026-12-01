@@ -1826,7 +1826,8 @@ pub fn batch_difference(
             token_raw,
             token_decimals,
             quote_raw,
-            quote_decimals
+            quote_decimals,
+            token_owner
         ],
         [
             slot,
@@ -2564,6 +2565,7 @@ mod tests {
             tx: false,
             signed_virtual: false,
             quote_price_sol: false,
+            token_owner: false,
         };
         let mut scan = Scan::new(&t);
         let ext = HashMap::new();

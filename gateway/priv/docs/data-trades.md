@@ -53,6 +53,17 @@ incomplete hour fails with `partial_coverage`.
   provider's price of one quote unit in SOL (the SOL leg of a multihop
   `SOL -> quote -> token`; `NaN` when absent).
   Not a fast column: it reads from blocks.
+- `tokenOwner` (`Int32Array`, only when `columns` names it): for a trade
+  through a router, whose `trader` is the router's account (as the
+  provider reports it), the wallet that really received (buy) or gave
+  (sell) the tokens, as an index into `addresses`; `-1` otherwise. Derived
+  from the transaction's balances: the trader's balance did not move by the
+  trade's amount and exactly one other wallet (not the pool) did, and that
+  wallet is the transaction's signer. Hours written before this change:
+  `-1`. Not a fast column. Wallet reads (`walletTrades`) index by `trader`
+  and ignore this column; a program that keeps positions by wallet may
+  credit the trade to `tokenOwner` when it is `>= 0` (to `trader`
+  otherwise), nothing does it for you.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
 - One amount rule everywhere: `quoteRaw`/`quoteAmount` (and `usdValue`) is

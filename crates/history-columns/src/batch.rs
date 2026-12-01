@@ -38,6 +38,8 @@ struct Entry {
     price_usd: f64,
     quote_price_usd: f64,
     quote_price_sol: f64,
+    /// `HourBatch::token_owner` (address id, -1 none).
+    token_owner: i32,
     price: f64,
     usd_micro: Option<i64>,
     signature: Option<String>,
@@ -131,6 +133,8 @@ pub(crate) struct Scan {
     signed_virtual: bool,
     /// `Target::quote_price_sol`.
     quote_price_sol: bool,
+    /// `Target::token_owner`.
+    token_owner: bool,
     /// `allhours`: emit both the event row and any trade ops of an event row
     /// (e.g. a `migrate` carrying a buy), and compute trade chain bits without
     /// events so `Piece::market_flags` matches a plain (`events: false`) read.
@@ -158,6 +162,7 @@ impl Scan {
             with_tx: t.tx,
             signed_virtual: t.signed_virtual,
             quote_price_sol: t.quote_price_sol,
+            token_owner: t.token_owner,
             keep_event_trades: false,
             live_tx: None,
         }
@@ -343,6 +348,7 @@ impl Scan {
                 op_index: EVENT_OP.into(),
                 side: SIDE_EVENT,
                 trader,
+                owner: None,
                 token_raw,
                 quote_raw,
                 usd_micro: None,
@@ -451,6 +457,10 @@ impl Scan {
                 ctx.quote_price_sol
             } else {
                 f64::NAN
+            },
+            token_owner: match op.owner {
+                Some(w) if self.token_owner => self.address(w) as i32,
+                _ => -1,
             },
             price: ctx.price,
             usd_micro: op.usd_micro,
@@ -592,6 +602,9 @@ impl Scan {
         if self.quote_price_sol {
             b.quote_price_sol.reserve_exact(n);
         }
+        if self.token_owner {
+            b.token_owner.reserve_exact(n);
+        }
         let mut signatures = self.with_signatures.then(|| Vec::with_capacity(n));
         let mut order = with_order.then(|| OrderColumns::with_capacity(n));
         let mut tx = self.with_tx.then(|| TxColumns::with_capacity(n));
@@ -698,6 +711,9 @@ impl Scan {
             if self.quote_price_sol {
                 b.quote_price_sol.push(e.quote_price_sol);
             }
+            if self.token_owner {
+                b.token_owner.push(e.token_owner);
+            }
             b.usd_value.push(
                 e.usd_micro
                     .map_or(f64::NAN, |u| row::decimal_f64(u.into(), 6)),
@@ -790,7 +806,8 @@ pub fn batch_bytes(b: &HourBatch) -> usize {
         })
         + b.order.as_ref().map_or(0, |_| n * OrderColumns::ROW_BYTES)
         + b.tx.as_ref().map_or(0, |_| n * TxColumns::ROW_BYTES)
-        + 8 * b.quote_price_sol.len();
+        + 8 * b.quote_price_sol.len()
+        + 4 * b.token_owner.len();
     let text: usize = b.addresses.iter().map(String::len).sum::<usize>()
         + b.signatures
             .as_ref()

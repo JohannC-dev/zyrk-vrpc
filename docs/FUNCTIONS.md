@@ -295,6 +295,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
 | `signalFlags?`                                      | `Uint8Array`                 | seulement si `columns` nomme `"signalFlags"` : signaux de manipulation (`SignalFlag`, voir « Signaux de manipulation ») |
 | `quotePriceSol?`                                    | `Float64Array`               | seulement si `columns` nomme `"quotePriceSol"` : prix fournisseur d'une unité de quote en SOL (jambe SOL d'un multihop `SOL -> quote -> token`, `NaN` si absent) |
+| `tokenOwner?`                                       | `Int32Array`                 | seulement si `columns` nomme `"tokenOwner"` : pour un trade passé par un routeur (`trader` = compte du routeur), le wallet qui a vraiment reçu (achat) ou donné (vente) les tokens, index dans `addresses` ; `-1` sinon (voir « Trades via routeur ») |
 
 ### Montants : une seule règle
 
@@ -327,6 +328,35 @@ de 0,05 % ambigus) ; tokens des achats sur pool inversé à ±2 unités brutes.
 Le trader « mayhem » de pump.fun ne paie pas de frais : ses montants ne
 changent pas. Les pools Meteora envoyaient déjà les montants réels : non
 convertis.
+
+### Trades via routeur
+
+Un achat passé par un routeur (par exemple
+`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`) a pour `trader` le compte du
+routeur, tel que le fournisseur le donne, alors que les tokens arrivent chez
+un autre wallet (presque toujours le signataire) ; une vente, l'inverse. Le
+`trader` ne change pas. La colonne `tokenOwner` (à nommer dans `columns`)
+donne ce wallet quand il est connu : déduit, à l'ingestion, des soldes de la
+transaction que le fournisseur envoie avec chaque ligne. Règles : le solde du
+`trader` dans le token n'a pas bougé du montant du trade, et **un seul** autre
+wallet (ni un autre trader de la ligne, ni le pool, ni une autorité de
+protocole) a reçu (achat) ou donné (vente) ce montant, à 2 unités brutes près
+plus les frais du pool, et ce wallet est le signataire de la transaction. Sinon
+`-1` (aussi quand le seul candidat est un autre compte, par exemple le vault
+d'un autre pool ou d'un autre DEX) : soldes absents, plusieurs candidats, ou
+transaction dont les trades sont sur plusieurs lignes (arbitrages, routes
+multi-pools), que la règle ne tranche pas. Mesuré sur deux heures réelles
+(2026-11-21 14h, 2026-11-24 05h) : 0,24–0,32 % des lignes de trade, toujours
+vers le signataire, routeur `proVF4pM…` dans 80 % des cas.
+
+Seules les heures écrites depuis ce changement ont la colonne (ou une heure
+reconstruite depuis l'archive du fournisseur, qui garde les soldes) ; avant,
+`-1`.
+
+Les lectures par wallet (`walletTrades`, listes par wallet) indexent par
+`trader` et ne voient pas `tokenOwner`. Conseil : un programme qui tient une
+position par wallet peut, s'il le veut, attribuer le trade à `tokenOwner`
+quand il vaut `>= 0` (à `trader` sinon) ; rien ne le fait pour lui.
 
 ### Couverture et rétention
 
@@ -1451,7 +1481,9 @@ dernière heure construite où le token a tradé.
 
 - **Positions** : par wallet, tokens achetés moins vendus **dans les trades**
   (toutes quotes) ; les pools et la courbe n'en sont pas (ce ne sont jamais
-  des traders). **Les transferts de tokens hors trades ne sont pas vus** :
+  des traders). Un trade via routeur compte pour son `trader` (le compte du
+  routeur), comme le fournisseur le donne ; la colonne `tokenOwner` dit qui a
+  reçu les tokens (voir « Trades via routeur »). **Les transferts de tokens hors trades ne sont pas vus** :
   un wallet qui reçoit des tokens par transfert et les vend a une position
   négative (non comptée), celui qui les envoie garde sa position. Les parts
   sont donc celles des acheteurs, pas l'état réel des comptes.

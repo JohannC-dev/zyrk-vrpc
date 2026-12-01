@@ -1419,7 +1419,16 @@ const ARCHIVE_MAX_BYTES: u64 = 4 << 30;
 /// for `_archiveLine` (1-based), supported pools (Pump.fun, PumpSwap, Meteora DBC / DAMM v2) are kept.
 /// The old copies of `changeLiquidity` rows are dropped, as live
 /// (`ops::liquidity_twin`; the archives had none on 2026-11-25).
-fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
+fn project_archive(line_no: u64, row: Value) -> Result<Option<Value>> {
+    Ok(project_archive_hops(line_no, row)?.map(|(r, _)| r))
+}
+
+/// [`project_archive`] with the row's router hops
+/// (`token_history::router_hops`), for the hour's transfers.
+fn project_archive_hops(
+    line_no: u64,
+    mut row: Value,
+) -> Result<Option<(Value, Vec<token_history::transfers::TransferRow>)>> {
     if !token_history::pumpapi::accept_row(&row)
         || token_history::serve::ops::liquidity_twin(
             row.get("action").and_then(Value::as_str),
@@ -1434,9 +1443,9 @@ fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
         !o.contains_key("_archiveLine") && !o.contains_key("_namesTruncated"),
         "reserved provenance key"
     );
-    token_history::pumpapi::project(o);
+    let hops = token_history::pumpapi::project(o);
     o.insert("_archiveLine".into(), line_no.into());
-    Ok(Some(row))
+    Ok(Some((row, hops)))
 }
 
 fn agent() -> ureq::Agent {
@@ -1892,7 +1901,8 @@ fn fetch_archive_hour(
                             phantoms += 1;
                             continue;
                         }
-                        if let Some(row) = project_archive(lines, v)? {
+                        if let Some((row, hops)) = project_archive_hops(lines, v)? {
+                            raw_transfers.extend(hops);
                             emit(row)?;
                         }
                     } else {
@@ -1903,7 +1913,8 @@ fn fetch_archive_hour(
                 let mut next = lines + 1;
                 if let Some((rows, _)) = patch {
                     next += rows.len() as u64;
-                    for row in chain_backfill::patch_rows(rows, lines)? {
+                    for (row, hops) in chain_backfill::patch_rows_hops(rows, lines)? {
+                        raw_transfers.extend(hops);
                         emit(row)?;
                     }
                 }
@@ -2017,6 +2028,14 @@ fn content_key(row: &Value) -> Result<[u8; 32]> {
             "localTimestamp",
         ] {
             o.remove(k);
+        }
+        // Derived by the projection (router hops): rows stored before it
+        // match their archive copies.
+        if let Some(Value::Array(ops)) = o.get_mut("breakdown") {
+            for op in ops.iter_mut().filter_map(Value::as_object_mut) {
+                op.remove(token_history::router_hops::RECIPIENT);
+                op.remove(token_history::router_hops::SOURCE);
+            }
         }
     }
     Ok(Sha256::digest(serde_json::to_vec(&v)?).into())
@@ -3057,7 +3076,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 );
                 // Names stay in the journal (the open hour reads them); the
                 // seal moves them into `tokens.t2`.
-                token_history::pumpapi::project(o2);
+                let hops = token_history::pumpapi::project(o2);
                 // Exact duplicates of the projected event within 2 minutes are dropped.
                 let h: [u8; 32] = Sha256::digest(serde_json::to_vec(&row)?).into();
                 if recent.insert(h, rx).is_some_and(|t| rx - t < 120_000) {
@@ -3076,6 +3095,10 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                         .next()
                         .copied()
                         .unwrap_or(rx.div_euclid(HOUR_MS));
+                }
+                // The row's router hops go with its hour's transfers.
+                if !hops.is_empty() {
+                    live_transfers.entry(hour).or_default().extend(hops);
                 }
                 if let std::collections::btree_map::Entry::Vacant(e) = js.open.entry(hour) {
                     let (j, _) = Journal::open(dir, hour)?;
@@ -3398,6 +3421,7 @@ mod addr_dict_tests {
             amount: "1".into(),
             signer: None,
             signature: Some(sig.into()),
+            kind: None,
         };
         let hb = 500_000i64;
         write_transfers_file(&transfers_path(d, hb - 1), vec![t("s1", a)], 3)?;
