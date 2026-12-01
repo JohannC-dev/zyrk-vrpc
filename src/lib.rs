@@ -14,6 +14,7 @@ pub mod pread;
 pub mod pumpapi;
 pub mod quotes;
 pub mod read_queue;
+pub mod router_hops;
 pub mod rpc;
 pub mod serve;
 pub mod store;

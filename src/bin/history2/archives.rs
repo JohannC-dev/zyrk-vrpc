@@ -544,7 +544,7 @@ mod tests {
             .map(|(_, r)| {
                 let mut r = r.clone();
                 let o = r.as_object_mut().unwrap();
-                token_history::pumpapi::project(o);
+                let _ = token_history::pumpapi::project(o);
                 o.remove("localTimestamp");
                 let ts = o["timestamp"].as_i64().unwrap();
                 o.insert("_liveLine".into(), line.into());

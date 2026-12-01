@@ -103,10 +103,23 @@ pub(super) fn patch_path(dir: &Path, name: &str) -> std::path::PathBuf {
 /// without patch. Every row must be a chain row the import accepts.
 /// The patch rows as the import emits them: projected, numbered after the
 /// archive's `lines` lines.
+#[cfg(test)]
 pub(super) fn patch_rows(patch: &[Value], lines: u64) -> Result<Vec<Value>> {
+    Ok(patch_rows_hops(patch, lines)?
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect())
+}
+
+/// [`patch_rows`] with each row's router hops (from the balances
+/// [`rows_from_tx`] takes from `getTransaction`).
+pub(super) fn patch_rows_hops(
+    patch: &[Value],
+    lines: u64,
+) -> Result<Vec<(Value, Vec<token_history::transfers::TransferRow>)>> {
     let mut out = Vec::with_capacity(patch.len());
     for (k, row) in patch.iter().enumerate() {
-        if let Some(r) = project_archive(lines + 1 + k as u64, row.clone())? {
+        if let Some(r) = project_archive_hops(lines + 1 + k as u64, row.clone())? {
             out.push(r);
         }
     }
@@ -1139,10 +1152,58 @@ pub(super) fn rows_from_tx(
                 o.remove("txIndex");
             }
         }
+        // Token balances of the row's mint by owner, in the provider's
+        // shape: the import derives the router hops from them
+        // (`token_history::router_hops`); its projection drops them.
+        let traders: Vec<&str> = ops.iter().map(|op| op.trader.as_str()).collect();
+        let (pre, post) = chain_balances(meta, mint, signer, &traders);
+        o.insert("preBalances".into(), pre);
+        o.insert("postBalances".into(), post);
         o.insert(REPAIRED_FROM.into(), REPAIRED_CHAIN.into());
         rows.push(row);
     }
     Ok((rows, skipped))
+}
+
+/// `preBalances` / `postBalances` of a chain row: `{owner: {mint: amount}}`
+/// from `pre/postTokenBalances` (exact decimal text), plus the signer and
+/// the traders on both sides (an owner without a token account of `mint`
+/// in the transaction kept its balance: listed empty).
+fn chain_balances(meta: &Value, mint: &str, signer: &str, traders: &[&str]) -> (Value, Value) {
+    let side = |k: &str| {
+        let mut m = serde_json::Map::new();
+        for w in std::iter::once(signer).chain(traders.iter().copied()) {
+            m.entry(w).or_insert_with(|| json!({}));
+        }
+        for b in meta[k].as_array().into_iter().flatten() {
+            let (Some(owner), Some(amount)) = (
+                b["owner"].as_str(),
+                b["uiTokenAmount"]["uiAmountString"].as_str(),
+            ) else {
+                continue;
+            };
+            if b["mint"].as_str() != Some(mint) {
+                continue;
+            }
+            let e = m.entry(owner).or_insert_with(|| json!({}));
+            // Two accounts of one owner: their total.
+            let prev = e[mint]
+                .as_str()
+                .and_then(|s| token_history::history::dec(&Value::String(s.into())));
+            let add = token_history::history::dec(&Value::String(amount.into()));
+            let total = match (prev, add) {
+                (Some((a, sa)), Some((b, sb))) => {
+                    let s = sa.max(sb);
+                    let up = |n: i128, f: u32| n * 10i128.pow(s - f);
+                    token_history::history::dec_text(up(a, sa) + up(b, sb), s)
+                }
+                _ => amount.to_owned(),
+            };
+            e[mint] = total.into();
+        }
+        Value::Object(m)
+    };
+    (side("preTokenBalances"), side("postTokenBalances"))
 }
 
 // ---- archive hours ---------------------------------------------------------------
@@ -4135,6 +4196,58 @@ mod tests {
             parse_candidate(v)?;
         }
         assert_eq!(iso_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        Ok(())
+    }
+
+    /// The customer's transaction (slot 470342537, `getTransaction` of
+    /// 2026-12-01): a buy through the router `proVF4pM…`, trader = the
+    /// router's account `ARu4n5…`, the tokens on the signer `44gpho…`. The
+    /// chain row's balances give the hop router → signer of the exact amount.
+    #[test]
+    fn a_chain_row_of_a_router_buy_gets_its_hop() -> Result<()> {
+        const MINT: &str = "9qpMaJoJL9C8a4JbDLcykHDjQdd58e6VTys2RWUXpump";
+        const ROUTER: &str = "ARu4n5mFdZogZAravu7CcizaojWnS6oqka37gdLT5SZn";
+        const SIGNER: &str = "44gphomgwHFbjcMLdP2T8RjaDp4RaAHvFnom9cUURs63";
+        const CURVE: &str = "HAJBKttyy6poGThEbqozmuJbcxJ7pWV5oGm1JxZxHkgC";
+        const FEE: &str = "33zdNtc9NcA2GZtuRTvGSc8XxaABedRDrny31fGkDpWF";
+        let b = |owner: &str, mint: &str, a: &str| json!({"owner": owner, "mint": mint, "uiTokenAmount": {"uiAmountString": a}});
+        let meta = json!({
+            "preTokenBalances": [b(FEE, WSOL, "70.655455431"),
+                b(CURVE, MINT, "924347679.127377"), b(ROUTER, WSOL, "7.206470775")],
+            "postTokenBalances": [b(FEE, WSOL, "70.655955431"),
+                b(ROUTER, MINT, "0"), b(SIGNER, MINT, "7496793.481819"), b(SIGNER, WSOL, "0"),
+                b(CURVE, MINT, "916850885.645558"), b(ROUTER, WSOL, "7.206470775")]});
+        let (pre, post) = chain_balances(&meta, MINT, SIGNER, &[ROUTER]);
+        assert_eq!(
+            pre,
+            json!({SIGNER: {}, ROUTER: {}, CURVE: {MINT: "924347679.127377"}})
+        );
+        assert_eq!(post[SIGNER][MINT], "7496793.481819");
+        let row = json!({"signature": "3NaK99fpvPZ9nEnbxqyVWwLgBSMkgceh3d1i1RdDZpzxVCvkpMH3dLAb7z9P1iWF4AXuMnMzBvjWepARNQwAKgYk",
+            "action": "buy", "pool": "pump", "poolId": CURVE, "mint": MINT, "quoteMint": WSOL,
+            "txSigner": SIGNER, "decimals": 6, "block": 470342537u64, "timestamp": 1794877424000i64,
+            "tokenAmount": "7496793.481819", "quoteAmount": "0.5", "poolFeeRate": 0.0125,
+            "breakdown": [{"action": "buy", "trader": ROUTER, "tokenAmount": "7496793.481819", "quoteAmount": "0.5"}],
+            "preBalances": pre, "postBalances": post, REPAIRED_FROM: REPAIRED_CHAIN});
+        let (projected, hops) = patch_rows_hops(&[row], 100)?.remove(0);
+        assert_eq!(hops.len(), 1);
+        assert_eq!(
+            (
+                hops[0].from.as_str(),
+                hops[0].to.as_str(),
+                hops[0].amount.as_str()
+            ),
+            (ROUTER, SIGNER, "7496793.481819")
+        );
+        assert_eq!(
+            hops[0].kind.as_deref(),
+            Some(token_history::router_hops::KIND)
+        );
+        // The trader stays the router; the operation names the recipient;
+        // the balances are not stored.
+        assert_eq!(projected["breakdown"][0]["trader"], ROUTER);
+        assert_eq!(projected["breakdown"][0]["recipient"], SIGNER);
+        assert!(projected.get("preBalances").is_none());
         Ok(())
     }
 }

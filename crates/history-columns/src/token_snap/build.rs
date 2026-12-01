@@ -1604,6 +1604,7 @@ mod tests {
             amount: amount.into(),
             signer: None,
             signature: None,
+            kind: None,
         }
     }
 
