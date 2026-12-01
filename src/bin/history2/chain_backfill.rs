@@ -255,11 +255,12 @@ pub(super) fn append_lines(path: &Path, lines: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// A request tag the writer acts on: none (a gap) or `chain:` and 8 hex
-/// digits. Anything else (a line cut by a crash) is ignored, never
-/// re-imported forever.
+/// A request tag the writer acts on: none (a gap), `chain:` and 8 hex
+/// digits, or a rebuild (`rebuild:<id>`, [`super::rebuild`]). Anything else
+/// (a line cut by a crash) is ignored, never re-imported forever.
 pub(super) fn valid_tag(tag: &str) -> bool {
     tag.is_empty()
+        || super::rebuild::is_rebuild(tag)
         || tag
             .strip_prefix(REQUEST_TAG)
             .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -3401,7 +3402,7 @@ pub(super) fn check_owner(dir: &Path) -> Result<()> {
     let me = unsafe { libc::geteuid() };
     ensure!(
         me == owner,
-        "chain-backfill runs as uid {me}, the store {} belongs to uid {owner}: run it as \
+        "this command runs as uid {me}, the store {} belongs to uid {owner}: run it as \
          the writer's user (docker run --user {owner} ..)",
         dir.display()
     );

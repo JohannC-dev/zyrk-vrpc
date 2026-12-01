@@ -916,7 +916,13 @@ pub fn wallet_days_step(
     publisher: &wallet_days::Publisher,
 ) -> Result<bool> {
     let now = now_ms();
+    // A day with rebuilds pending is built once they are done (each one
+    // removes the day's index again).
+    let rebuilding = super::rebuild::pending_days(dir);
     for day in complete_days(db)? {
+        if rebuilding.contains(&day) {
+            continue;
+        }
         let rows = wallet_days::day_rows(db, day)?;
         if rows.len() < 24 {
             continue;

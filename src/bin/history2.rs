@@ -49,6 +49,9 @@ mod chain_repair;
 #[path = "history2/live_keep.rs"]
 mod live_keep;
 
+#[path = "history2/rebuild.rs"]
+mod rebuild;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
 /// Rows of one mint per block at most: a wallet's row in a big token costs the
@@ -1455,21 +1458,60 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: day manifests by prefix (`2026/11/21/`) instead of the
+    /// provider (a missing day: 404; a string: that error).
+    static TEST_MANIFESTS: std::cell::RefCell<Option<HashMap<String, Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Archive file (key, size) of one hour, from the day manifest; None if not
 /// published yet.
 fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
+    archive_entry_in(hour, &mut |prefix| {
+        day_manifest(prefix, std::time::Duration::from_secs(1800))
+    })
+}
+
+/// [`archive_entry`] with the day manifests of `manifest` (by prefix
+/// `YYYY/MM/DD/`, None when not published).
+fn archive_entry_in(
+    hour: i64,
+    manifest: &mut dyn FnMut(&str) -> Result<Option<Value>>,
+) -> Result<Option<(String, u64)>> {
     let name = hour_name(hour * HOUR_MS);
     let (day, hh) = name.rsplit_once('-').unwrap();
     let prefix = format!("{}/", day.replace('-', "/"));
     let key = format!("{prefix}{hh}.jsonl.zst");
-    // No manifest for the day yet (its first hour not published): 404.
-    let mut r = match agent().get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
+    match manifest(&prefix)? {
+        None => Ok(None),
+        Some(m) => manifest_entry(&m, &key),
+    }
+}
+
+/// The day manifest of `prefix` (`YYYY/MM/DD/`), None when the day has none
+/// yet (its first hour not published: 404); `timeout` for the whole request.
+fn day_manifest(prefix: &str, timeout: std::time::Duration) -> Result<Option<Value>> {
+    #[cfg(test)]
+    if let Some(m) = TEST_MANIFESTS.with(|t| t.borrow().as_ref().map(|t| t.get(prefix).cloned())) {
+        return match m {
+            None => Ok(None),
+            Some(Value::String(e)) => bail!("{e}"),
+            Some(m) => Ok(Some(m)),
+        };
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let mut r = match agent.get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         r => r?,
     };
     let m: Value = r.body_mut().read_json()?;
-    ensure!(m["prefix"] == prefix.as_str(), "unexpected manifest prefix");
-    manifest_entry(&m, &key)
+    ensure!(m["prefix"] == prefix, "unexpected manifest prefix");
+    Ok(Some(m))
 }
 
 /// The (key, size) of `key` in a day manifest; a size above
@@ -1494,6 +1536,17 @@ fn manifest_entry(m: &Value, key: &str) -> Result<Option<(String, u64)>> {
 /// Downloads one archive hour (size and SHA-256 checked), seals it and adds it
 /// to the store. The download is deleted afterwards.
 /// Downloads `url` to `part`, checking the manifest size; returns its SHA-256.
+/// Context of an error of the provider's HTTP side during a download (the
+/// request, the body read: a peer that disconnects gives `UnexpectedEof`):
+/// never a sign of a bad archive (`rebuild::transient`).
+#[derive(Debug, Clone, Copy)]
+struct DownloadError;
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider HTTP error")
+    }
+}
+
 fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
     let mut last = None;
     for attempt in 0..4u32 {
@@ -1504,14 +1557,15 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
             let mut resp = agent()
                 .get(url)
                 .header("Accept-Encoding", "identity")
-                .call()?;
+                .call()
+                .context(DownloadError)?;
             let mut input = resp.body_mut().as_reader().take(size + 1);
             let mut f = File::create(part)?;
             let mut digest = Sha256::new();
             let mut buf = vec![0u8; 1 << 17];
             let mut n = 0u64;
             loop {
-                let k = input.read(&mut buf)?;
+                let k = input.read(&mut buf).context(DownloadError)?;
                 if k == 0 {
                     break;
                 }
@@ -2299,7 +2353,10 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64, patch: Option<&s
     .into_iter()
     .filter(|k| k.0 == h && !done.contains(k))
     .filter(|k| {
-        k.1.is_empty() || (readable && chain_backfill::answered(&k.1, patch, current.as_deref()))
+        // A rebuild asks for one more archive import of the hour: any.
+        k.1.is_empty()
+            || rebuild::is_rebuild(&k.1)
+            || (readable && chain_backfill::answered(&k.1, patch, current.as_deref()))
     })
     .map(|(h, tag)| {
         if tag.is_empty() {
@@ -2348,7 +2405,144 @@ fn prune_sealed_journals(sealed: &Path, keep_ms: i64, pending: &HashSet<i64>) ->
     Ok(removed)
 }
 
-/// Materializes one recent journal and one repair, then performs retention.
+/// The request the writer serves this pass, `(hour, tag)`: the newest gap
+/// or chain request that can be served (`published`: its archive is), or,
+/// when there is none and no live hour was sealed this pass (`sealing`),
+/// one rebuild if [`rebuild::may_start`].
+fn next_reimport(
+    dir: &Path,
+    db: &Connection,
+    open: &[i64],
+    sealing: bool,
+    now: i64,
+    published: &mut dyn FnMut(i64, bool) -> Result<bool>,
+) -> Result<Option<(i64, String)>> {
+    let lv = dir.join("live");
+    // A request is `<hour>` (a gap), `<hour> chain:<sha8>` (a chain patch,
+    // `chain-backfill`) or `<hour> rebuild:<id>` (`rebuild-hours`): each is
+    // done once, an hour may be asked again.
+    let req = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    );
+    let done =
+        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
+    // Not before the hour is sealed (live), nor while its journal waits.
+    let sealed = |h: i64| {
+        !open.contains(&h)
+            && !lv
+                .join(format!("{}.jsonl.zst", hour_name(h * HOUR_MS)))
+                .exists()
+            && now >= (h + 1) * HOUR_MS + 60_000
+    };
+    for (h, tag) in req.iter().rev().filter(|k| {
+        !done.contains(*k) && chain_backfill::valid_tag(&k.1) && !rebuild::is_rebuild(&k.1)
+    }) {
+        let h = *h;
+        if !sealed(h) {
+            continue;
+        }
+        // A chain patch of an hour not stored: past the retention, done
+        // (never an old hour brought back); a younger one waits for its
+        // seal (live, or the archive catch-up, which both leave the request
+        // pending: it is answered by the archive import that follows).
+        if !chain_backfill::chain_gate(dir, db, h, tag)? {
+            continue;
+        }
+        // A patch that does not read: logged, the hour imported without it
+        // (`fetch_archive_hour`); it is checked before the hour is removed.
+        let name = hour_name(h * HOUR_MS);
+        if !tag.is_empty()
+            && let Err(e) = chain_backfill::read_patch(dir, &name)
+        {
+            eprintln!(
+                "{}",
+                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
+            );
+        }
+        if published(h, false)? {
+            return Ok(Some((h, tag.clone())));
+        }
+    }
+    // Rebuilds (`rebuild-hours`): only when nothing above had work this
+    // pass, spaced.
+    if !rebuild::may_start(dir, sealing, now, rebuild::min_gap_ms()) {
+        return Ok(None);
+    }
+    let mut state = rebuild::State::load(dir);
+    for (h, tag) in rebuild::pending(&req, &done) {
+        if !sealed(h) || !state.ready(h, &tag, now) {
+            continue;
+        }
+        // An error (a full disk, the index): logged, that hour skipped.
+        match rebuild::gate(dir, db, h, &tag, now) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"rebuild_gate_error": hour_name(h * HOUR_MS), "tag": tag,
+                        "error": format!("{e:#}")})
+                );
+                continue;
+            }
+        }
+        // Not published: that hour waits (30 min), the others go on. A
+        // manifest that does not read (the provider down, slow): that hour
+        // waits and no other is looked for this pass.
+        match published(h, true) {
+            Ok(true) => return Ok(Some((h, tag))),
+            Ok(false) => state.unpublished(dir, h, &tag, now, None),
+            Err(e) => {
+                state.unpublished(dir, h, &tag, now, Some(&e));
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Imports hour `h` again from its archive (a gap repair, a chain patch, a
+/// rebuild): staged beside the stored hour, which is removed only to swap
+/// them (seconds, not the minutes of a download and seal); the import
+/// answers the hour's requests (`record_archive_coverage`).
+fn reimport_from_archive(
+    dir: &Path,
+    db: &Connection,
+    dict: &Dict,
+    persisted: &mut usize,
+    o: &Opts,
+    h: i64,
+    entry: Option<(String, u64)>,
+) -> Result<()> {
+    let name = hour_name(h * HOUR_MS);
+    let t0 = Instant::now();
+    let mut prepared = live_archives::Prepared::fetch_entry(dir, h, entry, o, dict)?;
+    if hour_present(db, h)? {
+        remove_hours(dir, std::slice::from_ref(&name))?;
+    }
+    loop {
+        match prepared.publish(dir, db, dict, persisted) {
+            Err(e) if live_archives::is_busy(&e) => {
+                eprintln!(
+                    "{}",
+                    json!({"repair_retry": name, "error": format!("{e:#}")})
+                );
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            other => break other?,
+        }
+    }
+    record_archive_coverage(dir, db, h, prepared.result.chain_patch.as_deref())?;
+    eprintln!(
+        "{}",
+        json!({"archive_imported": name, "rows": prepared.result.rows,
+            "seconds": t0.elapsed().as_secs_f64()})
+    );
+    Ok(())
+}
+
+/// Materializes one recent journal and one repair (or, when idle, one
+/// rebuild), then performs retention.
 fn writer_pass(
     dir: &Path,
     db: &Connection,
@@ -2371,6 +2565,8 @@ fn writer_pass(
         .map(|n| hour_id(&n))
         .collect::<Result<_>>()?;
     hours.sort_unstable_by(|a, b| b.cmp(a));
+    // A live hour sealed (or moved) this pass: rebuilds wait.
+    let mut sealing = false;
     for h in hours {
         // Time rule, independent of messages: the ingester closes an hour at
         // end + GRACE; it is sealed only 30 s later.
@@ -2380,6 +2576,7 @@ fn writer_pass(
         if h == b && !hour_present(db, b - 1)? {
             continue;
         }
+        sealing = true;
         let name = hour_name(h * HOUR_MS);
         let path = jdir.join(format!("{name}.jsonl.zst"));
         if !hour_present(db, h)? {
@@ -2517,76 +2714,55 @@ fn writer_pass(
     )?;
     sweep_live_transfers(dir, db, dict, open, b, o.level)?;
     // Gap repair: hours touched by a live gap are replaced by their archive
-    // once sealed and published (requests appended by the ingester).
-    let lv = dir.join("live");
-    // A request is `<hour>` (a gap) or `<hour> chain:<sha8>` (a chain
-    // patch, `chain-backfill`): each is done once, an hour may be asked again.
-    let req = chain_backfill::repair_keys(
-        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
-    );
-    let done =
-        chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap_or_default());
-    for (h, tag) in req
-        .iter()
-        .rev()
-        .filter(|k| !done.contains(*k) && chain_backfill::valid_tag(&k.1))
-    {
-        let h = *h;
-        let name = hour_name(h * HOUR_MS);
-        if open.contains(&h)
-            || lv.join(format!("{name}.jsonl.zst")).exists()
-            || now_ms() < (h + 1) * HOUR_MS + 60_000
-        {
-            continue;
-        }
-        // A chain patch of an hour not stored: past the retention, done
-        // (never an old hour brought back); a younger one waits for its
-        // seal (live, or the archive catch-up, which both leave the request
-        // pending: it is answered by the archive import that follows).
-        if !chain_backfill::chain_gate(dir, db, h, tag)? {
-            continue;
-        }
-        // A patch that does not read: logged, the hour imported without it
-        // (`fetch_archive_hour`); it is checked before the hour is removed.
-        if !tag.is_empty()
-            && let Err(e) = chain_backfill::read_patch(dir, &name)
-        {
-            eprintln!(
-                "{}",
-                json!({"chain_patch_refused": name, "error": format!("{e:#}")})
-            );
-        }
-        if archive_entry(h)?.is_none() {
-            continue;
-        }
-        // Staged: the new seal is prepared beside the stored hour, which
-        // is removed only to swap them (seconds, not the minutes of a
-        // download and seal).
-        let t0 = Instant::now();
-        let mut prepared = live_archives::Prepared::fetch(dir, h, o, dict)?;
-        if hour_present(db, h)? {
-            remove_hours(dir, std::slice::from_ref(&name))?;
-        }
-        loop {
-            match prepared.publish(dir, db, dict, persisted) {
-                Err(e) if live_archives::is_busy(&e) => {
-                    eprintln!(
-                        "{}",
-                        json!({"repair_retry": name, "error": format!("{e:#}")})
-                    );
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+    // once sealed and published (requests appended by the ingester); a
+    // chain patch or a rebuild likewise.
+    // Rebuilds read each day manifest once per pass, with a short timeout.
+    let mut days: HashMap<String, Option<Value>> = HashMap::new();
+    let next = next_reimport(dir, db, open, sealing, now_ms(), &mut |h, rebuild| {
+        Ok(if rebuild {
+            archive_entry_in(h, &mut |prefix| {
+                if let Some(m) = days.get(prefix) {
+                    return Ok(m.clone());
                 }
-                other => break other?,
-            }
+                let m = day_manifest(prefix, rebuild::MANIFEST_TIMEOUT)?;
+                days.insert(prefix.to_owned(), m.clone());
+                Ok(m)
+            })?
+        } else {
+            archive_entry(h)?
         }
-        record_archive_coverage(dir, db, h, prepared.result.chain_patch.as_deref())?;
-        eprintln!(
-            "{}",
-            json!({"archive_imported": name, "rows": prepared.result.rows,
-                "seconds": t0.elapsed().as_secs_f64()})
-        );
-        eprintln!("{}", json!({"repaired_from_archive": name}));
-        break;
+        .is_some())
+    })?;
+    if let Some((h, tag)) = next {
+        let name = hour_name(h * HOUR_MS);
+        if rebuild::is_rebuild(&tag) {
+            let t0 = Instant::now();
+            // The archive entry from the manifest just read (no second,
+            // long read of it).
+            let entry = archive_entry_in(h, &mut |prefix| Ok(days.get(prefix).cloned().flatten()));
+            match entry
+                .and_then(|e| e.context("archive not published yet"))
+                .and_then(|e| reimport_from_archive(dir, db, dict, persisted, o, h, Some(e)))
+            {
+                Ok(()) => eprintln!(
+                    "{}",
+                    json!({"rebuilt_from_archive": name, "tag": tag,
+                        "seconds": t0.elapsed().as_secs_f64()})
+                ),
+                Err(e) => rebuild::State::load(dir).failed(dir, h, &tag, &e, now_ms()),
+            }
+            // Spaced from its end, failed or not. Errors are logged: the
+            // pass goes on to the retention.
+            if let Err(e) = rebuild::stamp(dir, now_ms()) {
+                eprintln!(
+                    "{}",
+                    json!({"rebuild_state_error": "rebuild_last_ms", "error": format!("{e:#}")})
+                );
+            }
+        } else {
+            reimport_from_archive(dir, db, dict, persisted, o, h, None)?;
+            eprintln!("{}", json!({"repaired_from_archive": name}));
+        }
     }
     // Rolling retention by whole UTC days.
     let keep_days = token_history::ingestion::retention_days(dir);
@@ -3335,6 +3511,7 @@ fn main() -> Result<()> {
         Some("chain-backfill") if v.len() >= 3 => chain_backfill::run(Path::new(&v[2]), &a),
         Some("chain-candidates") => chain_backfill::candidates(&a),
         Some("chain-repair") if v.len() >= 3 => chain_repair::run(Path::new(&v[2]), &a),
+        Some("rebuild-hours") if v.len() >= 3 => rebuild::run(Path::new(&v[2]), &a),
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -3356,7 +3533,8 @@ fn main() -> Result<()> {
              | chain-backfill OUT (--candidates FILE | --from-order HOURS | --apply-only) [--collect-only] [--dry-run] [--no-request] [--work DIR] [--rpc-interval-ms MS] [--max-pages N] [--archive-cache-gb G] [--apply-hours FROM,TO] [--archive-files NAME=PATH,..]\n\
              | chain-candidates --census gaps.csv [--summary summary.json]\n\
              | chain-repair OUT [--loop SECS] [--requests-per-hour N] [--pool-hours H] [--settle-min M] [--archive-cache-gb G]   (TOKEN_HISTORY_CHAIN_REPAIR=on)\n\
-             | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]"
+             | chain-backfill OUT --validate N --hours NAME [--every K] [--archive-files NAME=PATH]\n\
+             | rebuild-hours OUT --from YYYY-MM-DD-HH --to YYYY-MM-DD-HH --id ID [--dry-run]"
         ),
     }
 }
