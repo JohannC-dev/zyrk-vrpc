@@ -800,8 +800,31 @@ sortent (y = montant avant frais), à ±2 unités brutes près. Mesuré sur deux
 heures réelles : l'enchaînement des pools inversés passe de 0,4 % à 78–80 %
 (92–94 % des lignes à une opération ; les lignes à plusieurs opérations de ces
 pools ne s'enchaînent toujours pas), et l'ensemble de pumpswap de 57 % à
-90–92 %. La réserve publiée reste celle du fournisseur : la vraie réserve après
-un achat est `tokenReserve + ceil(X × 25 / 10 000)`.
+90–92 %. La réserve publiée reste celle du fournisseur, volontairement : c'est
+la réserve du pool avant le dernier trade de la ligne (lue dans l'événement
+PumpSwap), plus ou moins le montant de ce trade, sans ses frais. Les frais des
+trades précédents de la même transaction y sont déjà. Pour retrouver la vraie
+réserve (unités brutes, frais du pool F = 30 points de base : LP 25 +
+protocole 5) :
+
+- après un achat, avec G le montant brut sorti du pool (depuis le
+  2026-11-21 14:44:57 UTC, `tokenAmount` est le net reçu :
+  N = G − ceil(G × 25 / 10 000) − ceil(G × (F − 25) / 10 000)) :
+  vraie réserve = `tokenReserve + ceil(G × 25 / 10 000)` (+25 points de base) ;
+- après une vente, avec y le montant avant frais et
+  P = ceil(y × (F − 25) / 10 000) : vraie réserve = `tokenReserve − P`
+  (−5 points de base).
+- Pool sans destinataire des frais de protocole : la moitié de ces frais
+  (`buyback_fee`) reste dans le pool. L'écart devient +27,5 points de base
+  après un achat (`+ floor(ceil(G × (F − 25) / 10 000) / 2)` en plus) et
+  −2,5 après une vente (`floor(P / 2)` au lieu de `P`). La ligne ne dit pas
+  si le pool a un destinataire ; c'est fixe par pool, à déduire des écarts
+  observés.
+
+Tolérance ±2 unités brutes. Vérifié sur la chaîne le 2026-12-01 (solde du
+compte de tokens du pool après la transaction) sur 13 208 lignes d'une heure
+réelle : +25,08 / +27,58 points de base après un achat, −4,99 / −2,49 après
+une vente.
 
 Depuis (`research/pumpswap-chain`, jointure à la chaîne) : la réserve du
 fournisseur d'une ligne à plusieurs opérations inclut les frais de toutes ses
