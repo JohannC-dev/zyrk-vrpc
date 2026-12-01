@@ -1075,6 +1075,59 @@ réinstaller `scripts/coolify-service-status.sh` sur Contabo
 `scripts/coolify-deploy.py` attend. `thp2/live` existe déjà (créé par
 `thp2-live`).
 
+### Réimport des heures passées (`rebuild-hours`)
+
+Quand l'import d'une archive apprend à produire quelque chose de nouveau
+(par exemple les sauts de routeur : `recipient` / `source` et les transferts
+`routerHop`), les heures déjà scellées ne l'ont pas. `rebuild-hours` demande
+à `thp2-live` de les réimporter depuis leur archive PumpAPI, une par une, sans
+jamais retarder la collecte :
+
+```sh
+# dans le conteneur thp2-live (même utilisateur que le magasin, uid 10001)
+history2 rebuild-hours /data/thp2 --from 2026-11-01-00 --to 2026-11-30-23 --id r1 --dry-run
+history2 rebuild-hours /data/thp2 --from 2026-11-01-00 --to 2026-11-30-23 --id r1
+```
+
+La commande ajoute une ligne `<heure> rebuild:r1` à `live/repair_requests`
+par heure stockée de la plage (la plus récente d'abord) et affiche combien.
+Elle saute les heures pas stockées, encore ouvertes (journal du direct
+présent), hors de la rétention, ou déjà demandées avec le même `--id`.
+`--dry-run` compte sans rien écrire. L'`--id` (1 à 16 lettres, chiffres, `-`
+ou `_`) est choisi par l'opérateur : relancer avec le même id ne redemande
+rien ; un nouvel id (`r2`) redemande tout, même les heures déjà réparées ou
+déjà réimportées.
+
+`thp2-live` traite ces demandes comme une réparation de trou (même import :
+patch de la chaîne `live/relanded/` et lignes du direct gardées), et les
+marque faites dans `live/repaired`. Règles de priorité :
+
+- une seule réimportation par passage, et seulement si aucune heure du direct
+  n'attend son scellement et qu'aucune demande de trou ou de patch de chaîne
+  n'est prête (elles passent toujours d'abord) ;
+- jamais dans les 15 minutes avant le scellement de l'heure suivante du
+  direct (hh:03:30) : une réimportation prend quelques minutes ;
+- un écart d'au moins `TOKEN_HISTORY_REBUILD_MIN_GAP_S` secondes (120 par
+  défaut) entre la fin d'une réimportation et le début de la suivante. Pour
+  la changer, ajouter la variable à `environment` du service `thp2-live`
+  (compose `rust`, collé dans Coolify) ;
+- une heure sortie de la rétention n'est jamais ramenée (demande marquée
+  faite sans import) ; une heure pas encore stockée attend son scellement ;
+- une réimportation qui échoue est réessayée après l'écart ; après trois
+  échecs (`live/rebuild_failures`) elle est abandonnée (`rebuild_given_up`
+  dans les journaux).
+
+Coût mesuré (2026-12-01, heure 2026-11-01-00 : archive de 564 Mo, 1,03 M
+lignes) : environ 3,5 minutes d'un cœur (205 s CPU, 1,1 Go de RSS). En
+novembre, une archive pèse 540 à 690 Mo. Avec les règles ci-dessus, compter
+environ 8 heures réimportées par heure, soit 3 à 4 jours et ~430 Go
+téléchargés pour 720 heures. Une heure réimportée perd ses fichiers dérivés
+(`order.t2`, `derived/`, transferts et burns), que `thp2-order`,
+`thp2-derived`, `thp2-snapshots` et `thp2-burns` refont ensuite : ce travail
+s'ajoute. Comme toute réparation, les curseurs sur ces heures reçoivent
+`409 cursor_expired`. Suivi : lignes `rebuilt_from_archive` des journaux de
+`thp2-live`, et `grep -c rebuild:r1 live/repaired`.
+
 ### Colonnes pré-décodées (`derived/`)
 
 Service `thp2-derived` du compose `rust` :

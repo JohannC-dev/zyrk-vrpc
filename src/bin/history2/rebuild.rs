@@ -1,0 +1,441 @@
+//! Rebuild requests: hours already sealed imported again from their provider
+//! archive, so that what the import adds today (router hops, …) also exists
+//! for past hours.
+//!
+//! A request is a line `<hour> rebuild:<id>` of `live/repair_requests`
+//! (`history2 rebuild-hours`), `id` chosen by the operator (`r1`, …): a
+//! new id asks the hours again, even those a gap, a chain patch or an
+//! earlier rebuild already sealed again. The writer serves it like a gap
+//! repair (same import: chain patch, live rows kept), and the archive
+//! import that serves it, or any later one of the hour, marks it done in
+//! `live/repaired`.
+//!
+//! Throttled, so live sealing never falls behind: one rebuild per writer
+//! pass at most, only when no live hour waits for its seal, no gap or chain
+//! request could be served, the next live seal is more than
+//! [`SEAL_GUARD_MS`] away, and [`MIN_GAP_ENV`] seconds have passed since
+//! the end of the previous rebuild.
+use super::*;
+
+/// Tag prefix of a rebuild request.
+pub(super) const TAG: &str = "rebuild:";
+/// Minimum spacing in seconds between the end of a rebuild and the start
+/// of the next one.
+pub(super) const MIN_GAP_ENV: &str = "TOKEN_HISTORY_REBUILD_MIN_GAP_S";
+const DEFAULT_MIN_GAP_S: i64 = 120;
+/// No rebuild starts when the next live hour becomes sealable within this
+/// long (a rebuild takes minutes; the seal must not wait for it).
+pub(super) const SEAL_GUARD_MS: i64 = 15 * 60_000;
+/// End time (ms) of the last rebuild, for the spacing.
+const LAST_FILE: &str = "live/rebuild_last_ms";
+
+/// A rebuild tag: `rebuild:` and 1 to 16 characters among letters, digits,
+/// `-` and `_`.
+pub(super) fn is_rebuild(tag: &str) -> bool {
+    tag.strip_prefix(TAG).is_some_and(valid_id)
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=16).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) fn min_gap_ms() -> i64 {
+    std::env::var(MIN_GAP_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s >= 0)
+        .unwrap_or(DEFAULT_MIN_GAP_S)
+        * 1000
+}
+
+fn last_end(dir: &Path) -> Option<i64> {
+    fs::read_to_string(dir.join(LAST_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Records the end of a rebuild (the spacing starts there).
+pub(super) fn stamp(dir: &Path, now: i64) -> Result<()> {
+    let p = dir.join(LAST_FILE);
+    fs::write(p.with_extension("tmp"), now.to_string())?;
+    fs::rename(p.with_extension("tmp"), p)?;
+    Ok(())
+}
+
+/// When the next live hour becomes sealable after `now` (the writer seals
+/// hour `h` from `(h + 1) h + GRACE + 30 s`).
+fn next_seal_ms(now: i64) -> i64 {
+    let lag = GRACE_MS + 30_000;
+    ((now - lag).div_euclid(HOUR_MS) + 1) * HOUR_MS + lag
+}
+
+/// Whether a rebuild may start now: nothing of higher priority this pass
+/// (`busy`: a live hour waiting for its seal, a gap or chain request
+/// served), the next live seal far enough, the spacing passed.
+pub(super) fn may_start(dir: &Path, busy: bool, now: i64, min_gap_ms: i64) -> bool {
+    !busy
+        && next_seal_ms(now) - now > SEAL_GUARD_MS
+        && last_end(dir).is_none_or(|t| now < t || now - t >= min_gap_ms)
+}
+
+/// Whether rebuild request `tag` of hour `h` is served now. An hour past
+/// the retention: done, never imported (never an old hour brought back).
+/// An hour not stored: waits (the archive catch-up or the live seal stores
+/// it, and the archive import answers the request).
+pub(super) fn gate(dir: &Path, db: &Connection, h: i64, tag: &str, now: i64) -> Result<bool> {
+    if h * HOUR_MS < token_history::ingestion::retention_start(dir, now) {
+        chain_backfill::append_lines(&dir.join("live/repaired"), &[format!("{h} {tag}")])?;
+        return Ok(false);
+    }
+    hour_present(db, h)
+}
+
+/// Failed imports of a rebuild before it is given up (done, logged): a
+/// broken archive never holds the other rebuilds back for good.
+const MAX_FAILURES: usize = 3;
+const FAILURES_FILE: &str = "live/rebuild_failures";
+
+/// Logs a failed rebuild of `h`; the third failure of `(h, tag)` marks it
+/// done (`rebuild_given_up`). Its hour, if removed meanwhile, is stored
+/// again by the archive catch-up.
+pub(super) fn failed(dir: &Path, h: i64, tag: &str, e: &anyhow::Error) -> Result<()> {
+    let name = hour_name(h * HOUR_MS);
+    eprintln!(
+        "{}",
+        json!({"rebuild_error": name, "tag": tag, "error": format!("{e:#}")})
+    );
+    let path = dir.join(FAILURES_FILE);
+    let line = format!("{h} {tag}");
+    chain_backfill::append_lines(&path, std::slice::from_ref(&line))?;
+    let n = fs::read_to_string(&path)?
+        .lines()
+        .filter(|l| *l == line)
+        .count();
+    if n >= MAX_FAILURES {
+        chain_backfill::append_lines(&dir.join("live/repaired"), &[line])?;
+        eprintln!(
+            "{}",
+            json!({"rebuild_given_up": name, "tag": tag, "failures": n})
+        );
+    }
+    Ok(())
+}
+
+/// Rebuild requests not done, newest hour first.
+pub(super) fn pending(
+    req: &std::collections::BTreeSet<(i64, String)>,
+    done: &std::collections::BTreeSet<(i64, String)>,
+) -> Vec<(i64, String)> {
+    req.iter()
+        .rev()
+        .filter(|k| is_rebuild(&k.1) && !done.contains(*k))
+        .cloned()
+        .collect()
+}
+
+fn hour_arg(a: &Args, k: &str) -> Result<i64> {
+    hour_id(
+        a.opt(k)
+            .with_context(|| format!("{k} YYYY-MM-DD-HH is required"))?,
+    )
+    .with_context(|| format!("{k}: an hour YYYY-MM-DD-HH"))
+}
+
+/// `history2 rebuild-hours OUT --from YYYY-MM-DD-HH --to YYYY-MM-DD-HH --id ID
+/// [--dry-run]`: asks the writer to import the stored hours of the range
+/// again from their archives (one line `<hour> rebuild:<ID>` each, newest
+/// first). Hours not stored, still in the live journal, past the retention
+/// or already asked with this id are skipped.
+pub fn run(dir: &Path, a: &Args) -> Result<()> {
+    let (from, to) = (hour_arg(a, "--from")?, hour_arg(a, "--to")?);
+    ensure!(from <= to, "--from is after --to");
+    let id = a.opt("--id").context("--id ID is required")?;
+    ensure!(
+        valid_id(id),
+        "--id: 1 to 16 letters, digits, '-' or '_' (got {id:?})"
+    );
+    let dry = a.0.iter().any(|x| x == "--dry-run");
+    if !dry {
+        chain_backfill::check_owner(dir)?;
+    }
+    let tag = format!("{TAG}{id}");
+    let lines = plan(dir, from, to, &tag, now_ms())?;
+    if !dry && !lines.lines.is_empty() {
+        chain_backfill::append_lines(&dir.join("live/repair_requests"), &lines.lines)?;
+    }
+    println!(
+        "{}",
+        json!({"requested": lines.lines.len(), "dry_run": dry, "tag": tag,
+            "skipped_not_stored": lines.not_stored, "skipped_open": lines.open,
+            "skipped_past_retention": lines.old, "skipped_already_requested": lines.asked})
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct Plan {
+    lines: Vec<String>,
+    not_stored: u64,
+    open: u64,
+    old: u64,
+    asked: u64,
+}
+
+fn plan(dir: &Path, from: i64, to: i64, tag: &str, now: i64) -> Result<Plan> {
+    let s = Store::open(dir)?;
+    let stored: std::collections::HashSet<i64> = in_read_tx(&s.db, || {
+        Ok(s.db
+            .prepare("SELECT hour FROM hours WHERE hour BETWEEN ?1 AND ?2")?
+            .query_map([from, to], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    })?;
+    let lv = dir.join("live");
+    let mut asked = chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repair_requests")).unwrap_or_default(),
+    );
+    asked.extend(chain_backfill::repair_keys(
+        &fs::read_to_string(lv.join("repaired")).unwrap_or_default(),
+    ));
+    let first = token_history::ingestion::retention_start(dir, now);
+    let mut p = Plan::default();
+    for h in (from..=to).rev() {
+        if h * HOUR_MS < first {
+            p.old += 1;
+        } else if lv
+            .join(format!("{}.jsonl.zst", hour_name(h * HOUR_MS)))
+            .exists()
+            || now < (h + 1) * HOUR_MS + GRACE_MS + 30_000
+        {
+            p.open += 1;
+        } else if !stored.contains(&h) {
+            p.not_stored += 1;
+        } else if asked.contains(&(h, tag.to_owned())) {
+            p.asked += 1;
+        } else {
+            p.lines.push(format!("{h} {tag}"));
+        }
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with(d: &Path, hours: &[i64]) -> Result<token_history::index_file::Writer> {
+        fs::create_dir_all(d.join("live"))?;
+        let (db, _, _) = open_rw(d)?;
+        for h in hours {
+            db.execute(
+                "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,0,0,0,0,'{}')",
+                params![h, hour_name(h * HOUR_MS)],
+            )?;
+        }
+        Ok(db)
+    }
+
+    #[test]
+    fn tags_and_spacing() -> Result<()> {
+        assert!(is_rebuild("rebuild:r1"));
+        assert!(chain_backfill::valid_tag("rebuild:2026-12_a"));
+        for bad in [
+            "rebuild:",
+            "rebuild:a b",
+            "rebuild:a/b",
+            "rebuild:0123456789abcdefg",
+            "rebuilt:r1",
+        ] {
+            assert!(!chain_backfill::valid_tag(bad), "{bad}");
+        }
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        // Middle of an hour, far from the next seal (hh:03:30).
+        let now = 500_000 * HOUR_MS + 30 * 60_000;
+        assert!(may_start(d, false, now, 120_000));
+        // Busy (a live hour to seal, a gap / chain request served): never.
+        assert!(!may_start(d, true, now, 120_000));
+        // The next seal (hh:03:30) within 15 min: not before it.
+        let before_seal = 500_001 * HOUR_MS - 5 * 60_000;
+        assert!(!may_start(d, false, before_seal, 120_000));
+        assert!(!may_start(d, false, 500_001 * HOUR_MS + 60_000, 120_000));
+        assert!(may_start(d, false, 500_001 * HOUR_MS + 4 * 60_000, 120_000));
+        // Spacing from the end of the last rebuild.
+        stamp(d, now)?;
+        assert!(!may_start(d, false, now + 119_000, 120_000));
+        assert!(may_start(d, false, now + 120_000, 120_000));
+        assert!(may_start(d, false, now + 1_000, 0));
+        Ok(())
+    }
+
+    /// An hour already repaired once (gap) is imported again for a rebuild
+    /// id, once; a new id asks it again. Past the retention: done unserved.
+    #[test]
+    fn a_rebuild_reimports_a_repaired_hour_once_within_retention() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let now = now_ms();
+        let h = now.div_euclid(HOUR_MS) - 48;
+        let old = now.div_euclid(HOUR_MS) - 24 * 40;
+        let db = store_with(d, &[h, old])?;
+        let lv = d.join("live");
+        chain_backfill::append_lines(&lv.join("repair_requests"), &[format!("{h}")])?;
+        chain_backfill::append_lines(&lv.join("repaired"), &[format!("{h}")])?;
+        chain_backfill::append_lines(
+            &lv.join("repair_requests"),
+            &[format!("{h} rebuild:r1"), format!("{old} rebuild:r1")],
+        )?;
+        let keys = |f: &str| {
+            chain_backfill::repair_keys(&fs::read_to_string(lv.join(f)).unwrap_or_default())
+        };
+        let todo = pending(&keys("repair_requests"), &keys("repaired"));
+        assert_eq!(
+            todo,
+            vec![(h, "rebuild:r1".to_owned()), (old, "rebuild:r1".to_owned())]
+        );
+        assert!(gate(d, &db, h, "rebuild:r1", now)?);
+        // Past the retention, though still stored: done, not imported.
+        assert!(!gate(d, &db, old, "rebuild:r1", now)?);
+        assert!(keys("repaired").contains(&(old, "rebuild:r1".into())));
+        // Within the retention but not stored: waits, not done.
+        assert!(!gate(d, &db, h - 1, "rebuild:r1", now)?);
+        assert!(!keys("repaired").contains(&(h - 1, "rebuild:r1".into())));
+        // The import that served it marks it done.
+        record_archive_coverage(d, &db, h, None)?;
+        assert!(pending(&keys("repair_requests"), &keys("repaired")).is_empty());
+        // A new id asks it again.
+        chain_backfill::append_lines(&lv.join("repair_requests"), &[format!("{h} rebuild:r2")])?;
+        assert_eq!(
+            pending(&keys("repair_requests"), &keys("repaired")),
+            vec![(h, "rebuild:r2".to_owned())]
+        );
+        Ok(())
+    }
+
+    /// The writer's choice: gap and chain requests first, a rebuild only
+    /// when none can be served and no live hour was sealed this pass,
+    /// spaced; a failing rebuild is given up after three tries.
+    #[test]
+    fn rebuilds_yield_to_repairs_and_live_seals_and_are_spaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let cur = now_ms().div_euclid(HOUR_MS);
+        // Half past the previous hour: far from the next live seal.
+        let now = cur * HOUR_MS - 30 * 60_000;
+        let (gap, old) = (cur - 50, cur - 48);
+        let db = store_with(d, &[gap, old])?;
+        let lv = d.join("live");
+        chain_backfill::append_lines(&lv.join("repair_requests"), &[format!("{old}")])?;
+        chain_backfill::append_lines(&lv.join("repaired"), &[format!("{old}")])?;
+        chain_backfill::append_lines(
+            &lv.join("repair_requests"),
+            &[format!("{old} rebuild:r1"), format!("{gap}")],
+        )?;
+        let all = &mut |_| Ok(true);
+        let r1 = Some((old, "rebuild:r1".to_owned()));
+        // A gap request that can be served comes first, sealing or not.
+        assert_eq!(
+            next_reimport(d, &db, &[], false, now, all)?,
+            Some((gap, String::new()))
+        );
+        assert_eq!(
+            next_reimport(d, &db, &[], true, now, all)?,
+            Some((gap, String::new()))
+        );
+        // Its archive not published yet: the rebuild, unless a live hour
+        // was sealed this pass.
+        let only_old = &mut |h| Ok(h == old);
+        assert_eq!(next_reimport(d, &db, &[], false, now, only_old)?, r1);
+        assert_eq!(next_reimport(d, &db, &[], true, now, only_old)?, None);
+        // The gap done: the rebuild; not within 15 min of the next seal.
+        record_archive_coverage(d, &db, gap, None)?;
+        assert_eq!(next_reimport(d, &db, &[], false, now, all)?, r1);
+        assert_eq!(
+            next_reimport(d, &db, &[], false, cur * HOUR_MS - 60_000, all)?,
+            None
+        );
+        // Spaced from the end of the previous rebuild.
+        stamp(d, now)?;
+        assert_eq!(next_reimport(d, &db, &[], false, now + 60_000, all)?, None);
+        assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, r1);
+        // Three failures: given up (done), never retried.
+        for _ in 0..3 {
+            failed(d, old, "rebuild:r1", &anyhow::anyhow!("broken"))?;
+        }
+        assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_hours_asks_stored_hours_once_and_dry_run_writes_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let now = now_ms();
+        let cur = now.div_euclid(HOUR_MS);
+        // Stored: cur-5, cur-4, cur-3 (cur-3 still has its journal); cur-6
+        // not stored; cur-2 asked already; cur (open).
+        let _db = store_with(d, &[cur - 5, cur - 4, cur - 3, cur - 2])?;
+        fs::write(
+            d.join("live")
+                .join(format!("{}.jsonl.zst", hour_name((cur - 3) * HOUR_MS))),
+            b"",
+        )?;
+        chain_backfill::append_lines(
+            &d.join("live/repair_requests"),
+            &[format!("{} rebuild:r1", cur - 2)],
+        )?;
+        let before = fs::read_to_string(d.join("live/repair_requests"))?;
+        let p = plan(d, cur - 6, cur - 2, "rebuild:r1", now)?;
+        assert_eq!(
+            p.lines,
+            vec![
+                format!("{} rebuild:r1", cur - 4),
+                format!("{} rebuild:r1", cur - 5)
+            ]
+        );
+        assert_eq!((p.not_stored, p.asked, p.open, p.old), (1, 1, 1, 0));
+        // The open hour (not sealable yet) and one past the retention.
+        let p = plan(d, cur, cur, "rebuild:r1", now)?;
+        assert_eq!((p.open, p.lines.len()), (1, 0));
+        let p = plan(d, cur - 24 * 40, cur - 24 * 40, "rebuild:r1", now)?;
+        assert_eq!((p.old, p.lines.len()), (1, 0));
+        let args = |dry: bool| {
+            let mut v: Vec<String> = [
+                "history2",
+                "rebuild-hours",
+                "x",
+                "--from",
+                &hour_name((cur - 6) * HOUR_MS),
+                "--to",
+                &hour_name((cur - 2) * HOUR_MS),
+                "--id",
+                "r1",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            if dry {
+                v.push("--dry-run".into());
+            }
+            Args(v)
+        };
+        run(d, &args(true))?;
+        assert_eq!(fs::read_to_string(d.join("live/repair_requests"))?, before);
+        run(d, &args(false))?;
+        let after =
+            chain_backfill::repair_keys(&fs::read_to_string(d.join("live/repair_requests"))?);
+        assert_eq!(after.len(), 3);
+        // Asked once: a rerun adds nothing.
+        run(d, &args(false))?;
+        assert_eq!(
+            chain_backfill::repair_keys(&fs::read_to_string(d.join("live/repair_requests"))?),
+            after
+        );
+        Ok(())
+    }
+}

@@ -211,6 +211,17 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   calcul de `tx.t2` peut le changer. Un patch invalide est
   écarté (journalisé) et l'heure importée sans lui ; un scellement qui échoue
   avec le patch est refait sans lui.
+* **Réimport des heures passées.** `history2 rebuild-hours` demande de
+  réimporter depuis leur archive des heures déjà scellées (ligne
+  `<heure> rebuild:<id>` de `live/repair_requests`, marquée faite dans
+  `live/repaired` par l'import qui la sert), pour que ce que l'import produit
+  aujourd'hui existe aussi pour le passé. Même import et même effet qu'une
+  réparation (patch de la chaîne et lignes du direct gardés, `ord`/`id`
+  revus, `409 cursor_expired`), jamais pour une heure hors de la rétention.
+  Ces demandes passent après le scellement du direct et les réparations de
+  trous et de patchs, une à la fois et espacées
+  (`TOKEN_HISTORY_REBUILD_MIN_GAP_S`, 120 s par défaut) : voir
+  [DEPLOY.md](DEPLOY.md#réimport-des-heures-passées-rebuild-hours).
 * **Coût.** Les heures ouvertes n'ajoutent pas de requête SQLite : la lecture
   SQLite est la même que pour la seule fenêtre scellée. Chaque
   trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans
