@@ -1113,18 +1113,47 @@ marque faites dans `live/repaired`. Règles de priorité :
   (compose `rust`, collé dans Coolify) ;
 - une heure sortie de la rétention n'est jamais ramenée (demande marquée
   faite sans import) ; une heure pas encore stockée attend son scellement ;
-- une réimportation qui échoue est réessayée après l'écart ; après trois
-  échecs (`live/rebuild_failures`) elle est abandonnée (`rebuild_given_up`
-  dans les journaux).
+- une réimportation qui échoue est réessayée plus tard, après une attente qui
+  double à chaque échec (10 min, 20 min, … 6 h au plus) ; un échec passager
+  (réseau, erreur 5xx/429 du fournisseur, disque, index occupé) ne compte pas
+  pour l'abandon ; après trois échecs durables (archive refusée, illisible)
+  elle est abandonnée (`rebuild_given_up` dans les journaux). État dans
+  `live/rebuild_state.json` ;
+- une archive pas encore publiée, ou un manifeste illisible, ne bloque que
+  son heure : elle est recherchée toutes les 30 minutes, les autres
+  continuent ; pas publiée 3 jours après, la demande est marquée faite
+  (`rebuild_no_archive`) ;
+- durée d'une réimportation : quelques minutes d'habitude ; le
+  téléchargement est borné à 30 minutes par essai, 4 essais. Une panne du
+  fournisseur pendant un téléchargement peut donc retarder le scellement
+  suivant du direct (comme pour une réparation de trou) ; le journal du
+  direct garde tout, rien n'est perdu.
+
+Ce que voit un lecteur : comme pour une réparation, la nouvelle heure est
+préparée à côté de l'ancienne ; l'ancienne n'est retirée que pour l'échange
+(quelques secondes, pendant lesquelles l'heure est absente), puis la nouvelle
+est publiée.
+
+Index des wallets par jour (`days/`) : chaque réimportation retire l'index
+de son jour. Tant qu'un jour a des réimportations en attente, son index n'est
+pas reconstruit (les lectures de ce jour passent par les heures, plus lentes
+pour un wallet très actif) ; il l'est une fois, à la fin. Les demandes étant
+servies de la plus récente à la plus ancienne, les 24 heures d'un jour se
+suivent (environ 3 heures par jour).
+
+Burns : la réimportation retire `burns/<heure>/burns.t2` ; `thp2-burns` le
+refait depuis SQD Portal (une à quelques requêtes par heure, espacées de
+`BURNS_MIN_INTERVAL_MS`), puis `thp2-snapshots` reconstruit l'heure et les
+suivantes s'il l'attendait déjà depuis plus de `--burns-wait-min`.
 
 Coût mesuré (2026-12-01, heure 2026-11-01-00 : archive de 564 Mo, 1,03 M
 lignes) : environ 3,5 minutes d'un cœur (205 s CPU, 1,1 Go de RSS). En
 novembre, une archive pèse 540 à 690 Mo. Avec les règles ci-dessus, compter
 environ 8 heures réimportées par heure, soit 3 à 4 jours et ~430 Go
 téléchargés pour 720 heures. Une heure réimportée perd ses fichiers dérivés
-(`order.t2`, `derived/`, transferts et burns), que `thp2-order`,
-`thp2-derived`, `thp2-snapshots` et `thp2-burns` refont ensuite : ce travail
-s'ajoute. Comme toute réparation, les curseurs sur ces heures reçoivent
+(`order.t2` refait par `thp2-order` sur RPC, `derived/` par `thp2-derived` et
+`thp2-snapshots`, burns par `thp2-burns`) et l'index wallet de son jour : ce
+travail s'ajoute (non mesuré). Comme toute réparation, les curseurs sur ces heures reçoivent
 `409 cursor_expired`. Suivi : lignes `rebuilt_from_archive` des journaux de
 `thp2-live`, et `grep -c rebuild:r1 live/repaired`.
 

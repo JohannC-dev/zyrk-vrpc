@@ -14,7 +14,9 @@
 //! pass at most, only when no live hour waits for its seal, no gap or chain
 //! request could be served, the next live seal is more than
 //! [`SEAL_GUARD_MS`] away, and [`MIN_GAP_ENV`] seconds have passed since
-//! the end of the previous rebuild.
+//! the end of the previous rebuild. A failure or an archive not published
+//! delays only its own hour ([`State`]); the wallet day index of a day with
+//! rebuilds pending is built once they are done ([`pending_days`]).
 use super::*;
 
 /// Tag prefix of a rebuild request.
@@ -79,8 +81,20 @@ fn next_seal_ms(now: i64) -> i64 {
 /// served), the next live seal far enough, the spacing passed.
 pub(super) fn may_start(dir: &Path, busy: bool, now: i64, min_gap_ms: i64) -> bool {
     !busy
-        && next_seal_ms(now) - now > SEAL_GUARD_MS
+        && (next_seal_ms(now) - now > SEAL_GUARD_MS || no_guard())
         && last_end(dir).is_none_or(|t| now < t || now - t >= min_gap_ms)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the 15 min guard before a live seal is ignored.
+    pub(super) static NO_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn no_guard() -> bool {
+    #[cfg(test)]
+    return NO_GUARD.with(|g| g.get());
+    #[cfg(not(test))]
+    false
 }
 
 /// Whether rebuild request `tag` of hour `h` is served now. An hour past
@@ -95,35 +109,163 @@ pub(super) fn gate(dir: &Path, db: &Connection, h: i64, tag: &str, now: i64) -> 
     hour_present(db, h)
 }
 
-/// Failed imports of a rebuild before it is given up (done, logged): a
-/// broken archive never holds the other rebuilds back for good.
-const MAX_FAILURES: usize = 3;
-const FAILURES_FILE: &str = "live/rebuild_failures";
+/// Permanent failures of a rebuild before it is given up (done, logged): a
+/// broken archive never holds the other rebuilds back for good. Transient
+/// ones (network, provider 5xx/429, local I/O, a busy index) only delay it.
+const MAX_FAILURES: u32 = 3;
+/// First wait after a failure, doubled at each further one, at most
+/// [`MAX_BACKOFF_MS`].
+const FAILURE_BACKOFF_MS: i64 = 10 * 60_000;
+const MAX_BACKOFF_MS: i64 = 6 * HOUR_MS;
+/// An archive not published (or a manifest that cannot be read) is looked
+/// for again after this long.
+const UNPUBLISHED_RECHECK_MS: i64 = 30 * 60_000;
+/// An archive still not published this long after the first look: the
+/// rebuild is done without import (`rebuild_no_archive`).
+const UNPUBLISHED_GIVE_UP_MS: i64 = 3 * 24 * HOUR_MS;
+/// Per request `"<hour> <tag>"`: failures, when to try again, since when its
+/// archive is missing.
+const STATE_FILE: &str = "live/rebuild_state.json";
 
-/// Logs a failed rebuild of `h`; the third failure of `(h, tag)` marks it
-/// done (`rebuild_given_up`). Its hour, if removed meanwhile, is stored
-/// again by the archive catch-up.
-pub(super) fn failed(dir: &Path, h: i64, tag: &str, e: &anyhow::Error) -> Result<()> {
-    let name = hour_name(h * HOUR_MS);
-    eprintln!(
-        "{}",
-        json!({"rebuild_error": name, "tag": tag, "error": format!("{e:#}")})
-    );
-    let path = dir.join(FAILURES_FILE);
-    let line = format!("{h} {tag}");
-    chain_backfill::append_lines(&path, std::slice::from_ref(&line))?;
-    let n = fs::read_to_string(&path)?
-        .lines()
-        .filter(|l| *l == line)
-        .count();
-    if n >= MAX_FAILURES {
-        chain_backfill::append_lines(&dir.join("live/repaired"), &[line])?;
+#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Entry {
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    permanent: u32,
+    #[serde(default)]
+    retry_at: i64,
+    #[serde(default)]
+    unpublished_since: Option<i64>,
+}
+
+/// Backoff state of the pending rebuilds ([`STATE_FILE`]); entries of
+/// requests done are dropped at each save.
+#[derive(Default)]
+pub(super) struct State(std::collections::BTreeMap<String, Entry>);
+
+fn key(h: i64, tag: &str) -> String {
+    format!("{h} {tag}")
+}
+
+impl State {
+    /// An unreadable file counts as empty (only delays are lost).
+    pub(super) fn load(dir: &Path) -> State {
+        State(
+            fs::read(dir.join(STATE_FILE))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn save(&mut self, dir: &Path) -> Result<()> {
+        let done = chain_backfill::repair_keys(
+            &fs::read_to_string(dir.join("live/repaired")).unwrap_or_default(),
+        );
+        self.0.retain(|k, _| {
+            !chain_backfill::repair_keys(k)
+                .iter()
+                .next()
+                .is_some_and(|k| done.contains(k))
+        });
+        let p = dir.join(STATE_FILE);
+        fs::write(p.with_extension("tmp"), serde_json::to_vec(&self.0)?)?;
+        fs::rename(p.with_extension("tmp"), p)?;
+        Ok(())
+    }
+
+    /// Whether `(h, tag)` may be tried at `now` (no backoff running).
+    pub(super) fn ready(&self, h: i64, tag: &str, now: i64) -> bool {
+        self.0.get(&key(h, tag)).is_none_or(|e| now >= e.retry_at)
+    }
+
+    /// The archive of `h` not published, or its manifest not read (`error`):
+    /// looked for again in 30 min; not published for 3 days, done.
+    pub(super) fn unpublished(
+        &mut self,
+        dir: &Path,
+        h: i64,
+        tag: &str,
+        now: i64,
+        error: Option<&anyhow::Error>,
+    ) -> Result<()> {
+        let name = hour_name(h * HOUR_MS);
+        let e = self.0.entry(key(h, tag)).or_default();
+        e.retry_at = now + UNPUBLISHED_RECHECK_MS;
+        if let Some(err) = error {
+            eprintln!(
+                "{}",
+                json!({"rebuild_manifest_error": name, "tag": tag, "error": format!("{err:#}")})
+            );
+        } else {
+            let since = *e.unpublished_since.get_or_insert(now);
+            if now - since >= UNPUBLISHED_GIVE_UP_MS {
+                chain_backfill::append_lines(&dir.join("live/repaired"), &[key(h, tag)])?;
+                eprintln!("{}", json!({"rebuild_no_archive": name, "tag": tag}));
+            }
+        }
+        self.save(dir)
+    }
+
+    /// A failed import of `(h, tag)`: logged, tried again after a growing
+    /// wait; the third permanent failure marks it done
+    /// (`rebuild_given_up`). Its hour, if removed meanwhile, is stored again
+    /// by the archive catch-up.
+    pub(super) fn failed(
+        &mut self,
+        dir: &Path,
+        h: i64,
+        tag: &str,
+        err: &anyhow::Error,
+        now: i64,
+    ) -> Result<()> {
+        let name = hour_name(h * HOUR_MS);
+        let transient = transient(err);
+        let e = self.0.entry(key(h, tag)).or_default();
+        e.failures += 1;
+        e.permanent += u32::from(!transient);
+        e.retry_at = now + (FAILURE_BACKOFF_MS << (e.failures - 1).min(10)).min(MAX_BACKOFF_MS);
         eprintln!(
             "{}",
-            json!({"rebuild_given_up": name, "tag": tag, "failures": n})
+            json!({"rebuild_error": name, "tag": tag, "transient": transient,
+                "failures": e.failures, "retry_at_ms": e.retry_at, "error": format!("{err:#}")})
         );
+        if e.permanent >= MAX_FAILURES {
+            chain_backfill::append_lines(&dir.join("live/repaired"), &[key(h, tag)])?;
+            eprintln!(
+                "{}",
+                json!({"rebuild_given_up": name, "tag": tag, "failures": e.permanent})
+            );
+        }
+        self.save(dir)
     }
-    Ok(())
+}
+
+/// A failure that says nothing of the archive: the network or the provider
+/// (timeouts, 5xx, 429, 408), local I/O (a full disk), a busy index, a cut
+/// download.
+pub(super) fn transient(err: &anyhow::Error) -> bool {
+    live_archives::is_busy(err)
+        || err.chain().any(|c| {
+            if let Some(u) = c.downcast_ref::<ureq::Error>() {
+                return !matches!(u, ureq::Error::StatusCode(s)
+                    if (400..500).contains(s) && *s != 408 && *s != 429);
+            }
+            c.is::<std::io::Error>() || c.to_string().starts_with("short download")
+        })
+}
+
+/// Days with a rebuild request not done: their wallet day index waits
+/// (`maintenance::wallet_days_step`), built once instead of after each hour.
+pub(super) fn pending_days(dir: &Path) -> std::collections::HashSet<i64> {
+    let lv = dir.join("live");
+    let keys =
+        |f: &str| chain_backfill::repair_keys(&fs::read_to_string(lv.join(f)).unwrap_or_default());
+    pending(&keys("repair_requests"), &keys("repaired"))
+        .into_iter()
+        .map(|(h, _)| h.div_euclid(24))
+        .collect()
 }
 
 /// Rebuild requests not done, newest hour first.
@@ -363,9 +505,26 @@ mod tests {
         stamp(d, now)?;
         assert_eq!(next_reimport(d, &db, &[], false, now + 60_000, all)?, None);
         assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, r1);
-        // Three failures: given up (done), never retried.
+        // Transient failures (network, I/O) back off, doubling from 10 min,
+        // and never give up.
+        let io = || anyhow::Error::from(std::io::Error::other("connection reset"));
+        assert!(transient(&io().context("download failed")));
+        assert!(!transient(&anyhow::anyhow!(
+            "archive exceeds manifest size"
+        )));
+        for i in 0..4 {
+            State::load(d).failed(d, old, "rebuild:r1", &io(), now)?;
+            let st = State::load(d);
+            assert!(!st.ready(old, "rebuild:r1", now + (10 << i) * 60_000 - 1));
+            assert!(st.ready(old, "rebuild:r1", now + (10 << i) * 60_000));
+        }
+        assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, None);
+        let later = now + 7 * HOUR_MS;
+        let later = later - later.rem_euclid(HOUR_MS) + 30 * 60_000;
+        assert_eq!(next_reimport(d, &db, &[], false, later, all)?, r1);
+        // Three permanent failures: given up (done), never retried.
         for _ in 0..3 {
-            failed(d, old, "rebuild:r1", &anyhow::anyhow!("broken"))?;
+            State::load(d).failed(d, old, "rebuild:r1", &anyhow::anyhow!("broken"), now)?;
         }
         assert_eq!(next_reimport(d, &db, &[], false, now + 120_000, all)?, None);
         Ok(())

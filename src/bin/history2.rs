@@ -1458,6 +1458,14 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: day manifests by prefix (`2026/11/21/`) instead of the
+    /// provider (a missing day: 404; a string: that error).
+    static TEST_MANIFESTS: std::cell::RefCell<Option<HashMap<String, Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Archive file (key, size) of one hour, from the day manifest; None if not
 /// published yet.
 fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
@@ -1465,6 +1473,14 @@ fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
     let (day, hh) = name.rsplit_once('-').unwrap();
     let prefix = format!("{}/", day.replace('-', "/"));
     let key = format!("{prefix}{hh}.jsonl.zst");
+    #[cfg(test)]
+    if let Some(m) = TEST_MANIFESTS.with(|t| t.borrow().as_ref().map(|t| t.get(&prefix).cloned())) {
+        return match m {
+            None => Ok(None),
+            Some(Value::String(e)) => bail!("{e}"),
+            Some(m) => manifest_entry(&m, &key),
+        };
+    }
     // No manifest for the day yet (its first hour not published): 404.
     let mut r = match agent().get(format!("{ARCHIVE_ORIGIN}{prefix}")).call() {
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
@@ -2417,9 +2433,17 @@ fn next_reimport(
     if !rebuild::may_start(dir, sealing, now, rebuild::min_gap_ms()) {
         return Ok(None);
     }
+    let mut state = rebuild::State::load(dir);
     for (h, tag) in rebuild::pending(&req, &done) {
-        if sealed(h) && rebuild::gate(dir, db, h, &tag, now)? && published(h)? {
-            return Ok(Some((h, tag)));
+        if !sealed(h) || !state.ready(h, &tag, now) || !rebuild::gate(dir, db, h, &tag, now)? {
+            continue;
+        }
+        // Not published, or a manifest that does not read: that hour waits
+        // (30 min), the others go on.
+        match published(h) {
+            Ok(true) => return Ok(Some((h, tag))),
+            Ok(false) => state.unpublished(dir, h, &tag, now, None)?,
+            Err(e) => state.unpublished(dir, h, &tag, now, Some(&e))?,
         }
     }
     Ok(None)
@@ -2647,16 +2671,22 @@ fn writer_pass(
         if rebuild::is_rebuild(&tag) {
             let t0 = Instant::now();
             let r = reimport_from_archive(dir, db, dict, persisted, o, h);
-            // Spaced from its end, failed or not.
-            rebuild::stamp(dir, now_ms())?;
-            match r {
-                Ok(()) => eprintln!(
-                    "{}",
-                    json!({"rebuilt_from_archive": name, "tag": tag,
-                        "seconds": t0.elapsed().as_secs_f64()})
-                ),
-                Err(e) => rebuild::failed(dir, h, &tag, &e)?,
-            }
+            let counted = match r {
+                Ok(()) => {
+                    eprintln!(
+                        "{}",
+                        json!({"rebuilt_from_archive": name, "tag": tag,
+                            "seconds": t0.elapsed().as_secs_f64()})
+                    );
+                    Ok(())
+                }
+                Err(e) => rebuild::State::load(dir).failed(dir, h, &tag, &e, now_ms()),
+            };
+            // Spaced from its end, failed or not; both recorded before
+            // either error is returned.
+            let stamped = rebuild::stamp(dir, now_ms());
+            counted?;
+            stamped?;
         } else {
             reimport_from_archive(dir, db, dict, persisted, o, h)?;
             eprintln!("{}", json!({"repaired_from_archive": name}));

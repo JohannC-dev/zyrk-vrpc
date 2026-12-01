@@ -466,6 +466,102 @@ mod tests {
         Ok(())
     }
 
+    /// The writer pass serves a rebuild of an hour sealed from live and
+    /// already repaired once: imported from its archive (live rows the
+    /// archive lacks kept), marked done, spaced; a manifest that fails
+    /// delays only that hour, the pass (and retention) goes on.
+    #[test]
+    fn writer_pass_rebuilds_a_repaired_hour_from_its_archive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        // The fixture moved to two days ago (within any retention).
+        let h0 = hour_id("2026-11-21-14")?;
+        let h = now_ms().div_euclid(HOUR_MS) - 48;
+        let shift = (h - h0) * HOUR_MS;
+        let rows: Vec<Value> = fixture_rows()
+            .into_iter()
+            .map(|mut r| {
+                for k in ["timestamp", "localTimestamp"] {
+                    r[k] = (r[k].as_i64().unwrap() + shift).into();
+                }
+                r
+            })
+            .collect();
+        store_live(d, h, &rows)?;
+        let other = h - 1;
+        store_live(d, other, &[])?;
+        let lv = d.join("live");
+        fs::create_dir_all(&lv)?;
+        chain_backfill::append_lines(&lv.join("repair_requests"), &[format!("{h}")])?;
+        chain_backfill::append_lines(&lv.join("repaired"), &[format!("{h}")])?;
+        chain_backfill::append_lines(
+            &lv.join("repair_requests"),
+            &[format!("{h} rebuild:r1"), format!("{other} rebuild:r1")],
+        )?;
+        // The archive lacks the `3FRr..` trade; it is in the cache (no
+        // download), announced by the manifest.
+        let name = hour_name(h * HOUR_MS);
+        let raw: String = rows
+            .iter()
+            .filter(|r| !r["signature"].as_str().unwrap().starts_with("3FRr"))
+            .map(|r| format!("{r}\n"))
+            .collect();
+        let z = zstd::stream::encode_all(raw.as_bytes(), 3)?;
+        let cache = d.join(chain_backfill::ARCHIVE_CACHE);
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join(format!("{name}.jsonl.zst")), &z)?;
+        fs::write(
+            cache.join(format!("{name}.sha256")),
+            format!("{:x}", Sha256::digest(&z)),
+        )?;
+        let prefix = |h: i64| {
+            let n = hour_name(h * HOUR_MS);
+            format!("{}/", n.rsplit_once('-').unwrap().0.replace('-', "/"))
+        };
+        let key = format!("{}{}.jsonl.zst", prefix(h), &name[11..]);
+        let mut manifests = HashMap::new();
+        manifests.insert(
+            prefix(h),
+            json!({"prefix": prefix(h), "files": [{"key": key, "size": z.len()}]}),
+        );
+        if prefix(other) != prefix(h) {
+            manifests.insert(prefix(other), json!("manifest 503"));
+        }
+        TEST_MANIFESTS.with(|t| *t.borrow_mut() = Some(manifests));
+        super::rebuild::NO_GUARD.with(|g| g.set(true));
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let pass = |persisted: &mut usize| writer_pass(d, &db, &dict, persisted, &[], 0, &opts());
+        pass(&mut persisted)?;
+        let done = |k: (i64, &str)| {
+            chain_backfill::repair_keys(&fs::read_to_string(lv.join("repaired")).unwrap())
+                .contains(&(k.0, k.1.to_owned()))
+        };
+        assert!(done((h, "rebuild:r1")));
+        let mut s = Store::open(d)?;
+        let mut stored = Vec::new();
+        store_rows(&mut s, h, &mut |r| {
+            stored.push(r.clone());
+            Ok(())
+        })?;
+        assert_eq!(stored.len(), rows.len());
+        assert!(stored.iter().all(|r| r.get("_liveLine").is_none()));
+        assert_eq!(marked(&stored).len(), 1);
+        // Spaced: the next pass serves nothing.
+        assert!(lv.join("rebuild_last_ms").exists());
+        pass(&mut persisted)?;
+        assert!(!done((other, "rebuild:r1")));
+        // Spacing over: the other hour's manifest fails (when on another
+        // day) or has no entry: that hour waits 30 min, the pass is fine.
+        super::rebuild::stamp(d, now_ms() - 3_600_000)?;
+        pass(&mut persisted)?;
+        assert!(!done((other, "rebuild:r1")));
+        let state = fs::read_to_string(lv.join("rebuild_state.json"))?;
+        assert!(state.contains(&format!("{other} rebuild:r1")), "{state}");
+        assert!(!state.contains(&format!("\"{h} rebuild:r1")), "{state}");
+        TEST_MANIFESTS.with(|t| *t.borrow_mut() = None);
+        Ok(())
+    }
+
     /// Signatures dropped from the store (after 2 hours): live rows are
     /// matched by pool, block, signer and amounts, the archive's copy of a
     /// row written under the other amount rule (1 % off) included: nothing
