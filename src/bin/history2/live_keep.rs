@@ -127,6 +127,14 @@ fn store_rows(store: &mut Store, h: i64, emit: &mut dyn FnMut(&Value) -> Result<
     Ok(())
 }
 
+/// Whether a row's time is in hour `h` (the handoff window and late rows
+/// belong to another hour's archive).
+fn in_hour(row: &Value, h: i64) -> bool {
+    row["timestamp"]
+        .as_i64()
+        .is_some_and(|t| t >= h * HOUR_MS && t < (h + 1) * HOUR_MS)
+}
+
 fn is_live(row: &Value) -> bool {
     row.get("_liveLine").is_some()
         || row[chain_backfill::REPAIRED_FROM].as_str() == Some(REPAIRED_LIVE)
@@ -156,7 +164,7 @@ impl LiveRows {
                 return Ok(None);
             }
             store_rows(&mut store, h, &mut |r| {
-                if is_live(r) {
+                if is_live(r) && in_hour(r, h) {
                     keys.push(key(r));
                 }
                 Ok(())
@@ -165,11 +173,8 @@ impl LiveRows {
         } else {
             let p = sealed_journal(dir, h);
             if p.exists() {
-                let (hs, he) = (h * HOUR_MS, (h + 1) * HOUR_MS);
                 read_journal(&p, &mut |r| {
-                    // The handoff window and late rows belong to another
-                    // hour's archive.
-                    if r["timestamp"].as_i64().is_some_and(|t| t >= hs && t < he) {
+                    if in_hour(&r, h) {
                         keys.push(key(&r));
                     }
                     Ok(())
@@ -238,7 +243,9 @@ impl LiveRows {
     }
 
     /// Emits the live rows the archive lacked (but those of `skip`, the
-    /// patch's `(signature, poolId, block)`), numbered from `first_line`,
+    /// patch's `(signature, poolId, block)`; the patch rows must also have
+    /// been [`see`](Self::see)n, which matches live rows without
+    /// signature by content), numbered from `first_line`,
     /// marked `"_repairedFrom": "live"`. Returns how many.
     pub(super) fn emit_unmatched(
         &self,
@@ -287,13 +294,16 @@ impl LiveRows {
             Source::Store => {
                 let mut store = Store::open(dir)?;
                 store_rows(&mut store, self.hour, &mut |r| {
-                    if is_live(r) { each(r) } else { Ok(()) }
+                    if is_live(r) && in_hour(r, self.hour) {
+                        each(r)
+                    } else {
+                        Ok(())
+                    }
                 })?;
             }
             Source::Journal(p) => {
-                let (hs, he) = (self.hour * HOUR_MS, (self.hour + 1) * HOUR_MS);
                 read_journal(p, &mut |r| {
-                    if r["timestamp"].as_i64().is_some_and(|t| t >= hs && t < he) {
+                    if in_hour(&r, self.hour) {
                         each(&r)
                     } else {
                         Ok(())
@@ -491,6 +501,59 @@ mod tests {
         let kept = marked(&stored);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["block"], 472180558);
+        Ok(())
+    }
+
+    /// Live rows without signature and a chain patch row of the same
+    /// transaction (with its signature): the patch row takes the place of
+    /// the live copy (matched by content), nothing doubled.
+    #[test]
+    fn a_patch_row_replaces_a_live_row_that_lost_its_signature() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let rows = fixture_rows();
+        let h = hour_id("2026-11-21-14")?;
+        store_live(d, h, &rows)?;
+        let (db, _, _) = open_rw(d)?;
+        drop_old_sigs(d, &db, 0, (h + 10) * HOUR_MS)?;
+        drop(db);
+        let is_lost = |r: &Value| r["signature"].as_str().unwrap().starts_with("3FRr");
+        let archive: Vec<Value> = rows.iter().filter(|r| !is_lost(r)).cloned().collect();
+        let mut p = rows.iter().find(|r| is_lost(r)).unwrap().clone();
+        p[chain_backfill::REPAIRED_FROM] = chain_backfill::REPAIRED_CHAIN.into();
+        let pp = chain_backfill::patch_path(d, &hour_name(h * HOUR_MS));
+        fs::create_dir_all(pp.parent().unwrap())?;
+        fs::write(&pp, format!("{p}\n"))?;
+        let stored = reimport(d, h, &archive)?;
+        assert_eq!(stored.len(), rows.len());
+        assert!(marked(&stored).is_empty());
+        Ok(())
+    }
+
+    /// A live row of the stored hour timed in the next hour (the handoff
+    /// window) belongs to that hour's archive: not kept here.
+    #[test]
+    fn stored_live_rows_of_another_hour_are_not_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let mut rows = fixture_rows();
+        let h = hour_id("2026-11-21-14")?;
+        let late = rows
+            .iter()
+            .position(|r| r["signature"].as_str().unwrap().starts_with("3FRr"))
+            .unwrap();
+        rows[late]["timestamp"] = ((h + 1) * HOUR_MS + 500).into();
+        store_live(d, h, &rows)?;
+        assert_eq!(LiveRows::open(d, h)?.unwrap().len(), rows.len() - 1);
+        let archive: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != late)
+            .map(|(_, r)| r.clone())
+            .collect();
+        let stored = reimport(d, h, &archive)?;
+        assert_eq!(stored.len(), archive.len());
+        assert!(marked(&stored).is_empty());
         Ok(())
     }
 

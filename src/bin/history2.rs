@@ -1903,7 +1903,14 @@ fn fetch_archive_hour(
                         emit(row)?;
                     }
                 }
-                if let Some(l) = live.as_ref() {
+                if let Some(l) = live.as_mut() {
+                    // Patch rows take the place of their live copies: by
+                    // signature, or by content when the live row lost it.
+                    if let Some((rows, _)) = patch {
+                        for r in rows {
+                            l.see(r);
+                        }
+                    }
                     let skip = if patch.is_some() {
                         patch_keys.clone()
                     } else {
