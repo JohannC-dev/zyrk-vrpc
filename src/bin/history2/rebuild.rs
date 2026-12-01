@@ -283,22 +283,44 @@ impl State {
 /// permanent.
 pub(super) fn transient(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind as K;
-    let web = |u: &ureq::Error| match u {
-        ureq::Error::StatusCode(s) => *s >= 500 || *s == 408 || *s == 429,
-        ureq::Error::Io(e) => !matches!(e.kind(), K::InvalidData | K::UnexpectedEof),
-        _ => true,
+    // Any error of the provider's HTTP side but an answer 4xx (a request,
+    // a body read cut: `UnexpectedEof` there is a disconnect).
+    let web = |c: &(dyn std::error::Error + 'static)| {
+        let io_web = c
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            .and_then(|i| i.downcast_ref::<ureq::Error>());
+        match c.downcast_ref::<ureq::Error>().or(io_web) {
+            Some(ureq::Error::StatusCode(s)) => *s >= 500 || *s == 408 || *s == 429,
+            _ => true,
+        }
     };
+    if err.downcast_ref::<super::DownloadError>().is_some() {
+        return err.chain().all(web);
+    }
     live_archives::is_busy(err)
         || err.chain().any(|c| {
-            if let Some(u) = c.downcast_ref::<ureq::Error>() {
-                return web(u);
+            if c.downcast_ref::<ureq::Error>().is_some() {
+                return web(c);
+            }
+            // The disk or the index's own I/O (SQLITE_FULL, IOERR, …).
+            if let Some(rusqlite::Error::SqliteFailure(e, _)) = c.downcast_ref::<rusqlite::Error>()
+            {
+                use rusqlite::ErrorCode as C;
+                return matches!(
+                    e.code,
+                    C::DiskFull | C::SystemIoFailure | C::CannotOpen | C::FileLockingProtocolFailed
+                );
             }
             if let Some(io) = c.downcast_ref::<std::io::Error>() {
-                // An error of the HTTP body read, passed as I/O.
-                if let Some(u) = io.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()) {
-                    return web(u);
+                if io
+                    .get_ref()
+                    .is_some_and(|i| i.downcast_ref::<ureq::Error>().is_some())
+                {
+                    return web(c);
                 }
-                // `Other`: what zstd and the line reader give for bad data.
+                // Local reads of the archive: `Other` is what zstd and the
+                // line reader give for bad data, `UnexpectedEof` a cut file.
                 return !matches!(io.kind(), K::InvalidData | K::UnexpectedEof | K::Other);
             }
             c.to_string().starts_with("short download")
@@ -600,6 +622,34 @@ mod tests {
                 true,
             ),
             (anyhow::anyhow!("short download: 1 of 2"), true),
+            // A peer that disconnects mid-body (ureq: `UnexpectedEof`).
+            (
+                anyhow::Error::from(E::new(K::UnexpectedEof, "Peer disconnected"))
+                    .context(super::super::DownloadError)
+                    .context("download of https://x failed"),
+                true,
+            ),
+            (
+                anyhow::Error::from(ureq::Error::StatusCode(404))
+                    .context(super::super::DownloadError),
+                false,
+            ),
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    None,
+                )
+                .into(),
+                true,
+            ),
+            (
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    None,
+                )
+                .into(),
+                false,
+            ),
         ] {
             assert_eq!(transient(&e), want, "{e:#}");
         }
@@ -663,6 +713,29 @@ mod tests {
             next_reimport(d, &db, &[], false, now, all)?,
             Some((b, "rebuild:r1".to_owned()))
         );
+        Ok(())
+    }
+
+    /// A gate that fails (here `live/repaired` cannot be written): that
+    /// hour is skipped, the pass gets no error (it reaches the retention).
+    #[test]
+    fn a_gate_error_skips_the_hour() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let cur = now_ms().div_euclid(HOUR_MS);
+        let now = cur * HOUR_MS - 30 * 60_000;
+        let (young, old) = (cur - 30, cur - 24 * 40);
+        let db = store_with(d, &[young, old])?;
+        chain_backfill::append_lines(
+            &d.join("live/repair_requests"),
+            &[format!("{young} rebuild:r1"), format!("{old} rebuild:r1")],
+        )?;
+        fs::create_dir_all(d.join("live/repaired"))?;
+        assert!(gate(d, &db, old, "rebuild:r1", now).is_err());
+        // The young hour not published (waits), then the old one's gate
+        // fails: no error, nothing served.
+        let not_young = &mut |h, _| Ok(h != young);
+        assert_eq!(next_reimport(d, &db, &[], false, now, not_young)?, None);
         Ok(())
     }
 

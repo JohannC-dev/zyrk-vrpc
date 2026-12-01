@@ -11,6 +11,18 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) fn fetch(dir: &Path, hour: i64, opts: &Opts, dict: &Dict) -> Result<Self> {
+        Self::fetch_entry(dir, hour, None, opts, dict)
+    }
+
+    /// [`Prepared::fetch`] with the hour's archive entry (key, size) when the
+    /// caller read the day manifest already (`None`: read here).
+    pub(super) fn fetch_entry(
+        dir: &Path,
+        hour: i64,
+        entry: Option<(String, u64)>,
+        opts: &Opts,
+        dict: &Dict,
+    ) -> Result<Self> {
         let started = Instant::now();
         let stage = dir
             .join("tmp/archive-preparation")
@@ -21,7 +33,10 @@ impl Prepared {
             result: HourResult::default(),
             files_published: false,
         };
-        let (key, size) = archive_entry(hour)?.context("archive not published yet")?;
+        let (key, size) = match entry {
+            Some(e) => e,
+            None => archive_entry(hour)?.context("archive not published yet")?,
+        };
         prepared.result = fetch_archive_hour(&prepared.stage, dir, hour, &key, size, opts, dict)?;
         eprintln!(
             "{}",

@@ -1536,6 +1536,17 @@ fn manifest_entry(m: &Value, key: &str) -> Result<Option<(String, u64)>> {
 /// Downloads one archive hour (size and SHA-256 checked), seals it and adds it
 /// to the store. The download is deleted afterwards.
 /// Downloads `url` to `part`, checking the manifest size; returns its SHA-256.
+/// Context of an error of the provider's HTTP side during a download (the
+/// request, the body read: a peer that disconnects gives `UnexpectedEof`):
+/// never a sign of a bad archive (`rebuild::transient`).
+#[derive(Debug, Clone, Copy)]
+struct DownloadError;
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider HTTP error")
+    }
+}
+
 fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
     let mut last = None;
     for attempt in 0..4u32 {
@@ -1546,14 +1557,15 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
             let mut resp = agent()
                 .get(url)
                 .header("Accept-Encoding", "identity")
-                .call()?;
+                .call()
+                .context(DownloadError)?;
             let mut input = resp.body_mut().as_reader().take(size + 1);
             let mut f = File::create(part)?;
             let mut digest = Sha256::new();
             let mut buf = vec![0u8; 1 << 17];
             let mut n = 0u64;
             loop {
-                let k = input.read(&mut buf)?;
+                let k = input.read(&mut buf).context(DownloadError)?;
                 if k == 0 {
                     break;
                 }
@@ -2458,8 +2470,21 @@ fn next_reimport(
     }
     let mut state = rebuild::State::load(dir);
     for (h, tag) in rebuild::pending(&req, &done) {
-        if !sealed(h) || !state.ready(h, &tag, now) || !rebuild::gate(dir, db, h, &tag, now)? {
+        if !sealed(h) || !state.ready(h, &tag, now) {
             continue;
+        }
+        // An error (a full disk, the index): logged, that hour skipped.
+        match rebuild::gate(dir, db, h, &tag, now) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"rebuild_gate_error": hour_name(h * HOUR_MS), "tag": tag,
+                        "error": format!("{e:#}")})
+                );
+                continue;
+            }
         }
         // Not published: that hour waits (30 min), the others go on. A
         // manifest that does not read (the provider down, slow): that hour
@@ -2487,10 +2512,11 @@ fn reimport_from_archive(
     persisted: &mut usize,
     o: &Opts,
     h: i64,
+    entry: Option<(String, u64)>,
 ) -> Result<()> {
     let name = hour_name(h * HOUR_MS);
     let t0 = Instant::now();
-    let mut prepared = live_archives::Prepared::fetch(dir, h, o, dict)?;
+    let mut prepared = live_archives::Prepared::fetch_entry(dir, h, entry, o, dict)?;
     if hour_present(db, h)? {
         remove_hours(dir, std::slice::from_ref(&name))?;
     }
@@ -2711,7 +2737,13 @@ fn writer_pass(
         let name = hour_name(h * HOUR_MS);
         if rebuild::is_rebuild(&tag) {
             let t0 = Instant::now();
-            match reimport_from_archive(dir, db, dict, persisted, o, h) {
+            // The archive entry from the manifest just read (no second,
+            // long read of it).
+            let entry = archive_entry_in(h, &mut |prefix| Ok(days.get(prefix).cloned().flatten()));
+            match entry
+                .and_then(|e| e.context("archive not published yet"))
+                .and_then(|e| reimport_from_archive(dir, db, dict, persisted, o, h, Some(e)))
+            {
                 Ok(()) => eprintln!(
                     "{}",
                     json!({"rebuilt_from_archive": name, "tag": tag,
@@ -2728,7 +2760,7 @@ fn writer_pass(
                 );
             }
         } else {
-            reimport_from_archive(dir, db, dict, persisted, o, h)?;
+            reimport_from_archive(dir, db, dict, persisted, o, h, None)?;
             eprintln!("{}", json!({"repaired_from_archive": name}));
         }
     }
