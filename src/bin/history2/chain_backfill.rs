@@ -781,6 +781,26 @@ impl Calls {
         Ok(v.as_array().context("signature list")?.clone())
     }
 
+    /// Requests sent to the live RPC so far.
+    pub(super) fn requests(&self) -> u64 {
+        self.live.as_ref().map_or(0, |r| r.requests)
+    }
+
+    /// Slots of `from..=to` with a finalized block (`getBlocks`).
+    pub(super) fn finalized_blocks(&mut self, from: u64, to: u64) -> Result<Vec<u64>> {
+        let v = self.get(
+            "getBlocks",
+            json!([from, to, {"commitment": "finalized"}]),
+            false,
+            true,
+        )?;
+        v.as_array()
+            .context("block list")?
+            .iter()
+            .map(|s| s.as_u64().context("slot"))
+            .collect()
+    }
+
     pub(super) fn stats(&self) -> Value {
         match &self.live {
             Some(r) => json!({"requests": r.requests, "retries": r.retries, "cached": self.hits}),
@@ -1416,6 +1436,23 @@ pub(super) struct Archives<'a> {
 }
 
 impl Archives<'_> {
+    pub(super) fn new<'a>(
+        store: &'a Path,
+        work: &'a Path,
+        local: HashMap<String, std::path::PathBuf>,
+        cap: u64,
+        offline: bool,
+    ) -> Archives<'a> {
+        Archives {
+            store,
+            work,
+            local,
+            cap,
+            offline,
+            unused: BTreeSet::new(),
+        }
+    }
+
     fn cache_bytes(&self) -> u64 {
         fs::read_dir(self.store.join(ARCHIVE_CACHE))
             .map(|rd| {
@@ -1463,7 +1500,7 @@ impl Archives<'_> {
     }
 
     /// Copies of hours that got no seal request: deleted.
-    fn tidy(&mut self, sealed: &BTreeSet<i64>) {
+    pub(super) fn tidy(&mut self, sealed: &BTreeSet<i64>) {
         for h in std::mem::take(&mut self.unused) {
             if !sealed.contains(&h) {
                 drop_cached_archive(self.store, &hour_name(h * HOUR_MS));
@@ -1597,7 +1634,40 @@ pub(super) enum Candidate {
 }
 
 impl Candidate {
-    fn key(&self) -> String {
+    /// The candidate as [`parse_candidate`] reads it.
+    pub(super) fn to_json(&self) -> Value {
+        match self {
+            Candidate::Relanded {
+                hour,
+                skipped_slot,
+                signatures,
+            } => {
+                let mut v = json!({"kind": "relanded", "hour": hour, "skippedSlot": skipped_slot});
+                if let Some(s) = signatures {
+                    v["signatures"] = json!(s);
+                }
+                v
+            }
+            Candidate::Break {
+                hour,
+                mint,
+                pool,
+                prev_slot,
+                next_slot,
+                prev_sig,
+                next_sig,
+                prev_ms,
+                reserve_diff,
+            } => json!({"kind": "break", "hour": hour, "mint": mint, "pool": pool,
+                "prevSlot": prev_slot, "nextSlot": next_slot, "prevSig": prev_sig,
+                "nextSig": next_sig, "prevMs": prev_ms, "reserveDiff": reserve_diff}),
+            Candidate::MissedBlock { hour, slot } => {
+                json!({"kind": "missedBlock", "hour": hour, "slot": slot})
+            }
+        }
+    }
+
+    pub(super) fn key(&self) -> String {
         match self {
             Candidate::Relanded {
                 hour,
@@ -2403,7 +2473,37 @@ impl Journal {
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     }
-    fn write(&mut self, lines: &[Value]) -> Result<()> {
+    pub(super) fn bytes(&self) -> u64 {
+        fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Rewrites the journal with what still matters: the transactions found
+    /// and not applied, and the done keys of candidates in `queued`.
+    pub(super) fn compact(&mut self, queued: &HashSet<String>) -> Result<()> {
+        let lines = self.lines();
+        let applied: HashSet<&str> = lines.iter().filter_map(|v| v["applied"].as_str()).collect();
+        let keep: Vec<&Value> = lines
+            .iter()
+            .filter(|v| match (v.get("found"), v["done"].as_str()) {
+                (Some(f), _) => !applied.contains(f["sig"].as_str().unwrap_or("")),
+                (None, Some(k)) => queued.contains(k),
+                _ => false,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for l in keep {
+            serde_json::to_writer(&mut out, l)?;
+            out.push(b'\n');
+        }
+        let tmp = self.path.with_extension("compact");
+        fs::write(&tmp, &out)?;
+        File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        Ok(())
+    }
+
+    pub(super) fn write(&mut self, lines: &[Value]) -> Result<()> {
         let mut out = Vec::new();
         for l in lines {
             serde_json::to_writer(&mut out, l)?;
@@ -2413,6 +2513,21 @@ impl Journal {
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+/// (signature, block time in s) of each transaction found and not applied.
+pub(super) fn found_entries(j: &Journal) -> Vec<(String, i64)> {
+    let lines = j.lines();
+    let applied: HashSet<&str> = lines.iter().filter_map(|v| v["applied"].as_str()).collect();
+    lines
+        .iter()
+        .filter_map(|v| {
+            let f = v.get("found")?;
+            let sig = f["sig"].as_str()?;
+            (!applied.contains(sig))
+                .then(|| (sig.to_owned(), f["block_time"].as_i64().unwrap_or(0)))
+        })
+        .collect()
 }
 
 fn note(notes: &mut Vec<Value>, key: &str, mut n: Value) {
@@ -2728,6 +2843,8 @@ pub(super) struct Collected {
     pub summary: Value,
     pub done: Vec<String>,
     pub failed: Vec<String>,
+    /// The candidates searched (done, failed or not finished).
+    pub tried: Vec<Candidate>,
     pub left: Vec<Candidate>,
 }
 
@@ -2892,6 +3009,7 @@ pub(super) fn collect(
             "transactions_found": found_n, "stopped_by_budget": cands.len() - searched}),
         done: done_now,
         failed: failed_keys,
+        tried: cands[..searched].to_vec(),
         left: cands[searched..].to_vec(),
     })
 }
@@ -2937,7 +3055,7 @@ fn check_work(dir: &Path, work: &Path) -> Result<()> {
 /// The run writes files the writer must rewrite and remove (patches,
 /// requests, archive copies): it runs as the store's owner (the writer's
 /// uid, 10001 in the deployment).
-fn check_owner(dir: &Path) -> Result<()> {
+pub(super) fn check_owner(dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let owner = fs::metadata(dir.join("live"))
         .or_else(|_| fs::metadata(dir))?
