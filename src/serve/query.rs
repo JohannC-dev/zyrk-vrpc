@@ -262,6 +262,10 @@ pub fn coverage_with_gaps(
 /// `with_checks=true`: adds `coverage.checks` (`crate::coverage_checks`)
 /// to `cov`, for mint `mint` or the whole market. Opt-in: without it, a
 /// read neither reads nor reports the checks.
+/// `with_checks=true` (or `1`): the caller opted in to the checks.
+fn with_checks(p: &Params) -> bool {
+    matches!(p.get("with_checks").map(String::as_str), Some("1" | "true"))
+}
 pub(super) fn add_checks(
     s: &Store,
     cov: &mut Value,
@@ -270,7 +274,7 @@ pub(super) fn add_checks(
     until: i64,
     p: &Params,
 ) -> Result<()> {
-    if !matches!(p.get("with_checks").map(String::as_str), Some("1" | "true")) {
+    if !with_checks(p) {
         return Ok(());
     }
     let key = mint.map(crate::history::address_key);
@@ -2419,13 +2423,21 @@ pub fn token_transfers(
     let h_start = since.div_euclid(crate::quotes::HOUR_MS);
     let h_end = (until - 1).div_euclid(crate::quotes::HOUR_MS);
     let live_path = |h: i64| crate::transfers::live_transfers_path(dir, h);
-    // An unsealed hour is covered only when it is an indexed open hour (its
-    // journal is complete up to `liveUntilMs`); the collection gaps of the
-    // window make it incomplete.
-    let live = open.coverage(&s.hours);
-    let open_hour = |h: i64| live.hours.contains(&h);
-    let live_short = live.until.is_none_or(|u| until > u) && (h_start..=h_end).any(open_hour);
-    let gaps = stored_gaps(s, since, until)?;
+    // `with_checks=true` (opt-in; without it the response is as before): an
+    // unsealed hour is covered only when it is an indexed open hour (its
+    // journal is complete up to `liveUntilMs`), and the collection gaps of
+    // the window (`gaps`) make it incomplete.
+    let checked = with_checks(p);
+    let live = checked.then(|| open.coverage(&s.hours));
+    let open_hour = |h: i64| live.as_ref().is_none_or(|l| l.hours.contains(&h));
+    let live_short = live.as_ref().is_some_and(|l| {
+        l.until.is_none_or(|u| until > u) && (h_start..=h_end).any(|h| l.hours.contains(&h))
+    });
+    let gaps = if checked {
+        stored_gaps(s, since, until)?
+    } else {
+        Vec::new()
+    };
 
     // A mint the store does not know: only open hours can have its
     // transfers (sealed hours keep the store's mints only).
@@ -2454,18 +2466,21 @@ pub fn token_transfers(
                 }
             }
             let total = (h_end - h_start + 1) as u64;
-            return Ok(json!({
+            let mut r = json!({
                 "mint": mint,
                 "decimals": null,
                 "items": [],
                 "truncated": false,
                 "complete": known == total && gaps.is_empty() && !live_short,
-                "gaps": gaps,
                 "corruptHours": [],
                 "window": {"sinceMs": since, "untilMs": until},
                 "transfersCoverage": {"coveredHours": known, "totalHours": total},
                 "burnsCoverage": {"coveredHours": 0, "totalHours": sealed}
-            }));
+            });
+            if checked {
+                r["gaps"] = gaps.into();
+            }
+            return Ok(r);
         }
     }
 
@@ -2599,7 +2614,7 @@ pub fn token_transfers(
         rows.truncate(limit);
     }
     let items: Vec<Value> = rows.into_iter().map(|(_, _, _, v)| v).collect();
-    Ok(json!({
+    let mut r = json!({
         "mint": mint,
         "decimals": decimals,
         "items": items,
@@ -2608,10 +2623,13 @@ pub fn token_transfers(
             && transfers_hours == total_hours
             && gaps.is_empty()
             && !live_short,
-        "gaps": gaps,
         "corruptHours": corrupt,
         "window": {"sinceMs": since, "untilMs": until},
         "transfersCoverage": {"coveredHours": transfers_hours, "totalHours": total_hours},
         "burnsCoverage": {"coveredHours": burns_hours, "totalHours": sealed_hours}
-    }))
+    });
+    if checked {
+        r["gaps"] = gaps.into();
+    }
+    Ok(r)
 }

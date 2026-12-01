@@ -24,7 +24,10 @@
 //! that cancels the previous hour's last break of the pool is `across`.
 //!
 //! Written oldest first by `thp2-derived fill` ([`Builder::fill`]): an
-//! hour waits for its `cols.t2` and for the file of the hour before.
+//! hour waits for its `cols.t2` and for the file of the hour before, unless
+//! that hour failed in the pass (no current `cols.t2`, an error): then its
+//! pools' state before is unknown, and the file is rewritten once the hour
+//! before has one.
 use crate::{
     allhours::AllHours,
     batch::{self, ChainEntry, Link, Open, compute_chain_observed},
@@ -150,6 +153,12 @@ enum Item {
     Genesis,
     NoPrior,
     Unchecked,
+    /// A break on a single-operation row of an inverted pool: that link is
+    /// not verified (the provider's reserve follows the fee rule on most
+    /// rows only), no evidence of a missing trade.
+    Unverified {
+        flip: bool,
+    },
 }
 
 /// What the hour gives, before its file is encoded.
@@ -311,13 +320,9 @@ pub(crate) fn compute(
         let mut last_slot: HashMap<u32, u64> = HashMap::new();
         let mut first_prior: HashMap<u32, Option<PoolEnd>> = HashMap::new();
         let mut other: HashSet<u32> = HashSet::new();
-        let mut inverted: HashSet<u32> = HashSet::new();
         for l in links {
             let row = &trades[l.start..l.end];
             let slot = row[0].slot;
-            if row.iter().any(|e| e.inverted()) {
-                inverted.insert(l.pool);
-            }
             let item = match l.link {
                 Link::Skipped {
                     other_protocol: true,
@@ -347,6 +352,19 @@ pub(crate) fn compute(
                 }
                 Link::First(_) => Item::Unchecked,
             };
+            // Inverted pools: a break on a single-operation row is that
+            // link unverified; on a multi-operation row (an older one, still
+            // judged), the pool is not checked.
+            let item = match item {
+                Item::Break { flip, .. } if row.iter().any(|e| e.inverted()) => {
+                    if row.len() == 1 {
+                        Item::Unverified { flip }
+                    } else {
+                        Item::Unchecked
+                    }
+                }
+                i => i,
+            };
             if !items.contains_key(&l.pool) {
                 order.push(l.pool);
             }
@@ -364,19 +382,28 @@ pub(crate) fn compute(
                 counts.unchecked += 1;
                 continue;
             }
+            // Inverted pools' unverified links count as breaks here: a
+            // pool breaking systematically is `unchecked` whatever its kind.
             let breaks = its
                 .iter()
-                .filter(|x| matches!(x.0, Item::Break { flip: false, .. }))
+                .filter(|x| {
+                    matches!(
+                        x.0,
+                        Item::Break { flip: false, .. } | Item::Unverified { flip: false }
+                    )
+                })
                 .count();
             let judged = its
                 .iter()
-                .filter(|x| matches!(x.0, Item::Ok | Item::Break { .. }))
+                .filter(|x| matches!(x.0, Item::Ok | Item::Break { .. } | Item::Unverified { .. }))
                 .count();
-            // Inverted pools: the provider's reserve follows the fee rule on
-            // most rows only (`docs/FUNCTIONS.md`); a break there is no
-            // evidence of a missing trade, the pool is `unchecked`.
-            let systematic = (breaks >= SYSTEMATIC_BREAKS && breaks * SYSTEMATIC_SHARE > judged)
-                || (breaks > 0 && inverted.contains(&pool));
+            let systematic = breaks >= SYSTEMATIC_BREAKS && breaks * SYSTEMATIC_SHARE > judged;
+            if !systematic {
+                counts.unverified_links += its
+                    .iter()
+                    .filter(|x| matches!(x.0, Item::Unverified { .. }))
+                    .count() as u64;
+            }
             match its
                 .iter()
                 .find(|x| matches!(x.0, Item::NoPrior | Item::Unchecked))
@@ -417,16 +444,44 @@ pub(crate) fn compute(
         }
     }
     total.dropped_slots = hour_slots.len() as u64;
-    mints.sort_by_key(|m| m.0);
-    mints.dedup_by_key(|m| m.0);
-    pools.sort_by_key(|p| p.0);
-    // Two pools of one hash (never seen; 64 bits): the first kept.
-    pools.dedup_by_key(|p| p.0);
+    let (mints, pools) = merge_hashes(mints, pools);
     Ok(Computed {
         total,
         mints,
         pools,
     })
+}
+
+type Mints = Vec<(u64, Counts)>;
+type Pools = Vec<(u64, PoolEnd)>;
+/// Sorts the mints and pools by their 64-bit hash, merging those of one
+/// hash (two addresses, never seen): the mints' counts summed; the pools'
+/// state unknown (the next hour cannot judge their first rows: unverified).
+fn merge_hashes(mut mints: Mints, mut pools: Pools) -> (Mints, Pools) {
+    mints.sort_by_key(|m| m.0);
+    let mut out_m: Vec<(u64, Counts)> = Vec::with_capacity(mints.len());
+    for (h, c) in mints {
+        match out_m.last_mut() {
+            Some(l) if l.0 == h => l.1.add(&c),
+            _ => out_m.push((h, c)),
+        }
+    }
+    pools.sort_by_key(|p| p.0);
+    let mut out_p: Vec<(u64, PoolEnd)> = Vec::with_capacity(pools.len());
+    for (h, e) in pools {
+        match out_p.last_mut() {
+            Some(l) if l.0 == h => {
+                l.1 = PoolEnd {
+                    reserve: None,
+                    fee: None,
+                    slot: l.1.slot.max(e.slot),
+                    trail: None,
+                };
+            }
+            _ => out_p.push((h, e)),
+        }
+    }
+    (out_m, out_p)
 }
 
 fn key_bytes(k: &Key) -> Vec<u8> {
@@ -583,7 +638,15 @@ pub struct Builder {
     all: AllHours,
     /// Decoded files (pool tables), by hour.
     cache: HashMap<i64, Arc<HourChecks>>,
+    /// Hours of this [`Builder::fill`] pass that could not get a file
+    /// (`cols.t2` missing or not v4, an error): the hours after them do not
+    /// wait for them, the pools' state before them unknown.
+    failed: HashSet<i64>,
 }
+
+/// The previous hour's chain digest a file records when that hour had no
+/// file (failed): the pools' state before the hour unknown.
+const NO_PREVIOUS_FILE: [u8; 32] = [0; 32];
 
 /// The file's path.
 pub fn path(dir: &Path, name: &str) -> PathBuf {
@@ -629,6 +692,7 @@ impl Builder {
             dir: dir.to_owned(),
             all: AllHours::open(dir)?,
             cache: HashMap::new(),
+            failed: HashSet::new(),
         })
     }
 
@@ -686,6 +750,9 @@ impl Builder {
             && let Some(h) = self.head(&files.name)
         {
             let chain_ok = match (&h.deps.prev, prev_stored) {
+                // Written while the previous hour had no file: current until
+                // it has one.
+                (Some((_, _, c)), true) if *c == NO_PREVIOUS_FILE => prev_chain.is_none(),
                 (Some((_, _, c)), true) => prev_chain.as_ref() == Some(c),
                 _ => true,
             };
@@ -697,7 +764,7 @@ impl Builder {
         if derived::current(&self.dir, &files, seal).is_err() {
             return Ok(Status::Waiting("cols.t2"));
         }
-        if prev_stored && prev_chain.is_none() {
+        if prev_stored && prev_chain.is_none() && !self.failed.contains(&(hour - 1)) {
             return Ok(Status::Waiting("previous hour"));
         }
         Ok(Status::Due(
@@ -792,7 +859,8 @@ impl Builder {
         let prev_id = cc::identity(&self.all.store.db, hour - 1)?;
         let prev = match prev_id {
             Some((r, s)) => match self.table(hour - 1)? {
-                Some(t) if t.deps.revision == r => Some((r, s, t.chain, t)),
+                Some(t) if t.deps.revision == r => Some((r, s, t.chain, Some(t))),
+                _ if self.failed.contains(&(hour - 1)) => Some((r, s, NO_PREVIOUS_FILE, None)),
                 _ => return Ok(Built::Waiting("previous hour")),
             },
             None => None,
@@ -821,7 +889,10 @@ impl Builder {
             let j = stored.partition_point(|&h| h <= b);
             (j - i) as i64 == b - a + 1
         };
-        let prev_table = prev.as_ref().map(|p| p.3.clone());
+        let prev_table = prev.as_ref().and_then(|p| p.3.clone());
+        // The hour before failed: what its rows did is unknown, no earlier
+        // state holds.
+        let prev_failed = prev.as_ref().is_some_and(|p| p.3.is_none());
         // Pools the hour before does not hold: the mint's earlier hours,
         // once per pool.
         let mut found: HashMap<(String, u64), Option<PoolEnd>> = HashMap::new();
@@ -830,6 +901,9 @@ impl Builder {
                 && let Some(e) = t.pool(hash)
             {
                 return Ok(Prior::Found(e.clone()));
+            }
+            if prev_failed {
+                return Ok(Prior::None);
             }
             let k = (mint.to_owned(), hash);
             if let Some(e) = found.get(&k) {
@@ -851,6 +925,8 @@ impl Builder {
                             break;
                         }
                     }
+                    // A failed hour: the pool's state before it unknown.
+                    None if self.failed.contains(&g) => break,
                     None => return Err(EarlierHour.into()),
                 }
             }
@@ -941,6 +1017,7 @@ impl Builder {
         let mut st = FillStats::default();
         // The index as it is now.
         self.all = AllHours::open(&self.dir)?;
+        self.failed.clear();
         for h in self.hours()? {
             if st.written >= max {
                 break;
@@ -955,6 +1032,11 @@ impl Builder {
                 Ok(Built::Waiting(_)) => st.waiting += 1,
                 Ok(Built::Skipped(_)) => {}
                 Err(_) => st.failed += 1,
+            }
+            // An hour that cannot get a file now does not hold the next
+            // ones back (they wait only for a file being made).
+            if matches!(r, Err(_) | Ok(Built::Waiting("cols.t2" | "cols.t2 v4"))) {
+                self.failed.insert(h);
             }
             if !matches!(r, Ok(Built::Current)) {
                 log(h, &r);
@@ -1007,5 +1089,51 @@ mod tests {
         let mut c = Counts::default();
         let t = pair(&[b(-7, 101, Some(100))], Some((7, 0, 99)), &mut c);
         assert_eq!((c.breaks, c.across, t), (0, 1, None));
+    }
+
+    /// Two mints or two pools of one 64-bit hash: merged, none dropped
+    /// (counts summed; the pool's state unknown).
+    #[test]
+    fn hash_collisions_merge() {
+        let c = |breaks, unchecked| Counts {
+            breaks,
+            unchecked,
+            ..Counts::default()
+        };
+        let end = |reserve, slot| PoolEnd {
+            reserve: Some(reserve),
+            fee: Some(vec![0]),
+            slot,
+            trail: Some((5, 0, slot - 1)),
+        };
+        let (m, p) = merge_hashes(
+            vec![(9, c(1, 0)), (3, c(0, 1)), (9, c(2, 1))],
+            vec![(7, end(100, 50)), (2, end(10, 5)), (7, end(200, 60))],
+        );
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].0, m[0].1.unchecked), (3, 1));
+        assert_eq!((m[1].0, m[1].1.breaks, m[1].1.unchecked), (9, 3, 1));
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].0, 2);
+        assert_eq!(p[0].1.reserve, Some(10));
+        let merged = &p[1].1;
+        assert_eq!(
+            (
+                p[1].0,
+                merged.reserve,
+                &merged.fee,
+                merged.slot,
+                merged.trail
+            ),
+            (7, None, &None, 60, None)
+        );
+        // The next hour cannot judge the merged pool's first row.
+        let open = Open {
+            after: 190,
+            base: 200,
+            delta: -10,
+            sums: vec![(0, 0)],
+        };
+        assert_eq!(judge_first(merged, Some(&open)), Item::Unchecked);
     }
 }

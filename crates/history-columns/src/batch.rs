@@ -952,14 +952,18 @@ fn classify(need: i128, delta: i128, sums: &[(i128, i128)], slack: i128) -> Link
 
 /// [`compute_chain`], each provider row's token-side outcome given to
 /// `observe` when set (same flags either way), and the state of each pool
-/// after its last row.
+/// after its last row (empty without `observe`: plain reads pay for
+/// neither it nor the pools' first rows).
 pub(crate) fn compute_chain_observed<E: ChainEntry>(
     entries: &mut [E],
     checkable: bool,
     mut observe: Option<&mut dyn FnMut(RowLink)>,
-) -> HashMap<u32, PoolEnd> {
+) -> crate::compute::hour::FxMap<u32, PoolEnd> {
     let mut last: HashMap<u32, Prev> = HashMap::new();
-    let mut seen: std::collections::HashSet<u32> = Default::default();
+    // The pools seen in the batch, for [`Link::First`]: observed only (a
+    // first row's flags are those of an unjudged one).
+    let mut seen: Option<crate::compute::hour::FxSet<u32>> =
+        observe.is_some().then(Default::default);
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
@@ -1013,7 +1017,7 @@ pub(crate) fn compute_chain_observed<E: ChainEntry>(
         let prev = last.get(&pool);
         // The pool's first row of the batch (a row without reserves before
         // this one leaves no `prev` either).
-        let first = seen.insert(pool);
+        let first = seen.as_mut().is_some_and(|s| s.insert(pool));
         let link = match (checkable, prev, after, delta) {
             (true, Some(_), Some(_), _) if unknown_multi => Link::Unchecked,
             (true, Some(p), Some((t, _)), Some(delta)) => {
@@ -1093,6 +1097,9 @@ pub(crate) fn compute_chain_observed<E: ChainEntry>(
     }
     // A pool whose last row had no reserves has no end state (`last`
     // lost it): absent here.
+    if observe.is_none() {
+        return Default::default();
+    }
     last.into_iter()
         .map(|(pool, p)| (pool, (p.token, p.token_fee)))
         .collect()

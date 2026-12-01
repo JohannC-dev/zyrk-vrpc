@@ -375,14 +375,16 @@ ce token ; `"market"` ailleurs) :
 | `directionFlips` | ruptures expliquées sans trade manquant : la réserve a bougé de −Δ au lieu de +Δ (erreur de sens du fournisseur), ou deux ruptures consécutives d'un pool qui s'annulent en 4 slots au plus (lignes inversées), chacune comptée |
 | `repairedFromChain` | lignes reconstruites depuis la chaîne (`"_repairedFrom": "chain"`) |
 | `notFinalizedRows` / `droppedSlots` | lignes `notFinalized` d'`order.t2` et leurs slots distincts (somme par heure) ; 0 pour une heure sans `order.t2` (`hoursWithoutOrder`) |
-| `unverifiedPools` | pools (comptés une fois par heure) dont la chaîne n'a pas pu être vérifiée ; détail dans `unverified` : `noPrior` (première ligne du pool sans état antérieur connu, hors création : token apparu avant la rétention ou après une heure manquante), `unchecked` (ligne sans réserve, taux de frais inconnu, ligne à plusieurs opérations d'un pool inversé, rupture sur un pool inversé, ou pool qui casse sur au moins 3 liens et plus d'1 sur 5 : sa réserve suit une règle que nous ne connaissons pas), `otherProtocol` (Meteora : pas d'équation de réserve) |
+| `unverifiedPools` | pools (comptés une fois par heure) dont la chaîne n'a pas pu être vérifiée ; détail dans `unverified` : `noPrior` (première ligne du pool sans état antérieur connu, hors création : token apparu avant la rétention ou après une heure manquante), `unchecked` (ligne sans réserve, taux de frais inconnu, ligne à plusieurs opérations d'un pool inversé, ou pool qui casse sur au moins 3 liens et plus d'1 sur 5 : sa réserve suit une règle que nous ne connaissons pas), `otherProtocol` (Meteora : pas d'équation de réserve) |
+| `unverifiedLinks` | liens non vérifiés d'un pool par ailleurs vérifié : rupture sur une ligne à une seule opération d'un pool inversé (pas comptée dans `reserveBreaks`) |
 | `hours`, `checkedHours`, `unsealedHours`, `hoursWithoutChecks` | heures touchées par la fenêtre ; celles qui ont un fichier courant ; les heures pas encore scellées ; les heures scellées sans fichier courant (pas encore calculé, ou heure rescellée depuis) |
 | `verified`, `reasons` | voir ci-dessous |
 
 `verified` est vrai seulement si `complete` est vrai, chaque heure touchée
-est scellée et a ses vérifications, `reserveBreaks` vaut 0 et
-`unverifiedPools` vaut 0. Sinon `reasons` dit pourquoi : `incomplete`,
-`unsealedHours`, `hoursWithoutChecks`, `reserveBreaks`, `unverifiedPools`.
+est scellée et a ses vérifications, `reserveBreaks`, `unverifiedPools` et
+`unverifiedLinks` valent 0. Sinon `reasons` dit pourquoi : `incomplete`,
+`unsealedHours`, `hoursWithoutChecks`, `reserveBreaks`, `unverifiedPools`,
+`unverifiedLinks`.
 `directionFlips`, `repairedFromChain` et `notFinalizedRows` n'empêchent pas
 `verified` (rien ne manque ; les lignes `notFinalized` sont marquées dans
 `order.flags`).
@@ -391,8 +393,15 @@ Précisions :
 - Granularité : l'heure. Une fenêtre qui coupe une heure compte toute
   l'heure.
 - Pools inversés : la réserve publiée ne suit la règle des frais que sur
-  la plupart des lignes (voir plus bas) ; une rupture y rend le pool
-  `unchecked` au lieu de compter dans `reserveBreaks`.
+  la plupart des lignes (voir plus bas). Une rupture isolée sur une ligne à
+  une seule opération compte dans `unverifiedLinks` (ce lien seulement, pas
+  dans `reserveBreaks`) ; le pool n'est `unchecked` que pour une ligne à
+  plusieurs opérations (non jugée) ou des ruptures systématiques (au moins
+  3 liens et plus d'1 sur 5, comme tout pool).
+- Une heure scellée qui ne peut pas avoir de fichier (pas de `cols.t2`
+  courant, erreur) ne bloque pas les suivantes : elles sont calculées sans
+  état antérieur des pools (`noPrior`), puis recalculées quand elle a le
+  sien.
 - Écarts d'arrondi (≤ 8 unités brutes, plus 1 par 2^50 de réserve : réserves
   écrites en flottants, trades d'une unité brute) : pas une rupture.
 - Une paire inversée à cheval sur deux heures compte comme expliquée quand
@@ -405,10 +414,10 @@ Précisions :
   05 h, les ruptures internes à l'heure sont exactement celles du
   recensement des trous (106 + 2 inversions de sens, 14 + 5, 7 + 1), et
   aucune entre 04 h et 05 h, comme lui.
-- Coût : ~120 Ko par heure (≈ 100 Ko pour la table des pools, 8 octets
+- Coût : ~120–175 Ko par heure (≈ 100 Ko pour la table des pools, 8 octets
   d'empreinte + réserve par pool ; ~20 Ko de compteurs par token), soit
-  ~175 Mo pour 60 jours ; ~1 s de CPU par heure pour `fill` (lecture de
-  `cols.t2` comprise). À la lecture : l'en-tête de chaque heure (336
+  ~175–250 Mo pour 60 jours ; ~1 s de CPU par heure pour `fill` (lecture de
+  `cols.t2` comprise). À la lecture : l'en-tête de chaque heure (348
   octets) pour une fenêtre du marché, plus la section des tokens (~20 Ko
   compressés) pour une fenêtre d'un token.
 

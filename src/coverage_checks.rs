@@ -49,12 +49,12 @@ pub const FILE: &str = "checks.t2";
 /// A file being written (renamed into place once synced).
 pub const BUILDING: &str = "checks.build.t2";
 const MAGIC: &[u8; 4] = b"THCK";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Version of the checks' rules (what counts as a break, a flip, an
 /// unverified pool): the high half of a file's `rules`, its low half the
 /// rules of the rows read (`history_columns::derived::RULES`). Readers
 /// check the high half, `fill` both.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 /// Head bytes: magic, version, rules, hour, revision, content (flag +
 /// hash), previous hour (flag, revision, content flag + hash, chain),
 /// order (flag + digest), chain, four section lengths, the hour's
@@ -95,10 +95,14 @@ pub struct Counts {
     pub no_prior: u64,
     pub unchecked: u64,
     pub other_protocol: u64,
+    /// Links not verified, their pool otherwise checked: a break on a
+    /// single-operation row of an inverted pool (its provider reserve
+    /// follows the fee rule on most rows only), not counted in `breaks`.
+    pub unverified_links: u64,
 }
 
 impl Counts {
-    pub const N: usize = 9;
+    pub const N: usize = 10;
     fn fields(&self) -> [u64; Self::N] {
         [
             self.breaks,
@@ -110,6 +114,7 @@ impl Counts {
             self.no_prior,
             self.unchecked,
             self.other_protocol,
+            self.unverified_links,
         ]
     }
     fn from_fields(f: [u64; Self::N]) -> Counts {
@@ -123,6 +128,7 @@ impl Counts {
             no_prior: f[6],
             unchecked: f[7],
             other_protocol: f[8],
+            unverified_links: f[9],
         }
     }
     pub fn is_zero(&self) -> bool {
@@ -722,6 +728,9 @@ pub fn window(
     if unverified > 0 {
         reasons.push("unverifiedPools");
     }
+    if sum.unverified_links > 0 {
+        reasons.push("unverifiedLinks");
+    }
     Ok(json!({
         "verified": reasons.is_empty(),
         "reasons": reasons,
@@ -737,6 +746,7 @@ pub fn window(
         "notFinalizedRows": sum.not_finalized,
         "droppedSlots": sum.dropped_slots,
         "unverifiedPools": unverified,
+        "unverifiedLinks": sum.unverified_links,
         "unverified": {"noPrior": sum.no_prior, "unchecked": sum.unchecked,
             "otherProtocol": sum.other_protocol},
     }))

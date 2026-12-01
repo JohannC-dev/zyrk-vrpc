@@ -1241,18 +1241,25 @@ fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
     assert_eq!(gap["complete"], false);
     assert_eq!(gap["corruptHours"], json!([]));
 
-    // An unsealed hour that is not an indexed open hour is not covered,
-    // nor an open hour indexed short of the window's end.
+    // `with_checks=true`: an unsealed hour that is not an indexed open hour
+    // is not covered, nor an open hour indexed short of the window's end.
+    // Without it, the response is as before (unsealed hours covered, no
+    // `gaps`).
     let no_open = FakeOpen {
         hours: Default::default(),
         until: None,
     };
-    let w = &parse_query(&window);
+    let plain = &parse_query(&window);
+    let w = &parse_query(&format!("{window}&with_checks=true"));
     write_transfers_file(
         &transfers_path(d, HOUR),
         vec![t(10, START + 1_000, "1.5")],
         3,
     )?;
+    let r = query::token_transfers(&mut s, &no_open, d, MINT, plain)?;
+    assert_eq!(r["transfersCoverage"]["coveredHours"], 2);
+    assert_eq!(r["complete"], true);
+    assert!(r.get("gaps").is_none());
     let r = query::token_transfers(&mut s, &no_open, d, MINT, w)?;
     assert_eq!(r["transfersCoverage"]["coveredHours"], 1);
     assert_eq!(r["complete"], false);
@@ -1279,6 +1286,9 @@ fn token_transfers_merge_sealed_and_live_hours() -> Result<()> {
     let r = query::token_transfers(&mut s2, &open, d, &unknown, w)?;
     assert_eq!(r["complete"], false);
     assert_eq!(r["gaps"].as_array().map(Vec::len), Some(1));
+    let r = query::token_transfers(&mut s2, &open, d, &unknown, plain)?;
+    assert_eq!(r["complete"], true);
+    assert!(r.get("gaps").is_none());
 
     // Parameters.
     let code = |mint: &str, q: &str| {

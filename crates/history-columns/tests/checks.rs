@@ -198,3 +198,153 @@ fn breaks_flips_and_priors_across_hours() -> Result<()> {
     assert_eq!(fill(dir)?.current, 3);
     Ok(())
 }
+
+/// A PumpSwap row of mint `chk-amm/i` on its pool: `ops` (action, tokens,
+/// quote), the token reserve after it; `inverted`: the provider's
+/// inverted-pool fields.
+fn amm_row(
+    i: u64,
+    ts: i64,
+    line: u64,
+    action: &str,
+    ops: &[(&str, &str, &str)],
+    reserve: &str,
+    inverted: bool,
+) -> Value {
+    let m = address("chk-amm", i);
+    let w = address("chk-wallet", line);
+    let mut r = json!({"mint": m, "pool": "pump-amm", "poolId": address("chk-amm-pool", i),
+        "quoteMint": token_history::serve::ops::SOL_MINT, "decimals": 6,
+        "signature": signature(line + ts as u64), "block": SLOT0 + line * 10, "timestamp": ts,
+        "_archiveLine": line, "action": action, "txSigner": w, "price": n("0.00000003"),
+        "tokensInPool": n(reserve), "quoteInPool": n("30.0"), "poolFeeRate": n("0.003")});
+    if inverted {
+        r["virtualTokensInPool"] = n("0");
+    } else {
+        r["virtualQuoteInPool"] = n("0");
+    }
+    if action == "createPool" {
+        r["poolCreatedBy"] = "custom".into();
+    }
+    if !ops.is_empty() {
+        r["breakdown"] = ops
+            .iter()
+            .map(|(a, tok, q)| json!({"action": a, "trader": w, "tokenAmount": n(tok), "quoteAmount": n(q)}))
+            .collect();
+    }
+    r
+}
+
+/// PumpSwap pools in one hour: a plain pool that loses a trade (a break);
+/// an inverted pool whose single-operation row breaks (that link
+/// unverified, the pool checked, no break); an inverted pool with a
+/// multi-operation row (not judged: the pool unchecked).
+#[test]
+fn pumpswap_and_inverted_pools() -> Result<()> {
+    let h0 = H0 + 100;
+    let t = |s: i64| h0 * H + s * 1000;
+    let rows = vec![
+        // Plain pool: Ok, then 1000 tokens missing.
+        amm_row(1, t(1), 1, "createPool", &[], "1000000.0", false),
+        amm_row(
+            1,
+            t(2),
+            2,
+            "buy",
+            &[("buy", "1000", "0.03")],
+            "999000.0",
+            false,
+        ),
+        amm_row(
+            1,
+            t(3),
+            3,
+            "buy",
+            &[("buy", "1000", "0.03")],
+            "997000.0",
+            false,
+        ),
+        // Inverted pool, one single-operation row off the rule.
+        amm_row(2, t(4), 4, "createPool", &[], "1000000.0", true),
+        amm_row(
+            2,
+            t(5),
+            5,
+            "sell",
+            &[("sell", "1000", "0.03")],
+            "5000000.0",
+            true,
+        ),
+        // Inverted pool, a multi-operation row.
+        amm_row(3, t(6), 6, "createPool", &[], "1000000.0", true),
+        amm_row(
+            3,
+            t(7),
+            7,
+            "buy",
+            &[("buy", "1000", "0.03"), ("sell", "500", "0.015")],
+            "999500.0",
+            true,
+        ),
+    ];
+    let built = build(&BTreeMap::from([(h0, rows)]), 64, 64)?;
+    let dir = built.dir.path();
+    history_columns::derived::Builder::open(dir)?.build(h0, false)?;
+    assert_eq!(fill(dir)?.written, 1);
+    let s = Store::open(dir)?;
+    let of = |i: u64| -> Result<Value> {
+        let key = token_history::history::address_key(&address("chk-amm", i));
+        window(dir, &s.db, &s.hours, Some(&key), h0 * H, (h0 + 1) * H, true)
+    };
+    let pick = |v: &Value| {
+        json!([
+            v["reserveBreaks"],
+            v["unverifiedLinks"],
+            v["unverified"]["unchecked"],
+            v["unverified"]["noPrior"],
+            v["verified"]
+        ])
+    };
+    let plain = of(1)?;
+    assert_eq!(pick(&plain), json!([1, 0, 0, 0, false]), "{plain}");
+    let single = of(2)?;
+    assert_eq!(pick(&single), json!([0, 1, 0, 0, false]), "{single}");
+    assert_eq!(single["reasons"], json!(["unverifiedLinks"]));
+    let multi = of(3)?;
+    assert_eq!(pick(&multi), json!([0, 0, 1, 0, false]), "{multi}");
+    assert_eq!(multi["reasons"], json!(["unverifiedPools"]));
+    Ok(())
+}
+
+/// An hour that cannot get a file (no `cols.t2`) does not hold the next
+/// hours back: they are written with the pools' state before them unknown
+/// (`noPrior`), stay current while it has no file, and are rewritten once
+/// it has one.
+#[test]
+fn a_failed_hour_does_not_block_the_next() -> Result<()> {
+    let built = build(&hours(), 4, 64)?;
+    let dir = built.dir.path();
+    let mut d = history_columns::derived::Builder::open(dir)?;
+    for h in H0 + 1..H0 + 3 {
+        d.build(h, false)?;
+    }
+    let st = fill(dir)?;
+    assert_eq!((st.written, st.waiting), (2, 1));
+    // Token A: its first row of H1 without prior state, then a break.
+    let a = checks(dir, Some(1), H0 + 1, H0 + 2)?;
+    assert_eq!(pick(&a), json!([1, 0, 1, 1, false]), "{a}");
+    // Token C: its first row of H1 unknown, not a break.
+    let c = checks(dir, Some(2), H0 + 1, H0 + 2)?;
+    assert_eq!(pick(&c), json!([0, 0, 1, 1, false]), "{c}");
+    // Nothing rewritten while H0 still has no file.
+    let st = fill(dir)?;
+    assert_eq!((st.written, st.current, st.waiting), (0, 2, 1));
+    // H0 gets its file: the next hours are rewritten, as if never blocked.
+    d.build(H0, false)?;
+    let st = fill(dir)?;
+    assert_eq!((st.written, st.current), (3, 0));
+    let m = checks(dir, None, H0, H0 + 3)?;
+    assert_eq!(pick(&m), json!([2, 1, 1, 3, false]), "{m}");
+    assert_eq!(fill(dir)?.current, 3);
+    Ok(())
+}
